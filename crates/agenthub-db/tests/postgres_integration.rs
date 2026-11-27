@@ -1,0 +1,1158 @@
+//! TEST_DATABASE_URL points at a PostgreSQL 17 database where the test user can create schemas.
+use std::{error::Error, path::PathBuf, str::FromStr, sync::Arc, time::Duration};
+
+use agenthub_core::{AccountId, AttemptId, JobId, TenantId, models::*};
+use agenthub_db::{
+    DbError, MIGRATOR, accounts, auth_sessions, clients,
+    jobs::{self, Attempt},
+    lease::{self, *},
+    outbox, presets,
+    quotas::{self, Usage},
+    retention, uploaded_files, ws_tickets,
+};
+use chrono::{TimeDelta, Utc};
+use rust_decimal::Decimal;
+use sqlx::{
+    PgPool,
+    postgres::{PgConnectOptions, PgPoolOptions},
+};
+use tokio::sync::Barrier;
+use uuid::Uuid;
+
+type TestResult<T = ()> = Result<T, Box<dyn Error + Send + Sync>>;
+
+struct Database {
+    pool: PgPool,
+    admin: PgPool,
+    schema: String,
+}
+
+impl Database {
+    async fn open() -> TestResult<Self> {
+        let url = std::env::var("TEST_DATABASE_URL")
+            .map_err(|_| "set TEST_DATABASE_URL to run the PostgreSQL 17 integration suite")?;
+        let options = PgConnectOptions::from_str(&url)?;
+        let admin = PgPoolOptions::new()
+            .max_connections(2)
+            .connect_with(options.clone())
+            .await?;
+        let version: i32 = sqlx::query_scalar("SELECT current_setting('server_version_num')::int")
+            .fetch_one(&admin)
+            .await?;
+        assert_eq!(version / 10000, 17, "phase 2 requires PostgreSQL 17");
+        let schema = format!("agenthub_test_{}", Uuid::new_v4().simple());
+        sqlx::query(&format!("CREATE SCHEMA {schema}"))
+            .execute(&admin)
+            .await?;
+        let options = options
+            .application_name(&schema)
+            .options([("search_path", format!("{schema},public"))]);
+        let pool = PgPoolOptions::new()
+            .max_connections(14)
+            .connect_with(options)
+            .await?;
+        MIGRATOR.run(&pool).await?;
+        Ok(Self {
+            pool,
+            admin,
+            schema,
+        })
+    }
+    async fn close(self) -> TestResult {
+        self.pool.close().await;
+        sqlx::query(&format!("DROP SCHEMA {} CASCADE", self.schema))
+            .execute(&self.admin)
+            .await?;
+        self.admin.close().await;
+        Ok(())
+    }
+}
+
+fn context(tenant: TenantId) -> JobContext {
+    JobContext {
+        tenant_id: tenant,
+        job_id: JobId::new_v4(),
+        caller_project: "project".into(),
+        execution_mode: ExecutionMode::Async,
+        preset_slug: None,
+        preset_version: None,
+        snapshot_dir: PathBuf::new(),
+        snapshot_sha256: String::new(),
+        schema_path: None,
+        schema_sha256: None,
+        out_dir: PathBuf::new(),
+        scratch_dir: None,
+        sandbox_policy: SandboxPolicy::DocRead,
+        routing_policy: RoutingPolicy {
+            allowed_providers: vec![ProviderKind::Codex],
+            explicit_model: None,
+            requires_local_tools: false,
+            requires_raw_pdf_vision: false,
+            allow_external_egress: true,
+            allow_paid_fallback: true,
+            max_cost_usd: Decimal::ONE,
+        },
+        session_affinity: None,
+        deadline_at: Utc::now() + TimeDelta::hours(1),
+        max_cost_usd: Decimal::ONE,
+        allow_external_egress: true,
+        idempotency_key: None,
+        allow_retry_on_unknown_outcome: false,
+        enable_smeta_validator: false,
+        max_repair_turns: 0,
+        methodology_config: None,
+    }
+}
+
+async fn new_job(db: &PgPool, tenant: TenantId) -> TestResult<JobContext> {
+    let job = context(tenant);
+    let result = jobs::create_job_idempotent(db, &job, "digest", "node", "/manifest", 100).await?;
+    assert_eq!(result, jobs::CreateOutcome::Created(job.job_id));
+    Ok(job)
+}
+
+async fn profile(db: &PgPool, tenant: TenantId) -> TestResult<ProfileOwner> {
+    let id = AccountId::new_v4();
+    let policy = AccountPolicy {
+        account_id: id,
+        provider: ProviderKind::Codex,
+        contract_tier: ContractTier::PersonalSubscription,
+        node_id: "node".into(),
+        profile_dir: format!("/profiles/{id}").into(),
+        secret_ref: None,
+        status: AccountStatus::Active,
+        owner_tenant_id: Some(tenant),
+        allowed_tenants: vec![],
+        allow_shared_tenants: false,
+        allow_auto_failover_on_429: true,
+        allow_background_probe: true,
+        allow_external_data_egress: true,
+        quota_scope_id: format!("scope-{id}"),
+        allowed_models: vec![],
+        denied_models: vec![],
+        max_reasoning_effort: None,
+        max_concurrency: 1,
+        lease_generation: 0,
+        auth_generation: 0,
+        cooldown_until: None,
+    };
+    accounts::create(db, &policy, &format!("{id}@example.test")).await?;
+    Ok(ProfileOwner {
+        account_id: id,
+        node_id: "node".into(),
+        owner_instance: "node:dispatcher".into(),
+        cgroup_path: None,
+        ttl_secs: 30,
+    })
+}
+
+fn attempt() -> Attempt {
+    Attempt {
+        id: AttemptId::new_v4(),
+        number: 1,
+        route_name: "route".into(),
+        resolved_model: "model".into(),
+    }
+}
+
+async fn acquire(
+    db: &PgPool,
+    job: &JobContext,
+    profile: &ProfileOwner,
+) -> Result<AcquiredLease, DbError> {
+    lease::acquire_job_and_account_lease(
+        db,
+        &AcquireLeaseParams {
+            profile,
+            job,
+            expected_job_generation: 0,
+            attempt: &attempt(),
+            model_group: "group",
+            scheduler: &Default::default(),
+            failover: None,
+        },
+    )
+    .await
+}
+
+async fn ready(db: &PgPool) -> TestResult<(JobContext, ProfileOwner, AcquiredLease)> {
+    let tenant = TenantId::new_v4();
+    let job = new_job(db, tenant).await?;
+    let p = profile(db, tenant).await?;
+    let lease = acquire(db, &job, &p).await?;
+    Ok((job, p, lease))
+}
+fn publication<'a>(
+    job: JobId,
+    attempt: AttemptId,
+    owner: &'a str,
+    generation: i64,
+    usage: &'a Usage,
+) -> FinalizeParams<'a> {
+    FinalizeParams {
+        job_id: job,
+        attempt_id: attempt,
+        owner_instance: owner,
+        job_generation: generation,
+        result: AttemptResult::Completed,
+        model_group: "group",
+        usage,
+        duration_ms: Some(5),
+        result_artifact_path: Some("/result"),
+        error_code: None,
+        error_message: None,
+    }
+}
+async fn endpoints(db: &PgPool, tenant: TenantId) -> TestResult {
+    let sql = "INSERT INTO webhook_endpoints(tenant_id,url,signing_secret_ref,enabled)
+        VALUES ($1,'https://one.test','secret1',true),($1,'https://two.test','secret2',true),($1,'https://off.test','secret3',false),
+        (gen_random_uuid(),'https://other.test','secret4',true)";
+    sqlx::query(sql).bind(tenant.0).execute(db).await?;
+    Ok(())
+}
+async fn counts(db: &PgPool) -> TestResult<(i64, i64, i64, i64)> {
+    Ok(sqlx::query_as(
+        "SELECT (SELECT count(*) FROM account_leases),(SELECT count(*) FROM execution_attempts),
+        (SELECT count(*) FROM attempt_usage_log),(SELECT count(*) FROM webhook_outbox)",
+    )
+    .fetch_one(db)
+    .await?)
+}
+
+#[tokio::test]
+async fn one_queued_job_two_dispatchers() -> TestResult {
+    let db = Database::open().await?;
+    let tenant = TenantId::new_v4();
+    let job = new_job(&db.pool, tenant).await?;
+    let a = profile(&db.pool, tenant).await?;
+    let mut b = profile(&db.pool, tenant).await?;
+    b.owner_instance = "node:other".into();
+    let (left, right) = tokio::join!(acquire(&db.pool, &job, &a), acquire(&db.pool, &job, &b));
+    assert_eq!(usize::from(left.is_ok()) + usize::from(right.is_ok()), 1);
+    assert!(matches!(
+        left.err().or(right.err()),
+        Some(DbError::LeaseConflict | DbError::LeaseLost)
+    ));
+    assert_eq!(counts(&db.pool).await?, (1, 1, 0, 0));
+    db.close().await
+}
+
+#[tokio::test]
+async fn ten_jobs_and_all_maintenance_operations_share_slot_zero() -> TestResult {
+    let db = Database::open().await?;
+    let tenant = TenantId::new_v4();
+    let p = profile(&db.pool, tenant).await?;
+    let barrier = Arc::new(Barrier::new(10));
+    let mut tasks = tokio::task::JoinSet::new();
+    for n in 0..10 {
+        let job = new_job(&db.pool, tenant).await?;
+        let mut p = p.clone();
+        p.owner_instance = format!("node:{n}");
+        let (pool, start) = (db.pool.clone(), barrier.clone());
+        tasks.spawn(async move {
+            start.wait().await;
+            acquire(&pool, &job, &p).await
+        });
+    }
+    let mut wins = 0;
+    let mut conflicts = 0;
+    while let Some(result) = tasks.join_next().await {
+        match result? {
+            Ok(_) => wins += 1,
+            Err(DbError::LeaseConflict) => conflicts += 1,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    assert_eq!((wins, conflicts), (1, 9));
+    assert_eq!(counts(&db.pool).await?, (1, 1, 0, 0));
+    let session = auth_sessions::create(
+        &db.pool,
+        p.account_id,
+        "node",
+        "admin",
+        "device_code",
+        Utc::now() + TimeDelta::minutes(5),
+    )
+    .await?;
+    for kind in [
+        Maintenance::Login(session),
+        Maintenance::Refresh(session),
+        Maintenance::Probe,
+    ] {
+        assert!(matches!(
+            lease::acquire_account_lease(&db.pool, &p, kind).await,
+            Err(DbError::LeaseConflict)
+        ));
+    }
+    let p = profile(&db.pool, tenant).await?;
+    let session = auth_sessions::create(
+        &db.pool,
+        p.account_id,
+        "node",
+        "admin",
+        "device_code",
+        Utc::now() + TimeDelta::minutes(5),
+    )
+    .await?;
+    let job = new_job(&db.pool, tenant).await?;
+    for kind in [
+        Maintenance::Login(session),
+        Maintenance::Refresh(session),
+        Maintenance::Probe,
+    ] {
+        let held = lease::acquire_account_lease(&db.pool, &p, kind).await?;
+        assert!(matches!(
+            acquire(&db.pool, &job, &p).await,
+            Err(DbError::LeaseConflict)
+        ));
+        assert!(lease::release_maintenance_lease(&db.pool, &held.fence).await?);
+    }
+    db.close().await
+}
+
+#[tokio::test]
+async fn ttl_crossed_while_waiting_for_lock_fences_every_write() -> TestResult {
+    let db = Database::open().await?;
+    let (job, p, l) = ready(&db.pool).await?;
+    endpoints(&db.pool, job.tenant_id).await?;
+    let fence = l.fence();
+    // Commit the expiry before taking the lock. Updating the tuple inside the
+    // blocker would make PostgreSQL recheck a stale predicate via EvalPlanQual.
+    sqlx::query(
+        "UPDATE account_leases SET expires_at=clock_timestamp()+interval '1.2 seconds' WHERE id=$1",
+    )
+    .bind(fence.lease_id.0)
+    .execute(&db.pool)
+    .await?;
+    let mut blocker = db.pool.begin().await?;
+    sqlx::query("SELECT id FROM account_leases WHERE id=$1 FOR UPDATE")
+        .bind(fence.lease_id.0)
+        .execute(&mut *blocker)
+        .await?;
+    let pool = db.pool.clone();
+    let f = fence.clone();
+    let heartbeat = tokio::spawn(async move { lease::heartbeat_lease(&pool, &f, 30).await });
+    let pool = db.pool.clone();
+    let f = fence.clone();
+    let dispatch =
+        tokio::spawn(async move { lease::mark_attempt_dispatched(&pool, &f, l.attempt_id).await });
+    let pool = db.pool.clone();
+    let f = fence.clone();
+    let finalize = tokio::spawn(async move {
+        let usage = Usage::default();
+        let params = publication(
+            job.job_id,
+            l.attempt_id,
+            &p.owner_instance,
+            l.job_generation,
+            &usage,
+        );
+        lease::finalize_attempt_and_publish(&pool, &f, &params).await
+    });
+    // Wait for actual Lock waits; merely spawning tasks does not establish the TTL crossing.
+    tokio::time::timeout(Duration::from_millis(1500), async {
+        loop {
+            let waiting: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM pg_stat_activity WHERE application_name=$1
+                AND wait_event_type='Lock' AND query LIKE 'SELECT id FROM account_leases%'",
+            )
+            .bind(&db.schema)
+            .fetch_one(&db.admin)
+            .await?;
+            if waiting == 3 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        Ok::<(), sqlx::Error>(())
+    })
+    .await??;
+    let remaining:f64=sqlx::query_scalar("SELECT extract(epoch FROM expires_at-clock_timestamp())::float8 FROM account_leases WHERE id=$1")
+        .bind(fence.lease_id.0).fetch_one(&mut *blocker).await?;
+    assert!(remaining > 0.0, "all waiters must start before expiry");
+    sqlx::query("SELECT pg_sleep($1)")
+        .bind(remaining + 0.05)
+        .execute(&mut *blocker)
+        .await?;
+    blocker.commit().await?;
+    assert!(!heartbeat.await??);
+    assert!(matches!(dispatch.await?, Err(DbError::LeaseLost)));
+    assert_eq!(finalize.await??, FinalizeOutcome::LeaseLost);
+    assert_eq!(counts(&db.pool).await?, (1, 1, 0, 0));
+    let state: (String, bool, bool) = sqlx::query_as(
+        "SELECT j.status,j.result_artifact_path IS NULL,a.dispatched_at IS NULL
+        FROM execution_jobs j JOIN execution_attempts a ON a.job_id=j.id",
+    )
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(state, ("RUNNING".into(), true, true));
+    db.close().await
+}
+
+#[tokio::test]
+async fn fenced_publication_late_probe_and_outbox_redelivery() -> TestResult {
+    let db = Database::open().await?;
+    let (job, p, l) = ready(&db.pool).await?;
+    endpoints(&db.pool, job.tenant_id).await?;
+    let usage = Usage {
+        input_tokens: 10,
+        estimated_5h_delta: 0.25,
+        estimated_7d_delta: 0.125,
+        ..Default::default()
+    };
+    let mut params = publication(
+        job.job_id,
+        AttemptId::new_v4(),
+        &p.owner_instance,
+        l.job_generation,
+        &usage,
+    );
+    let f = &l.fence();
+    assert_eq!(
+        lease::finalize_attempt_and_publish(&db.pool, f, &params).await?,
+        FinalizeOutcome::LeaseLost
+    );
+    assert!(lease::heartbeat_lease(&db.pool, f, 30).await?);
+    let sampled = sqlx::query_scalar("SELECT clock_timestamp()")
+        .fetch_one(&db.pool)
+        .await?;
+    lease::mark_attempt_dispatched(&db.pool, f, l.attempt_id).await?;
+    params.attempt_id = l.attempt_id;
+    assert_eq!(
+        lease::finalize_attempt_and_publish(&db.pool, f, &params).await?,
+        FinalizeOutcome::Published {
+            job_transitioned_to_terminal: true
+        }
+    );
+    assert_eq!(
+        lease::finalize_attempt_and_publish(&db.pool, f, &params).await?,
+        FinalizeOutcome::AlreadyPublished
+    );
+    assert_eq!(counts(&db.pool).await?, (1, 1, 1, 2));
+    for (seconds, delta) in [(quotas::FIVE_HOURS, 0.25), (quotas::SEVEN_DAYS, 0.125)] {
+        let mut snap = quotas::ProbeSnapshot {
+            account_id: p.account_id,
+            model_group: "group",
+            window_seconds: seconds,
+            quota_scope_id: "shared_scope",
+            window_state: "ACTIVE",
+            reported_used: 0.125,
+            probed_at: sampled,
+            resets_at: None,
+            is_allowed: true,
+        };
+        assert!(quotas::apply_probe_snapshot(&db.pool, &snap).await?);
+        snap.reported_used = 0.0;
+        assert!(!quotas::apply_probe_snapshot(&db.pool, &snap).await?);
+        snap.probed_at -= TimeDelta::seconds(1);
+        assert!(!quotas::apply_probe_snapshot(&db.pool, &snap).await?);
+        let values: (f64, f64) = sqlx::query_as(
+            "SELECT provider_reported_used,estimated_delta FROM account_quota_windows
+            WHERE account_id=$1 AND model_group='group' AND window_seconds=$2",
+        )
+        .bind(p.account_id.0)
+        .bind(seconds)
+        .fetch_one(&db.pool)
+        .await?;
+        assert_eq!(values, (0.125, delta));
+    }
+    assert_eq!(
+        quotas::apply_quota_cooldown(
+            &db.pool,
+            "shared_scope",
+            Utc::now() + TimeDelta::hours(1),
+            "429"
+        )
+        .await?,
+        2
+    );
+    let next = new_job(&db.pool, job.tenant_id).await?;
+    assert!(matches!(
+        acquire(&db.pool, &next, &p).await,
+        Err(DbError::QuotaUnavailable)
+    ));
+    let (a, b) = tokio::join!(
+        outbox::claim_pending_batch(&db.pool, 1, "worker-a", 30),
+        outbox::claim_pending_batch(&db.pool, 1, "worker-b", 30)
+    );
+    let mut events = a?;
+    events.extend(b?);
+    assert_eq!(events.len(), 2);
+    assert_ne!(events[0].event_id, events[1].event_id);
+    assert_ne!(events[0].endpoint_id, events[1].endpoint_id);
+    for e in &events {
+        assert_eq!(e.tenant_id, job.tenant_id.0);
+        assert_eq!(
+            e.payload,
+            serde_json::json!({"event_id":e.event_id,"job_id":job.job_id,"status":"COMPLETED"})
+        );
+    }
+    sqlx::query("UPDATE webhook_outbox SET claim_expires_at=clock_timestamp() WHERE event_id=$1")
+        .bind(events[0].event_id)
+        .execute(&db.pool)
+        .await?;
+    let again = outbox::claim_pending_batch(&db.pool, 10, &events[0].claimed_by, 30).await?;
+    assert_eq!(again.len(), 1);
+    assert!(
+        !outbox::finish_delivery(&db.pool, &events[0], outbox::DeliveryResult::Delivered(200))
+            .await?
+    );
+    assert!(
+        outbox::finish_delivery(&db.pool, &again[0], outbox::DeliveryResult::Delivered(200))
+            .await?
+    );
+    assert!(
+        outbox::finish_delivery(&db.pool, &events[1], outbox::DeliveryResult::Delivered(204))
+            .await?
+    );
+    db.close().await
+}
+
+#[tokio::test]
+async fn reclaim_waits_for_empty_cgroup_and_classifies_by_dispatch() -> TestResult {
+    let db = Database::open().await?;
+    let tenant = TenantId::new_v4();
+    for dispatched in [false, true] {
+        let job = new_job(&db.pool, tenant).await?;
+        let mut p = profile(&db.pool, tenant).await?;
+        let dir = std::env::temp_dir().join(format!("agenthub-test-cgroup-{}", Uuid::new_v4()));
+        tokio::fs::create_dir(&dir).await?;
+        let procs = dir.join("cgroup.procs");
+        tokio::fs::write(&procs, "12345\n").await?;
+        p.cgroup_path = Some(dir.to_string_lossy().into_owned());
+        let l = acquire(&db.pool, &job, &p).await?;
+        let f = &l.fence();
+        if dispatched {
+            lease::mark_attempt_dispatched(&db.pool, f, l.attempt_id).await?;
+        }
+        sqlx::query("UPDATE account_leases SET expires_at=clock_timestamp() WHERE id=$1")
+            .bind(f.lease_id.0)
+            .execute(&db.pool)
+            .await?;
+        for _ in 0..2 {
+            assert_eq!(
+                lease::mark_expired_leases_reclaiming(&db.pool, "node")
+                    .await?
+                    .len(),
+                1
+            );
+        }
+        assert!(matches!(
+            lease::complete_lease_reclaim(&db.pool, "node", f.lease_id, f.generation).await,
+            Err(DbError::CleanupPending)
+        ));
+        assert!(matches!(
+            lease::acquire_account_lease(&db.pool, &p, Maintenance::Probe).await,
+            Err(DbError::LeaseConflict)
+        ));
+        tokio::fs::write(&procs, "").await?;
+        assert!(
+            !lease::complete_lease_reclaim(&db.pool, "node", f.lease_id, f.generation + 1).await?
+        );
+        assert!(lease::complete_lease_reclaim(&db.pool, "node", f.lease_id, f.generation).await?);
+        assert!(!lease::complete_lease_reclaim(&db.pool, "node", f.lease_id, f.generation).await?);
+        let usage = Usage::default();
+        let params = publication(
+            job.job_id,
+            l.attempt_id,
+            &p.owner_instance,
+            l.job_generation,
+            &usage,
+        );
+        assert_eq!(
+            lease::finalize_attempt_and_publish(&db.pool, f, &params).await?,
+            FinalizeOutcome::LeaseLost
+        );
+        assert_eq!(
+            lease::finalize_http_attempt_and_publish(&db.pool, &params).await?,
+            FinalizeOutcome::LeaseLost
+        );
+        let result: (String, String) = sqlx::query_as(
+            "SELECT j.status,a.status FROM execution_jobs j JOIN execution_attempts a
+            ON a.job_id=j.id WHERE j.id=$1",
+        )
+        .bind(job.job_id.0)
+        .fetch_one(&db.pool)
+        .await?;
+        let expected = if dispatched {
+            ("UNKNOWN_OUTCOME", "UNKNOWN_OUTCOME")
+        } else {
+            ("FAILED", "FAILED_ORPHANED")
+        };
+        assert_eq!((result.0.as_str(), result.1.as_str()), expected);
+        let probe = lease::acquire_account_lease(&db.pool, &p, Maintenance::Probe).await?;
+        assert!(probe.fence.generation > f.generation);
+        tokio::fs::remove_file(procs).await?;
+        tokio::fs::remove_dir(dir).await?;
+    }
+    db.close().await
+}
+
+#[tokio::test]
+async fn no_cli_finalizers_and_cancel_commit_race() -> TestResult {
+    let db = Database::open().await?;
+    let tenant = TenantId::new_v4();
+    endpoints(&db.pool, tenant).await?;
+    let queued = new_job(&db.pool, tenant).await?;
+    assert_eq!(
+        lease::finalize_job_without_cli_lease(
+            &db.pool,
+            WithoutCliLease::NoAttempt(TerminalNoAttempt::QueuedCancellation {
+                job_id: queued.job_id
+            })
+        )
+        .await?,
+        FinalizeOutcome::Published {
+            job_transitioned_to_terminal: true
+        }
+    );
+    let ingest = new_job(&db.pool, tenant).await?;
+    let generation =
+        jobs::claim_job_for_ingest(&db.pool, ingest.job_id, "node", "owner", 0).await?;
+    for (owner, expected) in [
+        ("other", FinalizeOutcome::LeaseLost),
+        (
+            "owner",
+            FinalizeOutcome::Published {
+                job_transitioned_to_terminal: true,
+            },
+        ),
+        ("owner", FinalizeOutcome::LeaseLost),
+    ] {
+        assert_eq!(
+            lease::finalize_job_without_cli_lease(
+                &db.pool,
+                WithoutCliLease::NoAttempt(TerminalNoAttempt::IngestFailure {
+                    job_id: ingest.job_id,
+                    owner_instance: owner,
+                    job_generation: generation,
+                    error_code: "PARSE_ERROR"
+                })
+            )
+            .await?,
+            expected
+        );
+    }
+    assert_eq!(counts(&db.pool).await?, (0, 0, 0, 4));
+    for race in [false, true] {
+        let job = new_job(&db.pool, tenant).await?;
+        let a = attempt();
+        let generation =
+            jobs::claim_job_for_http_fallback(&db.pool, job.job_id, "node", "owner", 0, &a).await?;
+        jobs::mark_http_attempt_dispatched(&db.pool, job.job_id, "owner", generation, a.id).await?;
+        let usage = Usage {
+            cost_usd: Decimal::ONE,
+            ..Default::default()
+        };
+        let mut params = publication(job.job_id, a.id, "owner", generation - 1, &usage);
+        assert_eq!(
+            lease::finalize_http_attempt_and_publish(&db.pool, &params).await?,
+            FinalizeOutcome::LeaseLost
+        );
+        params.job_generation = generation;
+        let finalize =
+            lease::finalize_job_without_cli_lease(&db.pool, WithoutCliLease::Http(&params));
+        let (published, status) = if race {
+            let (cancel, published) =
+                tokio::join!(jobs::request_cancel(&db.pool, tenant, job.job_id), finalize);
+            let status = match cancel? {
+                jobs::CancelOutcome::AlreadyTerminal => "COMPLETED",
+                jobs::CancelOutcome::Requested => "CANCELLED",
+                jobs::CancelOutcome::Cancelled => {
+                    return Err("running HTTP job treated as queued".into());
+                }
+            };
+            (published?, status)
+        } else {
+            (finalize.await?, "COMPLETED")
+        };
+        assert_eq!(
+            published,
+            FinalizeOutcome::Published {
+                job_transitioned_to_terminal: true
+            }
+        );
+        assert_eq!(
+            lease::finalize_http_attempt_and_publish(&db.pool, &params).await?,
+            FinalizeOutcome::AlreadyPublished
+        );
+        let actual: (String, Decimal, Option<String>) = sqlx::query_as(
+            "SELECT status,total_cost_usd,result_artifact_path
+            FROM execution_jobs WHERE id=$1",
+        )
+        .bind(job.job_id.0)
+        .fetch_one(&db.pool)
+        .await?;
+        assert_eq!(
+            actual,
+            (
+                status.into(),
+                Decimal::ONE,
+                (status == "COMPLETED").then(|| "/result".into())
+            )
+        );
+        let event_count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM webhook_outbox WHERE job_id=$1 AND payload->>'status'=$2",
+        )
+        .bind(job.job_id.0)
+        .bind(status)
+        .fetch_one(&db.pool)
+        .await?;
+        assert_eq!(event_count, 2);
+    }
+    assert_eq!(counts(&db.pool).await?, (0, 2, 2, 8));
+    db.close().await
+}
+
+#[tokio::test]
+async fn http_recovery_fences_stale_finalizer() -> TestResult {
+    let db = Database::open().await?;
+    for dispatched in [false, true] {
+        let job = new_job(&db.pool, TenantId::new_v4()).await?;
+        let a = attempt();
+        let generation =
+            jobs::claim_job_for_http_fallback(&db.pool, job.job_id, "node", "owner", 0, &a).await?;
+        if dispatched {
+            jobs::mark_http_attempt_dispatched(&db.pool, job.job_id, "owner", generation, a.id)
+                .await?;
+        }
+        assert!(
+            !lease::recover_http_attempt(&db.pool, job.job_id, "other", generation, a.id).await?
+        );
+        assert!(
+            lease::recover_http_attempt(&db.pool, job.job_id, "owner", generation, a.id).await?
+        );
+        let usage = Usage::default();
+        let params = publication(job.job_id, a.id, "owner", generation, &usage);
+        assert_eq!(
+            lease::finalize_http_attempt_and_publish(&db.pool, &params).await?,
+            FinalizeOutcome::LeaseLost
+        );
+        let code: String = sqlx::query_scalar("SELECT error_code FROM execution_jobs WHERE id=$1")
+            .bind(job.job_id.0)
+            .fetch_one(&db.pool)
+            .await?;
+        assert_eq!(
+            code,
+            if dispatched {
+                "UNKNOWN_OUTCOME"
+            } else {
+                "FAILED_ORPHANED"
+            }
+        );
+    }
+    db.close().await
+}
+
+#[tokio::test]
+async fn job_replay_precedes_limit_and_ticket_has_one_winner() -> TestResult {
+    let db = Database::open().await?;
+    let tenant = TenantId::new_v4();
+    let mut a = context(tenant);
+    a.idempotency_key = Some("key".into());
+    let mut b = a.clone();
+    b.job_id = JobId::new_v4();
+    let (first, replay) = tokio::join!(
+        jobs::create_job_idempotent(&db.pool, &a, "same", "node", "/a", 1),
+        jobs::create_job_idempotent(&db.pool, &b, "same", "node", "/b", 1)
+    );
+    match (first?, replay?) {
+        (jobs::CreateOutcome::Created(id), jobs::CreateOutcome::Existing(other))
+        | (jobs::CreateOutcome::Existing(other), jobs::CreateOutcome::Created(id)) => {
+            assert_eq!(id, other)
+        }
+        x => panic!("expected one created and one replay, got {x:?}"),
+    }
+    assert!(matches!(
+        jobs::create_job_idempotent(&db.pool, &b, "different", "node", "/b", 1).await,
+        Err(DbError::IdempotencyConflict)
+    ));
+    b.idempotency_key = None;
+    assert!(matches!(
+        jobs::create_job_idempotent(&db.pool, &b, "same", "node", "/b", 1).await,
+        Err(DbError::ConcurrentJobLimit)
+    ));
+    let p = profile(&db.pool, tenant).await?;
+    let expires = Utc::now() + TimeDelta::minutes(1);
+    let session = auth_sessions::create(
+        &db.pool,
+        p.account_id,
+        "node",
+        "admin",
+        "pty_code_paste",
+        expires,
+    )
+    .await?;
+    let ticket = ws_tickets::issue(&db.pool, "token-hash", "admin", session, expires).await?;
+    assert!(
+        ws_tickets::redeem_ticket_once(&db.pool, "token-hash", "wrong", session)
+            .await?
+            .is_none()
+    );
+    let (a, b) = tokio::join!(
+        ws_tickets::redeem_ticket_once(&db.pool, "token-hash", "admin", session),
+        ws_tickets::redeem_ticket_once(&db.pool, "token-hash", "admin", session)
+    );
+    assert_eq!(a?.into_iter().chain(b?).collect::<Vec<_>>(), vec![ticket]);
+    db.close().await
+}
+
+#[tokio::test]
+async fn immutable_presets_client_and_file_retention() -> TestResult {
+    let db = Database::open().await?;
+    let mut preset: AgentPreset = serde_json::from_value(
+        serde_json::json!({"slug":"a","title":"A","system_prompt":"original",
+        "version":1,"default_json_schema_path":"schema.json","preferred_models":{},"reasoning_effort":"high","max_reasoning_effort":"high","sandbox_policy":"doc_read",
+        "allowed_tools":[],"enable_smeta_validator":false,"max_repair_turns":0}),
+    )?;
+    assert_eq!(presets::publish(&db.pool, &preset).await?, 1);
+    preset.system_prompt = "updated".into();
+    let (v2, v3) = tokio::join!(
+        presets::publish(&db.pool, &preset),
+        presets::publish(&db.pool, &preset)
+    );
+    let mut versions = [v2?, v3?];
+    versions.sort();
+    assert_eq!(versions, [2, 3]);
+    assert_eq!(
+        presets::get(&db.pool, "a", Some(1))
+            .await?
+            .ok_or("missing v1")?
+            .system_prompt,
+        "original"
+    );
+    assert_eq!(
+        presets::get(&db.pool, "a", None)
+            .await?
+            .ok_or("missing latest")?
+            .version,
+        3
+    );
+    let tenant = TenantId::new_v4();
+    let client = clients::Client {
+        tenant_id: tenant.0,
+        key_id: "key".into(),
+        secret_hmac: "hmac".into(),
+        label: "client".into(),
+        scopes: sqlx::types::Json(vec!["jobs:read".into()]),
+        max_concurrent_jobs: 1,
+        max_cost_usd_per_job: Decimal::ONE,
+        allow_external_egress: false,
+    };
+    let id = clients::create(&db.pool, &client).await?;
+    assert!(clients::active_by_key(&db.pool, "key").await?.is_some());
+    assert!(clients::revoke(&db.pool, tenant, id).await?);
+    assert!(clients::active_by_key(&db.pool, "key").await?.is_none());
+    let file = uploaded_files::UploadedFile {
+        id: Uuid::new_v4(),
+        tenant_id: tenant.0,
+        node_id: "node".into(),
+        purpose: "user_data".into(),
+        original_filename: "data.csv".into(),
+        detected_format: "csv".into(),
+        storage_path: "/upload/data".into(),
+        size_bytes: 12,
+        sha256: "ab".repeat(32),
+        expires_at: Utc::now() + TimeDelta::hours(1),
+    };
+    uploaded_files::register(&db.pool, &file).await?;
+    assert!(
+        uploaded_files::get(&db.pool, TenantId::new_v4(), file.id)
+            .await?
+            .is_none()
+    );
+    assert_eq!(
+        uploaded_files::get(&db.pool, tenant, file.id)
+            .await?
+            .ok_or("missing file")?
+            .sha256,
+        file.sha256
+    );
+    sqlx::query("UPDATE uploaded_files SET expires_at=clock_timestamp()")
+        .execute(&db.pool)
+        .await?;
+    assert!(
+        uploaded_files::get(&db.pool, tenant, file.id)
+            .await?
+            .is_none()
+    );
+    assert_eq!(
+        retention::expired_files(&db.pool, "node", 10).await?.len(),
+        1
+    );
+    assert!(uploaded_files::mark_deleted(&db.pool, tenant, file.id, "node").await?);
+    let cfg = agenthub_core::config::RetentionConfig {
+        orphan_runtime_max_age_secs: 1,
+        uploads_ttl_hours: 0,
+        files_ttl_hours: 0,
+        results_ttl_hours: 0,
+        auth_sessions_ttl_hours: 0,
+        webhook_delivered_ttl_days: 0,
+        webhook_dead_letter_ttl_days: 0,
+        job_metadata_ttl_days: 0,
+    };
+    let (job, p, l) = ready(&db.pool).await?;
+    let usage = Usage::default();
+    let params = publication(
+        job.job_id,
+        l.attempt_id,
+        &p.owner_instance,
+        l.job_generation,
+        &usage,
+    );
+    lease::finalize_attempt_and_publish(&db.pool, &l.fence(), &params).await?;
+    let targets = retention::expired_artifacts(&db.pool, "node", &cfg, 1).await?;
+    assert_eq!(targets.len(), 1);
+    retention::acknowledge_artifacts(&db.pool, "node", &targets[0]).await?;
+    retention::purge(&db.pool, &cfg, 100).await?;
+    assert_eq!(counts(&db.pool).await?, (0, 0, 0, 0));
+    db.close().await
+}
+
+#[tokio::test]
+async fn terminal_job_is_checked_before_touching_a_still_live_lease() -> TestResult {
+    let db = Database::open().await?;
+    let (job, p, l) = ready(&db.pool).await?;
+    sqlx::query("UPDATE execution_jobs SET status='UNKNOWN_OUTCOME',finished_at=clock_timestamp() WHERE id=$1")
+        .bind(job.job_id.0).execute(&db.pool).await?;
+    let usage = Usage::default();
+    let params = publication(
+        job.job_id,
+        l.attempt_id,
+        &p.owner_instance,
+        l.job_generation,
+        &usage,
+    );
+    assert_eq!(
+        lease::finalize_attempt_and_publish(&db.pool, &l.fence(), &params).await?,
+        FinalizeOutcome::LeaseLost
+    );
+    let state: (String, String, String) = sqlx::query_as(
+        "SELECT j.status,l.state,a.status FROM execution_jobs j
+        JOIN account_leases l ON l.job_id=j.id JOIN execution_attempts a ON a.lease_id=l.id",
+    )
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(
+        state,
+        ("UNKNOWN_OUTCOME".into(), "ACTIVE".into(), "RUNNING".into())
+    );
+    assert_eq!(counts(&db.pool).await?, (1, 1, 0, 0));
+    db.close().await
+}
+
+#[tokio::test]
+async fn quota_log_timestamp_is_taken_after_waiting_for_window_lock() -> TestResult {
+    let db = Database::open().await?;
+    let (job, p, l) = ready(&db.pool).await?;
+    lease::mark_attempt_dispatched(&db.pool, &l.fence(), l.attempt_id).await?;
+    let mut locked = db.pool.begin().await?;
+    sqlx::query("SELECT window_seconds FROM account_quota_windows WHERE account_id=$1 AND window_seconds=18000 FOR UPDATE")
+        .bind(p.account_id.0).execute(&mut *locked).await?;
+    let pool = db.pool.clone();
+    let writer = tokio::spawn(async move {
+        let usage = Usage {
+            estimated_5h_delta: 0.25,
+            ..Usage::default()
+        };
+        let params = publication(
+            job.job_id,
+            l.attempt_id,
+            &p.owner_instance,
+            l.job_generation,
+            &usage,
+        );
+        lease::finalize_attempt_and_publish(&pool, &l.fence(), &params).await
+    });
+    tokio::time::timeout(Duration::from_millis(1500), async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT FROM pg_stat_activity WHERE application_name=$1
+                AND wait_event_type='Lock' AND query LIKE '%account_quota_windows%')",
+            )
+            .bind(&db.schema)
+            .fetch_one(&db.admin)
+            .await?;
+            if waiting {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        Ok::<(), sqlx::Error>(())
+    })
+    .await??;
+    let probed_at = sqlx::query_scalar("SELECT clock_timestamp()")
+        .fetch_one(&mut *locked)
+        .await?;
+    locked.commit().await?;
+    assert_eq!(
+        writer.await??,
+        FinalizeOutcome::Published {
+            job_transitioned_to_terminal: true
+        }
+    );
+    let snapshot = quotas::ProbeSnapshot {
+        account_id: p.account_id,
+        model_group: "group",
+        window_seconds: 18000,
+        quota_scope_id: "scope",
+        window_state: "ACTIVE",
+        reported_used: 0.5,
+        probed_at,
+        resets_at: None,
+        is_allowed: true,
+    };
+    assert!(quotas::apply_probe_snapshot(&db.pool, &snapshot).await?);
+    let delta: f64 = sqlx::query_scalar(
+        "SELECT estimated_delta FROM account_quota_windows WHERE account_id=$1
+        AND window_seconds=18000",
+    )
+    .bind(p.account_id.0)
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(delta, 0.25);
+    db.close().await
+}
+
+#[tokio::test]
+async fn job_claim_rechecks_eligibility_deadline_and_generation() -> TestResult {
+    let db = Database::open().await?;
+    let tenant = TenantId::new_v4();
+    let job = new_job(&db.pool, tenant).await?;
+    let p = profile(&db.pool, tenant).await?;
+    let other_tenant_profile = profile(&db.pool, TenantId::new_v4()).await?;
+    assert!(matches!(
+        acquire(&db.pool, &job, &other_tenant_profile).await,
+        Err(DbError::Ineligible(_))
+    ));
+    let snap = quotas::ProbeSnapshot {
+        account_id: p.account_id,
+        model_group: "group",
+        window_seconds: 18000,
+        quota_scope_id: "scope",
+        window_state: "ACTIVE",
+        reported_used: 0.95,
+        probed_at: Utc::now(),
+        resets_at: None,
+        is_allowed: true,
+    };
+    assert!(quotas::apply_probe_snapshot(&db.pool, &snap).await?);
+    assert!(matches!(
+        acquire(&db.pool, &job, &p).await,
+        Err(DbError::QuotaUnavailable)
+    ));
+    let p = profile(&db.pool, tenant).await?;
+    sqlx::query("UPDATE execution_jobs SET deadline_at=clock_timestamp() WHERE id=$1")
+        .bind(job.job_id.0)
+        .execute(&db.pool)
+        .await?;
+    assert!(matches!(
+        acquire(&db.pool, &job, &p).await,
+        Err(DbError::DeadlineExceeded)
+    ));
+    assert_eq!(
+        accounts::get(&db.pool, p.account_id)
+            .await?
+            .lease_generation,
+        0
+    );
+    assert_eq!(counts(&db.pool).await?, (0, 0, 0, 0));
+    let job = new_job(&db.pool, tenant).await?;
+    let generation = jobs::claim_job_for_ingest(&db.pool, job.job_id, "node", "owner", 0).await?;
+    assert!(!jobs::recover_ingest(&db.pool, job.job_id, "node", "other", generation).await?);
+    assert!(jobs::recover_ingest(&db.pool, job.job_id, "node", "owner", generation).await?);
+    assert!(matches!(
+        acquire(&db.pool, &job, &p).await,
+        Err(DbError::LeaseLost)
+    ));
+    let actual: (String, i64) =
+        sqlx::query_as("SELECT status,job_generation FROM execution_jobs WHERE id=$1")
+            .bind(job.job_id.0)
+            .fetch_one(&db.pool)
+            .await?;
+    assert_eq!(actual, ("QUEUED".into(), generation + 1));
+    db.close().await
+}
+
+#[tokio::test]
+async fn failover_requires_origin_policy_and_current_job_owner() -> TestResult {
+    use agenthub_core::eligibility::FailoverContext;
+    let db = Database::open().await?;
+    let (job, origin, first) = ready(&db.pool).await?;
+    let mut candidate = profile(&db.pool, job.tenant_id).await?;
+    let usage = Usage {
+        input_tokens: 10,
+        ..Default::default()
+    };
+    lease::mark_attempt_dispatched(&db.pool, &first.fence(), first.attempt_id).await?;
+    let mut params = publication(
+        job.job_id,
+        first.attempt_id,
+        &origin.owner_instance,
+        first.job_generation,
+        &usage,
+    );
+    params.result = AttemptResult::RateLimited;
+    params.result_artifact_path = None;
+    assert_eq!(
+        lease::finish_rate_limited_attempt(&db.pool, &first.fence(), &params).await?,
+        FinalizeOutcome::Published {
+            job_transitioned_to_terminal: false
+        }
+    );
+    let origin_scope = accounts::get(&db.pool, origin.account_id)
+        .await?
+        .quota_scope_id;
+    let ctx = FailoverContext {
+        origin_account_id: origin.account_id,
+        origin_allow_auto_failover_on_429: true,
+        exhausted_quota_scopes: [origin_scope].into_iter().collect(),
+    };
+    let second = Attempt {
+        number: 2,
+        ..attempt()
+    };
+    let scheduler = Default::default();
+    candidate.owner_instance = "node:stranger".into();
+    let mut claim = AcquireLeaseParams {
+        job: &job,
+        profile: &candidate,
+        expected_job_generation: first.job_generation,
+        attempt: &second,
+        model_group: "group",
+        scheduler: &scheduler,
+        failover: Some(&ctx),
+    };
+    assert!(matches!(
+        lease::acquire_job_and_account_lease(&db.pool, &claim).await,
+        Err(DbError::LeaseLost)
+    ));
+    let owner = ProfileOwner {
+        owner_instance: origin.owner_instance.clone(),
+        ..candidate.clone()
+    };
+    claim.profile = &owner;
+    claim.expected_job_generation -= 1;
+    assert!(matches!(
+        lease::acquire_job_and_account_lease(&db.pool, &claim).await,
+        Err(DbError::LeaseLost)
+    ));
+    claim.expected_job_generation = first.job_generation;
+    sqlx::query("UPDATE cli_accounts SET allow_auto_failover_on_429=false WHERE id=$1")
+        .bind(origin.account_id.0)
+        .execute(&db.pool)
+        .await?;
+    assert!(matches!(
+        lease::acquire_job_and_account_lease(&db.pool, &claim).await,
+        Err(DbError::Ineligible(_))
+    ));
+    sqlx::query("UPDATE cli_accounts SET allow_auto_failover_on_429=true WHERE id=$1")
+        .bind(origin.account_id.0)
+        .execute(&db.pool)
+        .await?;
+    let lease = lease::acquire_job_and_account_lease(&db.pool, &claim).await?;
+    assert_eq!(lease.job_generation, first.job_generation + 1);
+    assert!(!lease::heartbeat_lease(&db.pool, &first.fence(), 30).await?);
+    assert_eq!(counts(&db.pool).await?, (2, 2, 1, 0));
+    db.close().await
+}

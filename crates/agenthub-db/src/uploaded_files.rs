@@ -1,0 +1,74 @@
+use crate::DbError;
+use agenthub_core::TenantId;
+use chrono::{DateTime, Utc};
+use sqlx::{FromRow, PgPool};
+use uuid::Uuid;
+
+#[derive(Debug, FromRow)]
+pub struct UploadedFile {
+    pub id: Uuid,
+    pub tenant_id: Uuid,
+    pub node_id: String,
+    pub purpose: String,
+    pub original_filename: String,
+    pub detected_format: String,
+    pub storage_path: String,
+    pub size_bytes: i64,
+    pub sha256: String,
+    pub expires_at: DateTime<Utc>,
+}
+
+pub async fn register(pool: &PgPool, f: &UploadedFile) -> Result<(), DbError> {
+    if f.sha256.len() != 64 || !f.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(DbError::Invalid("SHA-256 digest"));
+    }
+    sqlx::query(
+        "INSERT INTO uploaded_files(id,tenant_id,node_id,purpose,original_filename,detected_format,
+        storage_path,size_bytes,sha256,expires_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)",
+    )
+    .bind(f.id)
+    .bind(f.tenant_id)
+    .bind(&f.node_id)
+    .bind(&f.purpose)
+    .bind(&f.original_filename)
+    .bind(&f.detected_format)
+    .bind(&f.storage_path)
+    .bind(f.size_bytes)
+    .bind(&f.sha256)
+    .bind(f.expires_at)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+pub async fn get(
+    pool: &PgPool,
+    tenant: TenantId,
+    id: Uuid,
+) -> Result<Option<UploadedFile>, DbError> {
+    Ok(sqlx::query_as(
+        "SELECT * FROM uploaded_files WHERE id=$1 AND tenant_id=$2 AND deleted_at IS NULL
+        AND expires_at>clock_timestamp()",
+    )
+    .bind(id)
+    .bind(tenant.0)
+    .fetch_optional(pool)
+    .await?)
+}
+pub async fn mark_deleted(
+    pool: &PgPool,
+    tenant: TenantId,
+    id: Uuid,
+    node: &str,
+) -> Result<bool, DbError> {
+    Ok(sqlx::query(
+        "UPDATE uploaded_files SET deleted_at=clock_timestamp() WHERE id=$1 AND tenant_id=$2
+        AND node_id=$3 AND deleted_at IS NULL",
+    )
+    .bind(id)
+    .bind(tenant.0)
+    .bind(node)
+    .execute(pool)
+    .await?
+    .rows_affected()
+        == 1)
+}

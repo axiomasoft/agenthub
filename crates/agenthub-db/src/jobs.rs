@@ -1,0 +1,358 @@
+use crate::{DbError, Tx, begin, outbox};
+use agenthub_core::{AttemptId, JobId, TenantId, models::JobContext};
+use chrono::{DateTime, Utc};
+use sqlx::{FromRow, PgPool};
+use uuid::Uuid;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum CreateOutcome {
+    Created(JobId),
+    Existing(JobId),
+}
+
+pub async fn create_job_idempotent(
+    pool: &PgPool,
+    job: &JobContext,
+    request_sha256: &str,
+    node_id: &str,
+    manifest: &str,
+    max_concurrent_jobs: i64,
+) -> Result<CreateOutcome, DbError> {
+    let mut tx = begin(pool).await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1::uuid::text))")
+        .bind(job.tenant_id.0)
+        .execute(&mut *tx)
+        .await?;
+    if let Some(key) = &job.idempotency_key {
+        let existing: Option<(Uuid,String)> = sqlx::query_as(
+            "SELECT id, request_sha256 FROM execution_jobs WHERE tenant_id=$1 AND idempotency_key=$2")
+            .bind(job.tenant_id.0).bind(key).fetch_optional(&mut *tx).await?;
+        if let Some((id, hash)) = existing {
+            if hash != request_sha256 {
+                return Err(DbError::IdempotencyConflict);
+            }
+            tx.commit().await?;
+            return Ok(CreateOutcome::Existing(id.into()));
+        }
+    }
+    let count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM execution_jobs WHERE tenant_id=$1
+        AND status IN ('QUEUED','INGESTING','RUNNING','VALIDATING','REPAIRING')",
+    )
+    .bind(job.tenant_id.0)
+    .fetch_one(&mut *tx)
+    .await?;
+    if count >= max_concurrent_jobs {
+        return Err(DbError::ConcurrentJobLimit);
+    }
+    sqlx::query(
+        "INSERT INTO execution_jobs(id,tenant_id,node_id,caller_project,idempotency_key,
+        request_sha256,execution_mode,preset_slug,preset_version,request_manifest_path,deadline_at)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)",
+    )
+    .bind(job.job_id.0)
+    .bind(job.tenant_id.0)
+    .bind(node_id)
+    .bind(&job.caller_project)
+    .bind(&job.idempotency_key)
+    .bind(request_sha256)
+    .bind(match job.execution_mode {
+        agenthub_core::models::ExecutionMode::Async => "async",
+        agenthub_core::models::ExecutionMode::Sync => "sync",
+        agenthub_core::models::ExecutionMode::Sse => "sse",
+    })
+    .bind(&job.preset_slug)
+    .bind(job.preset_version)
+    .bind(manifest)
+    .bind(job.deadline_at)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(CreateOutcome::Created(job.job_id))
+}
+
+#[derive(FromRow)]
+pub(crate) struct LockedJob {
+    pub tenant_id: Uuid,
+    pub node_id: String,
+    pub status: String,
+    pub owner_instance: Option<String>,
+    pub job_generation: i64,
+    pub winning_attempt_id: Option<Uuid>,
+    pub cancel_requested_at: Option<DateTime<Utc>>,
+    pub pinned_account_id: Option<Uuid>,
+}
+impl LockedJob {
+    pub fn terminal(&self) -> bool {
+        matches!(
+            self.status.as_str(),
+            "COMPLETED" | "FAILED" | "VALIDATION_FAILED" | "CANCELLED" | "UNKNOWN_OUTCOME"
+        )
+    }
+
+    pub fn check_claim(
+        &self,
+        node: &str,
+        owner: &str,
+        generation: i64,
+        allow_running: bool,
+    ) -> Result<(), DbError> {
+        let eligible = match self.status.as_str() {
+            "QUEUED" => self.owner_instance.is_none(),
+            "INGESTING" => self.owner_instance.as_deref() == Some(owner),
+            "RUNNING" => allow_running && self.owner_instance.as_deref() == Some(owner),
+            _ => false,
+        };
+        if !eligible
+            || self.node_id != node
+            || self.job_generation != generation
+            || self.cancel_requested_at.is_some()
+        {
+            return Err(DbError::LeaseLost);
+        }
+        Ok(())
+    }
+}
+pub(crate) async fn lock(
+    tx: &mut Tx<'_>,
+    id: JobId,
+    skip_locked: bool,
+) -> Result<LockedJob, DbError> {
+    let base = "SELECT tenant_id,node_id,status,owner_instance,job_generation,winning_attempt_id,
+        cancel_requested_at,pinned_account_id FROM execution_jobs WHERE id=$1 FOR UPDATE";
+    let sql = if skip_locked {
+        format!("{base} SKIP LOCKED")
+    } else {
+        base.to_owned()
+    };
+    sqlx::query_as(&sql)
+        .bind(id.0)
+        .fetch_optional(&mut **tx)
+        .await?
+        .ok_or(if skip_locked {
+            DbError::LeaseConflict
+        } else {
+            DbError::NotFound
+        })
+}
+
+pub async fn claim_job_for_ingest(
+    pool: &PgPool,
+    id: JobId,
+    node: &str,
+    owner: &str,
+    expected_generation: i64,
+) -> Result<i64, DbError> {
+    let mut tx = begin(pool).await?;
+    let job = lock(&mut tx, id, true).await?;
+    job.check_claim(node, owner, expected_generation, false)?;
+    if job.status != "QUEUED" {
+        return Err(DbError::LeaseLost);
+    }
+    let sql = "UPDATE execution_jobs SET status='INGESTING',owner_instance=$2,
+        job_generation=job_generation+1 WHERE id=$1 AND job_generation=$3 AND clock_timestamp()<deadline_at
+        RETURNING job_generation";
+    let generation = sqlx::query_scalar(sql)
+        .bind(id.0)
+        .bind(owner)
+        .bind(expected_generation)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(DbError::DeadlineExceeded)?;
+    tx.commit().await?;
+    Ok(generation)
+}
+
+#[derive(Clone, Debug)]
+pub struct Attempt {
+    pub id: AttemptId,
+    pub number: i32,
+    pub route_name: String,
+    pub resolved_model: String,
+}
+
+pub(crate) async fn ensure_no_inflight(tx: &mut Tx<'_>, job: JobId) -> Result<(), DbError> {
+    let busy: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT FROM execution_attempts WHERE job_id=$1 AND status='RUNNING')
+        OR EXISTS(SELECT FROM account_leases WHERE job_id=$1 AND state IN ('ACTIVE','RECLAIMING'))",
+    )
+    .bind(job.0)
+    .fetch_one(&mut **tx)
+    .await?;
+    if busy {
+        return Err(DbError::LeaseConflict);
+    }
+    Ok(())
+}
+
+pub async fn claim_job_for_http_fallback(
+    pool: &PgPool,
+    id: JobId,
+    node: &str,
+    owner: &str,
+    generation: i64,
+    attempt: &Attempt,
+) -> Result<i64, DbError> {
+    let mut tx = begin(pool).await?;
+    lock(&mut tx, id, true)
+        .await?
+        .check_claim(node, owner, generation, true)?;
+    ensure_no_inflight(&mut tx, id).await?;
+    let generation = sqlx::query_scalar(
+        "UPDATE execution_jobs SET status='RUNNING',owner_instance=$2,
+        job_generation=job_generation+1,pinned_account_id=NULL WHERE id=$1 AND job_generation=$3
+        AND clock_timestamp()<deadline_at RETURNING job_generation",
+    )
+    .bind(id.0)
+    .bind(owner)
+    .bind(generation)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(DbError::DeadlineExceeded)?;
+    let sql = "INSERT INTO execution_attempts(id,job_id,attempt_number,route_tier,route_name,resolved_model)
+        VALUES($1,$2,$3,'http_fallback',$4,$5)";
+    sqlx::query(sql)
+        .bind(attempt.id.0)
+        .bind(id.0)
+        .bind(attempt.number)
+        .bind(&attempt.route_name)
+        .bind(&attempt.resolved_model)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(generation)
+}
+
+pub async fn mark_http_attempt_dispatched(
+    pool: &PgPool,
+    id: JobId,
+    owner: &str,
+    generation: i64,
+    attempt: AttemptId,
+) -> Result<(), DbError> {
+    let mut tx = begin(pool).await?;
+    let job = lock(&mut tx, id, false).await?;
+    job.check_claim(&job.node_id, owner, generation, true)?;
+    let updated = sqlx::query(
+        "UPDATE execution_attempts SET dispatched_at=clock_timestamp() FROM execution_jobs j
+        WHERE execution_attempts.id=$1 AND job_id=j.id AND j.id=$2 AND j.status='RUNNING'
+        AND route_tier='http_fallback' AND execution_attempts.status='RUNNING'
+        AND dispatched_at IS NULL AND clock_timestamp()<j.deadline_at",
+    )
+    .bind(attempt.0)
+    .bind(id.0)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if updated == 0 {
+        return Err(DbError::LeaseLost);
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum CancelOutcome {
+    Cancelled,
+    Requested,
+    AlreadyTerminal,
+}
+
+pub async fn request_cancel(
+    pool: &PgPool,
+    tenant: TenantId,
+    id: JobId,
+) -> Result<CancelOutcome, DbError> {
+    let mut tx = begin(pool).await?;
+    let job = lock(&mut tx, id, false).await?;
+    if job.tenant_id != tenant.0 {
+        return Err(DbError::NotFound);
+    }
+    let outcome = if job.terminal() {
+        CancelOutcome::AlreadyTerminal
+    } else if job.status == "QUEUED" {
+        sqlx::query(
+            "UPDATE execution_jobs SET status='CANCELLED',cancel_requested_at=clock_timestamp(),
+            finished_at=clock_timestamp() WHERE id=$1 AND status='QUEUED'",
+        )
+        .bind(id.0)
+        .execute(&mut *tx)
+        .await?;
+        outbox::enqueue(&mut tx, tenant.0, id.0, "CANCELLED").await?;
+        CancelOutcome::Cancelled
+    } else {
+        let sql = "UPDATE execution_jobs SET cancel_requested_at=COALESCE(cancel_requested_at,clock_timestamp())
+            WHERE id=$1";
+        sqlx::query(sql).bind(id.0).execute(&mut *tx).await?;
+        CancelOutcome::Requested
+    };
+    tx.commit().await?;
+    Ok(outcome)
+}
+
+/// Reconcile an ingest worker once its node supervisor confirms the process tree is empty.
+pub async fn recover_ingest(
+    pool: &PgPool,
+    id: JobId,
+    node: &str,
+    owner: &str,
+    generation: i64,
+) -> Result<bool, DbError> {
+    let mut tx = begin(pool).await?;
+    let job = lock(&mut tx, id, false).await?;
+    if job.node_id != node
+        || job.status != "INGESTING"
+        || job.owner_instance.as_deref() != Some(owner)
+        || job.job_generation != generation
+    {
+        return Ok(false);
+    }
+    let sql = "WITH recovery AS (SELECT CASE WHEN cancel_requested_at IS NOT NULL
+        THEN 'CANCELLED' WHEN clock_timestamp()>=deadline_at THEN 'FAILED' ELSE 'QUEUED' END AS status
+        FROM execution_jobs WHERE id=$1)
+        UPDATE execution_jobs j SET owner_instance=NULL,job_generation=job_generation+1,status=r.status,
+        error_code=CASE WHEN r.status='FAILED' THEN 'DEADLINE_EXCEEDED' END,
+        finished_at=CASE WHEN r.status<>'QUEUED' THEN clock_timestamp() END FROM recovery r WHERE j.id=$1 RETURNING j.status";
+    let status: String = sqlx::query_scalar(sql)
+        .bind(id.0)
+        .fetch_one(&mut *tx)
+        .await?;
+    if status != "QUEUED" {
+        outbox::enqueue(&mut tx, job.tenant_id, id.0, &status).await?;
+    }
+    tx.commit().await?;
+    Ok(true)
+}
+
+/// Tenant-scoped metadata for idempotent replay, status polling and result retrieval.
+#[derive(FromRow, Debug)]
+pub struct JobRecord {
+    pub id: Uuid,
+    pub tenant_id: Uuid,
+    pub node_id: String,
+    pub status: String,
+    pub owner_instance: Option<String>,
+    pub job_generation: i64,
+    pub request_manifest_path: String,
+    pub snapshot_dir: Option<String>,
+    pub snapshot_sha256: Option<String>,
+    pub winning_attempt_id: Option<Uuid>,
+    pub result_artifact_path: Option<String>,
+    pub artifact_purged_at: Option<DateTime<Utc>>,
+    pub error_code: Option<String>,
+    pub error_message: Option<String>,
+    pub total_cost_usd: rust_decimal::Decimal,
+    pub deadline_at: DateTime<Utc>,
+    pub cancel_requested_at: Option<DateTime<Utc>>,
+    pub finished_at: Option<DateTime<Utc>>,
+}
+
+pub async fn get(pool: &PgPool, tenant: TenantId, id: JobId) -> Result<Option<JobRecord>, DbError> {
+    Ok(
+        sqlx::query_as("SELECT * FROM execution_jobs WHERE tenant_id=$1 AND id=$2")
+            .bind(tenant.0)
+            .bind(id.0)
+            .fetch_optional(pool)
+            .await?,
+    )
+}
