@@ -4,6 +4,7 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
 use crate::models::ProviderKind;
+pub use crate::pamws::SchedulerConfig;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentHubConfig {
@@ -92,38 +93,6 @@ pub struct LeaseConfig {
     pub ttl_secs: u64,
     pub heartbeat_interval_secs: u64,
     pub reaper_interval_secs: u64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
-pub struct SchedulerConfig {
-    pub max_5h_utilization: f64,
-    pub max_7d_utilization: f64,
-    pub weight_7d: f64,
-    pub weight_5h: f64,
-    pub urgency_cap: f64,
-    pub min_tau_7d: f64,
-    pub min_tau_5h: f64,
-    pub beta_warm: f64,
-    pub unknown_window_assumed_remaining: f64,
-    pub warm_worker_idle_ttl_secs: u64,
-}
-
-impl Default for SchedulerConfig {
-    fn default() -> Self {
-        Self {
-            max_5h_utilization: 0.94,
-            max_7d_utilization: 0.96,
-            weight_7d: 0.65,
-            weight_5h: 0.35,
-            urgency_cap: 3.5,
-            min_tau_7d: 0.02,
-            min_tau_5h: 0.05,
-            beta_warm: 1.0,
-            unknown_window_assumed_remaining: 0.5,
-            warm_worker_idle_ttl_secs: 300,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

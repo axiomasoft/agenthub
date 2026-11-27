@@ -14,7 +14,7 @@ embacle.workspace = true
 calamine.workspace = true
 zip.workspace = true
 quick-xml.workspace = true
-jsonschema.workspace = true
+jsonschema = { workspace = true, features = ["resolve-file", "resolve-http"] }
 rust_decimal.workspace = true
 reqwest.workspace = true
 serde.workspace = true
