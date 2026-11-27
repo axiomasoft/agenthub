@@ -1,0 +1,30 @@
+[package]
+name = "agenthub-auth"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+agenthub-core.workspace = true
+agenthub-db.workspace = true
+agenthub-sandbox.workspace = true
+tokio.workspace = true
+portable-pty.workspace = true
+dashmap.workspace = true
+reqwest.workspace = true
+url.workspace = true
+nix.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+hmac.workspace = true
+hex.workspace = true
+subtle.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+thiserror.workspace = true
+tracing.workspace = true

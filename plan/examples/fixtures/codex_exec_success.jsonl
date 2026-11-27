@@ -1,0 +1,4 @@
+{"type":"thread.started","thread_id":"thr_01abc"}
+{"type":"turn.started","turn_id":"turn_01"}
+{"type":"item.completed","item":{"id":"item_1","type":"agent_message","text":"Audit written to /out/result.json"}}
+{"type":"turn.completed","turn_id":"turn_01","usage":{"input_tokens":8420,"cached_input_tokens":7900,"output_tokens":310}}

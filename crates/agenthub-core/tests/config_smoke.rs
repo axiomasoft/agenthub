@@ -1,0 +1,167 @@
+use agenthub_core::{
+    config::{AgentHubConfig, CgroupMode},
+    models::{AgentPreset, ProviderKind, ReasoningEffort, SandboxPolicy},
+};
+use rust_decimal::Decimal;
+
+const EXAMPLE_CONFIG: &str = include_str!("../../../config/agenthub.example.toml");
+
+#[test]
+fn example_config_deserializes_with_all_limits() -> Result<(), toml::de::Error> {
+    let config: AgentHubConfig = toml::from_str(EXAMPLE_CONFIG)?;
+
+    assert!(config.server.bind_addr.ip().is_loopback());
+    assert_eq!(config.sandbox.cgroup_mode, CgroupMode::StrictV2);
+    assert_eq!(config.cli_bundles.len(), 4);
+    assert!(config.cli_bundles[&ProviderKind::Codex].enabled);
+    assert_eq!(config.http_pricing.len(), 2);
+    assert_eq!(config.http_fallbacks.len(), 2);
+
+    let server = &config.server;
+    assert_eq!(server.shutdown_grace_secs, 30);
+    assert_eq!(server.max_request_body_bytes, 115_343_360);
+
+    let database = &config.database;
+    assert_eq!(database.max_connections, 20);
+    assert_eq!(database.acquire_timeout_secs, 5);
+    assert_eq!(database.lock_timeout_ms, 2_000);
+
+    let sandbox = &config.sandbox;
+    assert_eq!(sandbox.ingest_memory_max_bytes, 536_870_912);
+    assert_eq!(sandbox.ingest_pids_max, 32);
+    assert_eq!(sandbox.attempt_memory_max_bytes, 2_147_483_648);
+    assert_eq!(sandbox.attempt_pids_max, 128);
+    assert_eq!(sandbox.scratch_tmpfs_bytes, 268_435_456);
+    assert_eq!(sandbox.max_result_artifact_bytes, 16_777_216);
+
+    let leases = &config.leases;
+    assert_eq!(leases.ttl_secs, 30);
+    assert_eq!(leases.heartbeat_interval_secs, 10);
+    assert_eq!(leases.reaper_interval_secs, 5);
+
+    let scheduler = &config.scheduler;
+    assert_eq!(scheduler.max_5h_utilization, 0.94);
+    assert_eq!(scheduler.max_7d_utilization, 0.96);
+    assert_eq!(scheduler.weight_7d, 0.65);
+    assert_eq!(scheduler.weight_5h, 0.35);
+    assert_eq!(scheduler.urgency_cap, 3.5);
+    assert_eq!(scheduler.min_tau_7d, 0.02);
+    assert_eq!(scheduler.min_tau_5h, 0.05);
+    assert_eq!(scheduler.beta_warm, 1.0);
+    assert_eq!(scheduler.unknown_window_assumed_remaining, 0.5);
+    assert_eq!(scheduler.warm_worker_idle_ttl_secs, 300);
+
+    let timeouts = &config.timeouts;
+    assert_eq!(timeouts.upload_timeout_secs, 120);
+    assert_eq!(timeouts.queue_wait_timeout_secs, 60);
+    assert_eq!(timeouts.spawn_timeout_secs, 10);
+    assert_eq!(timeouts.handshake_timeout_secs, 15);
+    assert_eq!(timeouts.idle_no_progress_timeout_secs, 180);
+    assert_eq!(timeouts.job_deadline_secs, 480);
+    assert_eq!(timeouts.ingest_timeout_secs, 60);
+    assert_eq!(timeouts.probe_rpc_timeout_secs, 10);
+
+    let ingest_limits = &config.ingest_limits;
+    assert_eq!(ingest_limits.max_total_upload_bytes, 104_857_600);
+    assert_eq!(ingest_limits.max_part_bytes, 52_428_800);
+    assert_eq!(ingest_limits.max_files, 32);
+    assert_eq!(ingest_limits.max_parts, 48);
+    assert_eq!(ingest_limits.max_concurrent_uploads_per_tenant, 4);
+    assert_eq!(ingest_limits.max_zip_entries, 2_000);
+    assert_eq!(ingest_limits.max_zip_entry_uncompressed_bytes, 33_554_432);
+    assert_eq!(ingest_limits.max_zip_total_uncompressed_bytes, 134_217_728);
+    assert_eq!(ingest_limits.max_zip_compression_ratio, 100);
+    assert_eq!(ingest_limits.max_sheets, 64);
+    assert_eq!(ingest_limits.max_rows_per_sheet, 50_000);
+    assert_eq!(ingest_limits.max_cols_per_sheet, 256);
+    assert_eq!(ingest_limits.max_cells_per_workbook, 500_000);
+    assert_eq!(ingest_limits.max_shared_strings_bytes, 33_554_432);
+    assert_eq!(ingest_limits.max_ole_file_bytes, 33_554_432);
+    assert_eq!(ingest_limits.max_ole_streams, 256);
+    assert_eq!(ingest_limits.max_xml_depth, 64);
+    assert_eq!(ingest_limits.max_xml_nodes, 500_000);
+    assert_eq!(ingest_limits.max_xml_attrs_per_node, 128);
+    assert_eq!(ingest_limits.max_xml_text_bytes, 67_108_864);
+    assert_eq!(ingest_limits.max_schema_bytes, 262_144);
+    assert_eq!(ingest_limits.max_pdf_pages, 200);
+    assert_eq!(ingest_limits.max_ocr_pixels_per_page, 25_000_000);
+    assert_eq!(ingest_limits.max_ocr_output_bytes, 33_554_432);
+
+    assert_eq!(config.docling_ocr.timeout_secs, 120);
+
+    let webhooks = &config.webhooks;
+    assert_eq!(webhooks.worker_poll_interval_secs, 2);
+    assert_eq!(webhooks.batch_size, 20);
+    assert_eq!(webhooks.claim_ttl_secs, 60);
+    assert_eq!(webhooks.request_timeout_secs, 10);
+    assert_eq!(webhooks.max_attempts, 6);
+
+    let retention = &config.retention;
+    assert_eq!(retention.orphan_runtime_max_age_secs, 3_600);
+    assert_eq!(retention.uploads_ttl_hours, 24);
+    assert_eq!(retention.files_ttl_hours, 24);
+    assert_eq!(retention.results_ttl_hours, 24);
+    assert_eq!(retention.auth_sessions_ttl_hours, 24);
+    assert_eq!(retention.webhook_delivered_ttl_days, 7);
+    assert_eq!(retention.webhook_dead_letter_ttl_days, 30);
+    assert_eq!(retention.job_metadata_ttl_days, 90);
+
+    for (fallback, max_context_tokens) in config.http_fallbacks.iter().zip([64_000, 128_000]) {
+        assert_eq!(fallback.max_context_tokens, max_context_tokens);
+        assert_eq!(fallback.timeout_secs, 120);
+        assert!(config.http_pricing.contains_key(&fallback.default_model));
+    }
+    Ok(())
+}
+
+#[test]
+fn seed_presets_deserialize_with_prompts_and_methodology() -> Result<(), toml::de::Error> {
+    let presets = [
+        (
+            include_str!("../../../config/seed_presets/smeta-auditor-421pr.toml"),
+            "smeta-auditor-421pr",
+            true,
+        ),
+        (
+            include_str!("../../../config/seed_presets/ks2-contract-matcher.toml"),
+            "ks2-contract-matcher",
+            true,
+        ),
+        (
+            include_str!("../../../config/seed_presets/code-architect.toml"),
+            "code-architect",
+            false,
+        ),
+    ];
+
+    for (source, slug, validates_smeta) in presets {
+        let preset: AgentPreset = toml::from_str(source)?;
+        assert_eq!(preset.slug, slug);
+        assert!(!preset.system_prompt.trim().is_empty(), "{slug}");
+        assert_eq!(preset.sandbox_policy, SandboxPolicy::DocRead);
+        assert_eq!(preset.reasoning_effort, ReasoningEffort::High);
+        assert_eq!(preset.enable_smeta_validator, validates_smeta);
+        assert_eq!(preset.max_repair_turns, u8::from(validates_smeta));
+
+        if validates_smeta {
+            let Some(methodology) = preset.methodology_config else {
+                panic!("missing methodology_config for {slug}");
+            };
+            assert_eq!(preset.max_reasoning_effort, ReasoningEffort::XHigh);
+            assert_eq!(preset.skills_enabled, ["minstroy-421pr-rules"]);
+            assert_eq!(
+                preset.default_json_schema_path.as_deref(),
+                Some("smeta_audit_result.v1.schema.json")
+            );
+            assert_eq!(methodology.version, "421pr-2024");
+            assert_eq!(methodology.rounding_scale, 2);
+            assert_eq!(methodology.line_tolerance, Decimal::new(2, 2));
+            assert_eq!(methodology.section_tolerance, Decimal::new(5, 2));
+            assert_eq!(methodology.vat_rate, Decimal::new(20, 2));
+        } else {
+            assert!(preset.methodology_config.is_none());
+            assert_eq!(preset.max_reasoning_effort, ReasoningEffort::Max);
+        }
+    }
+    Ok(())
+}

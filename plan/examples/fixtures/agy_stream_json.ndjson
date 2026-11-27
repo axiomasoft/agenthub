@@ -1,0 +1,3 @@
+{"event":"session_started","conversation_id":"conv-warm-01","model":"gemini-4-hydrogen"}
+{"event":"assistant_delta","delta":"{\"status\":\"working\"}"}
+{"event":"result","status":"SUCCESS","conversation_id":"conv-warm-01","structured_output":{"ok":true,"checked_cells":["ЛСР!H142"]},"usage":{"input_tokens":1500,"cache_read_tokens":11200,"output_tokens":180,"thinking_tokens":220}}

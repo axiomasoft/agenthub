@@ -1,0 +1,21 @@
+[package]
+name = "agenthub-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+rust_decimal.workspace = true
+sha2.workspace = true
+hex.workspace = true
+thiserror.workspace = true
+jsonschema.workspace = true

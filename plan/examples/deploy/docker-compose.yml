@@ -1,0 +1,99 @@
+# Docker Compose профиль (dev / контейнеризованное развёртывание).
+# ВАЖНО:
+# 1. Для production-изоляции cgroup v2 (`cgroup_mode = "strict_v2"`) рекомендуемый профиль — systemd (`agenthub.service` с `Delegate=yes`).
+# 2. В Compose `agenthub-server` слушает `0.0.0.0:8080` во внутренней сети `app_net`, Nginx проксирует на `http://agenthub-server:8080`
+#    (см. `nginx.compose.conf`), а `docling-ocr` изолирован в отдельной `internal: true` сети `ocr_internal` (без доступа в интернет и без доступа к PostgreSQL!).
+# 3. `stop_grace_period: 45s` превышает `server.shutdown_grace_secs = 30`.
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: agenthub
+      POSTGRES_USER: agenthub
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    networks:
+      - db_net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U agenthub -d agenthub"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  agenthub-server:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    restart: unless-stopped
+    stop_signal: SIGTERM
+    stop_grace_period: 45s
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgres://agenthub:${POSTGRES_PASSWORD}@postgres:5432/agenthub
+      AGENTHUB_ADMIN_TOKEN: ${AGENTHUB_ADMIN_TOKEN:?set AGENTHUB_ADMIN_TOKEN}
+      AGENTHUB_CLIENT_KEY_PEPPER: ${AGENTHUB_CLIENT_KEY_PEPPER:?set AGENTHUB_CLIENT_KEY_PEPPER}
+      # Compose-специфичные переопределения поверх /etc/agenthub/agenthub.toml:
+      AGENTHUB_SERVER_BIND_ADDR: "0.0.0.0:8080"
+      AGENTHUB_SANDBOX_CGROUP_MODE: "fallback_pgroup"
+      AGENTHUB_DOCLING_OCR_BASE_URL: "http://docling-ocr:8091"
+      # В коде также принудительно подавлены embacle::http_api=warn и embacle::vendor_log=error
+      RUST_LOG: info,agenthub=info,embacle::http_api=warn,embacle::vendor_log=error
+    volumes:
+      - agenthub_data:/var/lib/agenthub
+      # Полные RO-комплекты официальных CLI (включая соседние бинарники и ресурсы):
+      - ${CLI_BUNDLES_DIR:-/opt/cli-bundles}:/opt/cli-bundles:ro
+    networks:
+      - app_net
+      - db_net
+      - ocr_internal
+
+  nginx:
+    image: nginx:1.27-alpine
+    restart: unless-stopped
+    depends_on:
+      - agenthub-server
+    ports:
+      - "443:443"
+    volumes:
+      - ./nginx.compose.conf:/etc/nginx/conf.d/default.conf:ro
+      - ${TLS_CERTS_DIR:-/etc/agenthub/certs}:/etc/nginx/certs:ro
+    networks:
+      - app_net
+
+  # Опциональный сайдкар OCR только для сканированных PDF (запускается с --profile ocr).
+  # Находится ТОЛЬКО в `ocr_internal` (internal: true -> без интернета и без доступа к PostgreSQL!).
+  docling-ocr:
+    profiles: ["ocr"]
+    build:
+      context: ./docling-ocr
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:size=512M
+    deploy:
+      resources:
+        limits:
+          memory: 4G
+          cpus: "2.0"
+    networks:
+      - ocr_internal
+
+networks:
+  app_net:
+    driver: bridge
+  db_net:
+    driver: bridge
+    internal: true
+  ocr_internal:
+    driver: bridge
+    internal: true
+
+volumes:
+  pg_data:
+  agenthub_data:

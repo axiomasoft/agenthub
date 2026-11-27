@@ -1,0 +1,64 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://agenthub.internal/schemas/manifest.v1.schema.json",
+  "title": "WorkspaceManifestV1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "job_id",
+    "created_at",
+    "untrusted_data_notice",
+    "files",
+    "normalized_artifacts"
+  ],
+  "properties": {
+    "schema_version": { "const": "1.0" },
+    "job_id": { "type": "string", "format": "uuid" },
+    "created_at": { "type": "string", "format": "date-time" },
+    "untrusted_data_notice": { "type": "string", "minLength": 10 },
+    "files": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["file_id", "original_filename", "detected_format", "raw_path", "size_bytes", "sha256"],
+        "properties": {
+          "file_id": { "type": "string", "format": "uuid" },
+          "original_filename": { "type": "string", "maxLength": 255 },
+          "detected_format": {
+            "type": "string",
+            "enum": ["xlsx", "xls", "xlsb", "xml_gge", "pdf", "csv", "txt", "image"]
+          },
+          "raw_path": {
+            "type": "string",
+            "pattern": "^/workspace/raw/[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)*\\.[A-Za-z0-9]{1,10}$"
+          },
+          "size_bytes": { "type": "integer", "minimum": 0 },
+          "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+        }
+      }
+    },
+    "normalized_artifacts": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["kind", "path", "source_file_id", "sha256"],
+        "properties": {
+          "kind": {
+            "type": "string",
+            "enum": ["workbook_summary", "formula_audit", "source_index", "estimate_section", "gge_tree", "pdf_tables_html", "pdf_page_ref"]
+          },
+          "path": {
+            "type": "string",
+            "pattern": "^/workspace/(?:normalized|raw/pdf_pages)/[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)*\\.[A-Za-z0-9]{1,10}$"
+          },
+          "source_file_id": { "type": "string", "format": "uuid" },
+          "row_count": { "type": "integer", "minimum": 0 },
+          "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+        }
+      }
+    }
+  }
+}

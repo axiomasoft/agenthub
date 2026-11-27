@@ -1,0 +1,63 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://agenthub.internal/schemas/request_manifest.v1.schema.json",
+  "title": "DurableRequestManifestV1",
+  "description": "Долговечный снимок входных параметров и политик задачи, сохраняемый (fsync) ДО выдачи 202 Accepted для 100% воспроизводимого исполнения после рестарта.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "job_id",
+    "tenant_id",
+    "caller_project",
+    "execution_mode",
+    "instructions",
+    "effective_routing_policy",
+    "effective_max_cost_usd",
+    "allow_external_egress",
+    "allow_paid_fallback",
+    "allow_retry_on_unknown_outcome",
+    "deadline_at",
+    "uploaded_files"
+  ],
+  "properties": {
+    "schema_version": { "const": "1.0" },
+    "job_id": { "type": "string", "format": "uuid" },
+    "tenant_id": { "type": "string", "format": "uuid" },
+    "caller_project": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "execution_mode": { "type": "string", "enum": ["sync", "sse", "async"] },
+    "preset_slug": { "type": ["string", "null"] },
+    "preset_version": { "type": ["integer", "null"], "minimum": 1 },
+    "instructions": { "type": "string", "maxLength": 1048576 },
+    "allowed_overrides": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "reasoning_effort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max"] },
+        "routing_hint": { "type": "string", "maxLength": 64 }
+      }
+    },
+    "custom_json_schema": { "type": ["object", "null"] },
+    "effective_routing_policy": { "type": "object" },
+    "effective_max_cost_usd": { "type": "string", "pattern": "^[0-9]{1,8}(\\.[0-9]{1,6})?$" },
+    "allow_external_egress": { "type": "boolean" },
+    "allow_paid_fallback": { "type": "boolean" },
+    "allow_retry_on_unknown_outcome": { "type": "boolean" },
+    "deadline_at": { "type": "string", "format": "date-time" },
+    "uploaded_files": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["file_id", "original_filename", "server_rel_path", "size_bytes", "sha256"],
+        "properties": {
+          "file_id": { "type": "string", "format": "uuid" },
+          "original_filename": { "type": "string", "maxLength": 255 },
+          "server_rel_path": { "type": "string", "pattern": "^[0-9a-f-]+\\.bin$" },
+          "size_bytes": { "type": "integer", "minimum": 0 },
+          "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,88 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/agenthub-core",
+    "crates/agenthub-db",
+    "crates/agenthub-sandbox",
+    "crates/agenthub-runners",
+    "crates/agenthub-auth",
+    "crates/agenthub-ingest",
+    "crates/agenthub-server",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99.1"
+license = "Apache-2.0"
+
+[workspace.lints.rust]
+unsafe_code = "warn"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+dbg_macro = "deny"
+todo = "warn"
+
+# Каждый крейт в crates/agenthub-*/Cargo.toml ОБЯЗАН наследовать:
+#   version.workspace = true
+#   edition.workspace = true
+#   rust-version.workspace = true
+#   license.workspace = true
+#   [lints]
+#   workspace = true
+
+[workspace.dependencies]
+# Внутренние крейты workspace
+agenthub-core    = { path = "crates/agenthub-core" }
+agenthub-db      = { path = "crates/agenthub-db" }
+agenthub-sandbox = { path = "crates/agenthub-sandbox" }
+agenthub-runners = { path = "crates/agenthub-runners" }
+agenthub-auth    = { path = "crates/agenthub-auth" }
+agenthub-ingest  = { path = "crates/agenthub-ingest" }
+
+# Верифицированное ядро LLM-абстракций, декораторов и HTTP-фолбэков (точная версия =0.48.1!)
+embacle = { version = "=0.48.1", default-features = false, features = ["http-api"] }
+
+# Асинхронный рантайм, веб-сервер, стриминг и работа с процессами / PTY
+tokio        = { version = "1.43", features = ["full"] }
+tokio-stream = "0.1"
+tokio-util   = { version = "0.7", features = ["rt"] }
+axum         = { version = "0.8", features = ["multipart", "ws", "macros"] }
+tower        = "0.5"
+tower-http   = { version = "0.6", features = ["cors", "trace", "limit", "request-id"] }
+portable-pty = "0.9"
+nix          = { version = "0.29", features = ["process", "signal", "fs"] }
+async-trait  = "0.1"
+futures      = "0.3"
+dashmap      = "6.1"
+
+# Хранилище PostgreSQL 17, сериализация, десятичная арифметика и криптография
+sqlx         = { version = "0.8", features = ["runtime-tokio-rustls", "postgres", "uuid", "chrono", "json", "migrate", "rust_decimal"] }
+serde        = { version = "1.0", features = ["derive"] }
+serde_json   = "1.0"
+toml         = "0.8"
+jsonschema   = "0.29"
+rust_decimal = { version = "1.36", features = ["serde-with-str", "maths"] }
+uuid         = { version = "1.12", features = ["v4", "serde"] }
+chrono       = { version = "0.4", features = ["serde"] }
+sha2         = "0.10"
+hmac         = "0.12"
+hex          = "0.4"
+subtle       = "2.6"
+rand         = "0.8"
+url          = "2.5"
+
+# Нативный парсинг таблиц Excel (.xlsx/.xls/.xlsb), ZIP pre-scan и XML-схем Минстроя (.xml/.gge)
+# calamine =0.26.1 зафиксирован под верифицированный API (worksheet_merge_cells / load_merged_regions / merged_regions_by_sheet)
+calamine  = "=0.26.1"
+zip       = { version = "2.2", default-features = false, features = ["deflate"] }
+quick-xml = { version = "0.37", features = ["serialize"] }
+
+# HTTP-клиент (для docling-ocr, loopback relay и webhook outbox), логи и ошибки
+reqwest            = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "multipart"] }
+tracing            = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+thiserror          = "2.0"
+clap               = { version = "4.5", features = ["derive"] }

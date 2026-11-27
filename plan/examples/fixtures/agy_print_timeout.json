@@ -1,0 +1,15 @@
+{
+  "conversation_id": "conv-0196f8e2-77aa-7111-8a01-100000000002",
+  "status": "SUCCESS",
+  "finished_reason": "print_timeout",
+  "model": "gemini-4-hydrogen",
+  "duration_seconds": 120.0,
+  "response": "{\"partial\": true",
+  "structured_output": null,
+  "usage": {
+    "input_tokens": 12450,
+    "cache_read_tokens": 0,
+    "output_tokens": 95,
+    "thinking_tokens": 2100
+  }
+}

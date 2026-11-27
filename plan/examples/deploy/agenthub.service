@@ -1,0 +1,42 @@
+[Unit]
+Description=AgentHub CLI Pool Gateway & Orchestrator
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=agenthub
+Group=agenthub
+EnvironmentFile=/etc/agenthub/agenthub.env
+
+# ExecStartPre проверяет ТОЛЬКО базовый хостовый bwrap + cgroup v2 (фатально без них).
+# Per-CLI/per-route preflight запускается внутри `serve`, чтобы сбой одного CLI
+# отключал только его маршрут в /readyz, но позволял стартовать остальным маршрутам!
+ExecStartPre=/usr/local/bin/agenthub-server preflight --host-only --config /etc/agenthub/agenthub.toml
+ExecStart=/usr/local/bin/agenthub-server serve --config /etc/agenthub/agenthub.toml
+
+# Делегирование поддерева cgroup v2 (+memory +pids +cpu) для supervisor и leaf-групп
+# (attempt-<id>, ingest-<id>) — сам supervisor размещается в leaf `supervisor/`, чтобы
+# соблюсти правило no-internal-processes cgroup v2 при включении контроллеров!
+Delegate=yes
+DelegateControllers=memory pids cpu
+
+# Graceful shutdown (> server.shutdown_grace_secs = 30s)
+KillMode=mixed
+KillSignal=SIGTERM
+TimeoutStopSec=45
+
+Restart=on-failure
+RestartSec=5
+UMask=0077
+
+# Системный hardening, совместимый с запуском дочернего bwrap
+NoNewPrivileges=no
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/agenthub
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

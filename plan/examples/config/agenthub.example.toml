@@ -1,0 +1,179 @@
+# Эталонная конфигурация agenthub-server (профиль systemd на хосте Linux).
+# Для Docker Compose используйте переопределения:
+#   server.bind_addr = "0.0.0.0:8080", sandbox.cgroup_mode = "fallback_pgroup", docling_ocr.base_url = "http://docling-ocr:8091"
+# Все секреты передаются СТРОГО через secret_ref (env:... или file:...).
+
+[server]
+bind_addr = "127.0.0.1:8080"
+node_id = "node-eu-1"
+shutdown_grace_secs = 30
+# Строгий allowlist Origin для WebSocket PTY (/admin/ws/pty/*) — совпадает с server_name админки в nginx.conf!
+admin_allowed_origins = ["https://admin.agenthub.internal"]
+admin_token_secret_ref = "env:AGENTHUB_ADMIN_TOKEN"
+client_key_pepper_secret_ref = "env:AGENTHUB_CLIENT_KEY_PEPPER"
+# Макс. размер multipart-тела в Axum DefaultBodyLimit (согласован с client_max_body_size 110M в Nginx)
+max_request_body_bytes = 115343360  # 110 MiB
+
+[database]
+url_env = "DATABASE_URL"
+max_connections = 20
+acquire_timeout_secs = 5
+lock_timeout_ms = 2000
+
+[storage]
+data_root = "/var/lib/agenthub"
+profiles_dir = "/var/lib/agenthub/profiles"
+uploads_dir = "/var/lib/agenthub/uploads"
+files_dir = "/var/lib/agenthub/files"
+staging_dir = "/var/lib/agenthub/staging"
+snapshots_dir = "/var/lib/agenthub/snapshots"
+runtime_dir = "/var/lib/agenthub/runtime"
+results_dir = "/var/lib/agenthub/results"
+locks_dir = "/var/lib/agenthub/locks"
+seed_presets_dir = "/etc/agenthub/seed_presets"
+schemas_dir = "/etc/agenthub/schemas"
+skills_root_dir = "/etc/agenthub/skills"
+
+[sandbox]
+bwrap_bin = "/usr/bin/bwrap"
+# strict_v2 (production systemd с Delegate=yes) | fallback_pgroup (Compose / dev без delegated cgroup v2)
+cgroup_mode = "strict_v2"
+cgroup_root = "/sys/fs/cgroup/system.slice/agenthub.service"
+ingest_memory_max_bytes = 536870912     # 512 MiB
+ingest_pids_max = 32
+attempt_memory_max_bytes = 2147483648   # 2 GiB
+attempt_pids_max = 128
+scratch_tmpfs_bytes = 268435456         # 256 MiB квота /scratch (--size --tmpfs)
+max_result_artifact_bytes = 16777216    # 16 MiB предел чтения /out/result.json
+
+# Полные RO-комплекты установки CLI (bundle_dir монтируется целиком, чтобы не терять соседние бинарники и ресурсы!)
+[cli_bundles.agy]
+enabled = true
+bundle_dir = "/opt/cli-bundles/agy"
+entrypoint_rel = "bin/agy"
+
+[cli_bundles.codex]
+enabled = true
+bundle_dir = "/opt/cli-bundles/codex"
+entrypoint_rel = "bin/codex"
+
+[cli_bundles.claude]
+enabled = true
+bundle_dir = "/opt/cli-bundles/claude"
+entrypoint_rel = "bin/claude"
+
+[cli_bundles.gemini]
+enabled = false
+bundle_dir = "/opt/cli-bundles/gemini"
+entrypoint_rel = "bin/gemini"
+
+[leases]
+ttl_secs = 30
+heartbeat_interval_secs = 10
+reaper_interval_secs = 5
+
+[scheduler]
+# Все поля имеют #[serde(default)] в SchedulerConfig и заданы явно для теста десериализации
+max_5h_utilization = 0.94
+max_7d_utilization = 0.96
+weight_7d = 0.65
+weight_5h = 0.35
+urgency_cap = 3.5
+min_tau_7d = 0.02
+min_tau_5h = 0.05
+beta_warm = 1.00
+unknown_window_assumed_remaining = 0.50
+warm_worker_idle_ttl_secs = 300
+
+[timeouts]
+upload_timeout_secs = 120
+queue_wait_timeout_secs = 60
+spawn_timeout_secs = 10
+handshake_timeout_secs = 15
+idle_no_progress_timeout_secs = 180
+job_deadline_secs = 480
+ingest_timeout_secs = 60
+probe_rpc_timeout_secs = 10
+
+[ingest_limits]
+max_total_upload_bytes = 104857600            # 100 MiB (файлы)
+max_part_bytes = 52428800                     # 50 MiB на 1 часть
+max_files = 32                                # до 32 файлов files[]
+max_parts = 48                                # 32 файла + до 16 служебных полей формы
+max_concurrent_uploads_per_tenant = 4
+max_zip_entries = 2000
+max_zip_entry_uncompressed_bytes = 33554432   # 32 MiB
+max_zip_total_uncompressed_bytes = 134217728  # 128 MiB
+max_zip_compression_ratio = 100
+max_sheets = 64
+max_rows_per_sheet = 50000
+max_cols_per_sheet = 256
+max_cells_per_workbook = 500000
+max_shared_strings_bytes = 33554432           # 32 MiB
+max_ole_file_bytes = 33554432                 # 32 MiB (.xls)
+max_ole_streams = 256
+max_xml_depth = 64
+max_xml_nodes = 500000
+max_xml_attrs_per_node = 128
+max_xml_text_bytes = 67108864                 # 64 MiB
+max_schema_bytes = 262144                     # 256 KiB
+max_pdf_pages = 200
+max_ocr_pixels_per_page = 25000000
+max_ocr_output_bytes = 33554432               # 32 MiB
+
+[docling_ocr]
+enabled = false
+base_url = "http://127.0.0.1:8091"
+timeout_secs = 120
+
+[webhooks]
+worker_poll_interval_secs = 2
+batch_size = 20
+claim_ttl_secs = 60
+request_timeout_secs = 10
+max_attempts = 6
+# DEFAULT-DENY: пустой список запрещает любые внешние webhook! Укажите доверенные суффиксы доменов.
+allowed_host_suffixes = ["hooks.yourdomain.internal"]
+
+[retention]
+orphan_runtime_max_age_secs = 3600
+uploads_ttl_hours = 24
+files_ttl_hours = 24
+results_ttl_hours = 24
+auth_sessions_ttl_hours = 24
+webhook_delivered_ttl_days = 7
+webhook_dead_letter_ttl_days = 30
+job_metadata_ttl_days = 90
+
+# Явная серверная таблица цен платных HTTP-моделей (USD за 1M токенов).
+# Модель без записи в таблице запрещена для платного fallback (никогда не доверяем 0.0 из embacle!).
+[http_pricing."deepseek-chat"]
+input_per_million_usd = "0.27"
+cached_input_per_million_usd = "0.07"
+output_per_million_usd = "1.10"
+
+[http_pricing."openai/gpt-4.1-mini"]
+input_per_million_usd = "0.40"
+cached_input_per_million_usd = "0.10"
+output_per_million_usd = "1.60"
+
+# Массив резервных HTTP-эшелонов (каждый оборачивается в HttpFallbackTier со своим уникальным route_name!)
+[[http_fallbacks]]
+route_name = "fallback_deepseek"
+display_name = "DeepSeek API Fallback"
+base_url = "https://api.deepseek.com/v1"
+default_model = "deepseek-chat"
+secret_ref = "env:AGENTHUB_FALLBACK_DEEPSEEK_KEY"
+timeout_secs = 120
+max_context_tokens = 64000
+allow_external_data_egress = true
+
+[[http_fallbacks]]
+route_name = "fallback_openrouter"
+display_name = "OpenRouter API Fallback"
+base_url = "https://openrouter.ai/api/v1"
+default_model = "openai/gpt-4.1-mini"
+secret_ref = "env:AGENTHUB_FALLBACK_OPENROUTER_KEY"
+timeout_secs = 120
+max_context_tokens = 128000
+allow_external_data_egress = true
