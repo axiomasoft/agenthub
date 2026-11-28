@@ -705,6 +705,28 @@ pub async fn record_process_group(
     pgid: i32,
     start_ticks: i64,
 ) -> Result<bool, DbError> {
+    write_process_group(pool, f, None, pgid, start_ticks).await
+}
+
+/// Login and verification run sequentially under the same auth lease. The
+/// caller stops the previous tree before replacing its recorded identity.
+pub async fn record_auth_process_group(
+    pool: &PgPool,
+    f: &LeaseFence,
+    session: AuthSessionId,
+    pgid: i32,
+    start_ticks: i64,
+) -> Result<bool, DbError> {
+    write_process_group(pool, f, Some(session), pgid, start_ticks).await
+}
+
+async fn write_process_group(
+    pool: &PgPool,
+    f: &LeaseFence,
+    session: Option<AuthSessionId>,
+    pgid: i32,
+    start_ticks: i64,
+) -> Result<bool, DbError> {
     if pgid <= 0 || start_ticks <= 0 {
         return Err(DbError::Invalid("process identity"));
     }
@@ -714,11 +736,13 @@ pub async fn record_process_group(
     }
     let changed = sqlx::query(
         "UPDATE account_leases SET process_pgid=$2,process_start_ticks=$3 WHERE id=$1
-        AND process_pgid IS NULL AND clock_timestamp()<expires_at",
+        AND (($4::uuid IS NULL AND process_pgid IS NULL) OR auth_session_id=$4)
+        AND clock_timestamp()<expires_at",
     )
     .bind(f.lease_id.0)
     .bind(pgid)
     .bind(start_ticks)
+    .bind(session.map(|id| id.0))
     .execute(&mut *tx)
     .await?
     .rows_affected();
@@ -868,4 +892,58 @@ pub async fn recover_http_attempt(
     publish_orphan(&mut tx, id.0, job.tenant_id, unknown).await?;
     tx.commit().await?;
     Ok(true)
+}
+
+/// Reserve the session and its exclusive profile slot in one transaction.
+pub async fn start_auth_session(
+    pool: &PgPool,
+    owner: &ProfileOwner,
+    id: AuthSessionId,
+    user: &str,
+    flow: &str,
+    expires: DateTime<Utc>,
+    refresh: bool,
+) -> Result<ProfileLease, DbError> {
+    let mut tx = begin(pool).await?;
+    let account = accounts::lock(&mut tx, owner.account_id).await?;
+    if account.node_id != owner.node_id
+        || account.status == AccountStatus::Disabled
+        || account.provider == ProviderKind::OpenAiCompatible
+    {
+        return Err(DbError::LeaseLost);
+    }
+    ensure_slot_free(&mut tx, owner.account_id).await?;
+    let inserted = sqlx::query(
+        "INSERT INTO auth_sessions(id,account_id,node_id,initiated_by,flow_type,expires_at)
+        VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING",
+    )
+    .bind(id.0)
+    .bind(owner.account_id.0)
+    .bind(&owner.node_id)
+    .bind(user)
+    .bind(flow)
+    .bind(expires)
+    .execute(&mut *tx)
+    .await?;
+    if inserted.rows_affected() != 1 {
+        return Err(DbError::LeaseConflict);
+    }
+    let lease = insert_lease(
+        &mut tx,
+        owner,
+        if refresh { "refresh" } else { "login" },
+        None,
+        Some(id),
+    )
+    .await?;
+    // A failed or interrupted login can already have replaced the credentials.
+    // Dispatch must wait for a successful verification under this lease.
+    sqlx::query(
+        "UPDATE cli_accounts SET status='PENDING_AUTH',updated_at=clock_timestamp() WHERE id=$1",
+    )
+    .bind(owner.account_id.0)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(lease)
 }

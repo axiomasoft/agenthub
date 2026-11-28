@@ -20,3 +20,8 @@ uuid.workspace = true
 chrono.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+rustix = { version = "1", features = ["fs", "process"] }
+tempfile = "3"
+jsonschema.workspace = true
+toml.workspace = true
+async-trait.workspace = true

@@ -28,3 +28,12 @@ uuid.workspace = true
 chrono.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+zeroize = "1"
+sqlx.workspace = true
+tempfile = "3"
+toml.workspace = true
+tokio-util.workspace = true
+rustix = { version = "1", features = ["process"] }
+
+[dev-dependencies]
+tracing-subscriber.workspace = true

@@ -78,7 +78,7 @@ pub enum CgroupMode {
     #[serde(rename = "strict_v2")]
     StrictV2,
     #[serde(rename = "fallback_pgroup")]
-    FallbackPgroup,
+    FallbackProcessGroup,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -184,4 +184,10 @@ pub struct HttpFallbackConfig {
     pub timeout_secs: u64,
     pub max_context_tokens: u64,
     pub allow_external_data_egress: bool,
+}
+
+// Preserve the original Rust spelling as well as the persisted "fallback_pgroup" name.
+impl CgroupMode {
+    #[allow(non_upper_case_globals)]
+    pub const FallbackPgroup: Self = Self::FallbackProcessGroup;
 }

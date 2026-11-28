@@ -1156,3 +1156,185 @@ async fn failover_requires_origin_policy_and_current_job_owner() -> TestResult {
     assert_eq!(counts(&db.pool).await?, (2, 2, 1, 0));
     db.close().await
 }
+
+const LOGIN_CHALLENGE: auth_sessions::Challenge<'static> = auth_sessions::Challenge {
+    auth_url: "https://auth.example.test",
+    user_code: None,
+    callback_port: Some(1455),
+    expected_state_hash: Some("hash"),
+};
+
+async fn starting_login(pool: &PgPool) -> TestResult<(agenthub_core::AuthSessionId, LeaseFence)> {
+    let owner = profile(pool, TenantId::new_v4()).await?;
+    let id = agenthub_core::AuthSessionId::new_v4();
+    let lease = lease::start_auth_session(
+        pool,
+        &owner,
+        id,
+        "admin",
+        "loopback_relay",
+        Utc::now() + TimeDelta::minutes(5),
+        false,
+    )
+    .await?;
+    Ok((id, lease.fence))
+}
+
+#[tokio::test]
+async fn auth_writes_recheck_deadlines_after_row_lock_rollback() -> TestResult {
+    #[derive(Clone, Copy, Debug)]
+    enum Write {
+        WaitingUser,
+        Consume,
+        Finalize,
+        RecordGroup,
+    }
+    use Write::*;
+    let db = Database::open().await?;
+    for (write, locked_table, expires_table) in [
+        (WaitingUser, "auth_sessions", "auth_sessions"),
+        (WaitingUser, "account_leases", "account_leases"),
+        (Consume, "auth_sessions", "auth_sessions"),
+        (Consume, "account_leases", "account_leases"),
+        (Finalize, "auth_sessions", "auth_sessions"),
+        (Finalize, "auth_sessions", "account_leases"),
+        (Finalize, "account_leases", "account_leases"),
+        (RecordGroup, "account_leases", "account_leases"),
+    ] {
+        let (id, fence) = starting_login(&db.pool).await?;
+        assert!(lease::record_auth_process_group(&db.pool, &fence, id, 101, 1).await?);
+        let state = match write {
+            WaitingUser => "STARTING",
+            _ => {
+                assert!(auth_sessions::waiting_user(&db.pool, id, &fence, &LOGIN_CHALLENGE).await?);
+                if matches!(write, Finalize) {
+                    assert!(
+                        auth_sessions::consume(&db.pool, id, "node", &fence, Some("hash")).await?
+                    );
+                    "COMPLETING"
+                } else {
+                    "WAITING_USER"
+                }
+            }
+        };
+        let row = |table| {
+            if table == "auth_sessions" {
+                id.0
+            } else {
+                fence.lease_id.0
+            }
+        };
+        // Commit the deadline separately so the lock holder can roll back unchanged.
+        let expires: chrono::DateTime<Utc> = sqlx::query_scalar(&format!(
+            "UPDATE {expires_table} SET expires_at=clock_timestamp()+interval '1.2 seconds' WHERE id=$1 RETURNING expires_at"
+        )).bind(row(expires_table)).fetch_one(&db.pool).await?;
+        let mut blocker = db.pool.begin().await?;
+        sqlx::query(&format!(
+            "SELECT id FROM {locked_table} WHERE id=$1 FOR UPDATE"
+        ))
+        .bind(row(locked_table))
+        .execute(&mut *blocker)
+        .await?;
+        let pool = db.pool.clone();
+        let writer = tokio::spawn(async move {
+            match write {
+                WaitingUser => {
+                    auth_sessions::waiting_user(&pool, id, &fence, &LOGIN_CHALLENGE).await
+                }
+                Consume => auth_sessions::consume(&pool, id, "node", &fence, Some("hash")).await,
+                Finalize => auth_sessions::finalize(&pool, id, &fence, "SUCCEEDED", Some(true))
+                    .await
+                    .map(|()| true),
+                RecordGroup => lease::record_auth_process_group(&pool, &fence, id, 102, 2).await,
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let waiting: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT FROM pg_stat_activity WHERE application_name=$1 AND wait_event_type='Lock')",
+                ).bind(&db.schema).fetch_one(&db.admin).await?;
+                if waiting { return Ok::<(), sqlx::Error>(()) }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }).await??;
+        let remaining: f64 = sqlx::query_scalar(
+            "SELECT extract(epoch FROM $1::timestamptz-clock_timestamp())::float8",
+        )
+        .bind(expires)
+        .fetch_one(&mut *blocker)
+        .await?;
+        assert!(remaining > 0., "{write:?} must start waiting before expiry");
+        sqlx::query("SELECT pg_sleep($1)")
+            .bind(remaining + 0.03)
+            .execute(&mut *blocker)
+            .await?;
+        blocker.rollback().await?;
+        let outcome = writer.await?;
+        match write {
+            Finalize => assert!(matches!(outcome, Err(DbError::LeaseLost))),
+            _ => assert!(!outcome?),
+        }
+        let after: (String, String, i32, i64, i64) = sqlx::query_as(
+            "SELECT s.state,l.state,l.process_pgid,l.process_start_ticks,a.auth_generation
+             FROM auth_sessions s JOIN account_leases l ON l.auth_session_id=s.id
+             JOIN cli_accounts a ON a.id=l.account_id WHERE s.id=$1",
+        )
+        .bind(id.0)
+        .fetch_one(&db.pool)
+        .await?;
+        assert_eq!(after, (state.into(), "ACTIVE".into(), 101, 1, 0));
+    }
+    db.close().await
+}
+
+#[tokio::test]
+async fn auth_lock_timeout_leaves_challenge_available_for_retry() -> TestResult {
+    let db = Database::open().await?;
+    let (id, fence) = starting_login(&db.pool).await?;
+    let stale = LeaseFence {
+        generation: fence.generation - 1,
+        ..fence.clone()
+    };
+    assert!(!auth_sessions::waiting_user(&db.pool, id, &stale, &LOGIN_CHALLENGE).await?);
+    let publish = || auth_sessions::waiting_user(&db.pool, id, &fence, &LOGIN_CHALLENGE);
+    let mut blocker = db.pool.begin().await?;
+    sqlx::query("SELECT id FROM account_leases WHERE id=$1 FOR UPDATE")
+        .bind(fence.lease_id.0)
+        .execute(&mut *blocker)
+        .await?;
+    let result = tokio::time::timeout(Duration::from_secs(5), publish()).await?;
+    assert!(
+        matches!(result, Err(DbError::Sql(sqlx::Error::Database(e))) if e.code().as_deref()==Some("55P03"))
+    );
+    blocker.rollback().await?;
+    assert!(publish().await?);
+    assert!(!publish().await?);
+    let mut blocker = db.pool.begin().await?;
+    sqlx::query("SELECT id FROM auth_sessions WHERE id=$1 FOR UPDATE")
+        .bind(id.0)
+        .execute(&mut *blocker)
+        .await?;
+    let consume = |hash| auth_sessions::consume(&db.pool, id, "node", &fence, Some(hash));
+    let result = tokio::time::timeout(Duration::from_secs(5), consume("hash")).await?;
+    assert!(
+        matches!(result, Err(DbError::Sql(sqlx::Error::Database(e))) if e.code().as_deref()==Some("55P03"))
+    );
+    blocker.rollback().await?;
+    assert!(!consume("wrong").await?);
+    assert!(consume("hash").await?);
+    assert!(!consume("hash").await?);
+    for (pgid, ticks) in [(101, 1), (102, 2)] {
+        assert!(lease::record_auth_process_group(&db.pool, &fence, id, pgid, ticks).await?);
+    }
+    auth_sessions::finalize(&db.pool, id, &fence, "SUCCEEDED", Some(true)).await?;
+    let after: (String, String, i32, i64, i64) = sqlx::query_as(
+        "SELECT s.state,l.state,l.process_pgid,l.process_start_ticks,a.auth_generation
+         FROM auth_sessions s JOIN account_leases l ON l.auth_session_id=s.id
+         JOIN cli_accounts a ON a.id=l.account_id WHERE s.id=$1",
+    )
+    .bind(id.0)
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(after, ("SUCCEEDED".into(), "RELEASED".into(), 102, 2, 1));
+    db.close().await
+}

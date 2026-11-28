@@ -36,6 +36,8 @@ pub enum DomainError {
     PolicyDenied(String),
     #[error("budget exceeded: {0}")]
     QuotaBudgetExceeded(String),
+    #[error("conflict: {0}")]
+    Conflict(String),
     #[error("idempotency conflict for key {0}")]
     IdempotencyConflict(String),
     #[error("not found: {0}")]
@@ -83,7 +85,7 @@ impl DomainError {
             Self::QuotaBudgetExceeded(_) => 402,
             Self::PolicyDenied(_) => 403,
             Self::NotFound(_) => 404,
-            Self::IdempotencyConflict(_) => 409,
+            Self::Conflict(_) | Self::IdempotencyConflict(_) => 409,
             Self::ValidationFailed { .. } => 422,
             Self::QuotaExhausted { .. } => 429,
             Self::Cancelled => 499,
@@ -108,6 +110,7 @@ impl DomainError {
             }
             Self::PolicyDenied(_) => "policy_denied",
             Self::QuotaBudgetExceeded(_) => "quota_budget_exceeded",
+            Self::Conflict(_) => "conflict",
             Self::IdempotencyConflict(_) => "idempotency_conflict",
             Self::NotFound(_) => "not_found",
             Self::NoEligibleRoute(_) => "no_eligible_route",
@@ -134,6 +137,7 @@ impl DomainError {
                 | Self::UnimplementedParameter(_)
                 | Self::PolicyDenied(_)
                 | Self::QuotaBudgetExceeded(_)
+                | Self::Conflict(_)
                 | Self::IdempotencyConflict(_)
                 | Self::NotFound(_)
         )
