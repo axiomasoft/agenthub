@@ -31,6 +31,8 @@ pub struct AgentHubConfig {
     pub api_clients: Vec<DeclarativeClientConfig>,
     #[serde(default)]
     pub accounts: Vec<DeclarativeAccountConfig>,
+    #[serde(default)]
+    pub provider_models: Vec<crate::models::ProviderModel>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

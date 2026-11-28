@@ -53,6 +53,12 @@ if prompt.startswith("Use the "):
     sys.exit()
 
 instructions = pathlib.Path("/workspace/task_instructions.md").read_text()
+if "fixture auth refusal" in instructions:
+    os.environ["MOCK_MODE"] = "auth_error"
+    os.execv("/bin/bash", ["bash", str(D / "mock-cli.sh")])
+if "fixture rate refusal" in instructions:
+    print('AGY_ERROR: {"canonical_status":"RESOURCE_EXHAUSTED","error_code":429,"model_group":"gemini","retry_after_seconds":900}', file=sys.stderr)
+    sys.exit(3)
 if "count-provider-dispatch" in instructions:
     with pathlib.Path("/out/provider-calls").open("a") as calls:
         calls.write("received\n")

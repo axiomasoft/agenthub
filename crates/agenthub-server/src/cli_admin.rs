@@ -44,6 +44,18 @@ pub async fn healthcheck(url: Option<&str>) -> ServerResult<()> {
     Ok(())
 }
 
+pub async fn models(config: &Path, api_url: Option<&str>) -> ServerResult<()> {
+    let models = AdminClient::from_config(config, api_url)?
+        .request(Method::GET, "/admin/api/models")
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<Value>()
+        .await?;
+    println!("{}", serde_json::to_string_pretty(&models)?);
+    Ok(())
+}
+
 struct AdminClient {
     http: Client,
     base_url: String,

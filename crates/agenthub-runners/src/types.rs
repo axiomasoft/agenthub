@@ -26,7 +26,8 @@ pub struct CliInvokeRequest {
 #[derive(Clone, Debug)]
 pub struct CliInvokeOutput {
     pub content: String,
-    pub resolved_model: String,
+    pub requested_model: String,
+    pub reported_model: Option<String>,
     pub usage: TokenUsage,
     pub finish_reason: String,
     pub duration_ms: u64,
@@ -36,7 +37,7 @@ impl From<CliInvokeOutput> for ChatResponse {
     fn from(value: CliInvokeOutput) -> Self {
         ChatResponse {
             content: value.content,
-            model: value.resolved_model,
+            model: value.reported_model.unwrap_or(value.requested_model),
             usage: Some(value.usage),
             finish_reason: Some(value.finish_reason),
             warnings: None,
@@ -174,7 +175,8 @@ pub(crate) fn result(
 ) -> CliInvokeOutput {
     CliInvokeOutput {
         content,
-        resolved_model: model.unwrap_or(&req.compiled_preset.model).into(),
+        requested_model: req.compiled_preset.model.clone(),
+        reported_model: model.map(str::to_owned),
         usage,
         finish_reason: "stop".into(),
         duration_ms: 0,

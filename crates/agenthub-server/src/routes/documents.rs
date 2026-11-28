@@ -27,24 +27,31 @@ use crate::{
 };
 
 pub struct Task {
+    pub target: Option<Value>,
+    pub attachments: Vec<Value>,
     pub preset: Option<String>,
     pub instructions: String,
     pub schema: Option<Value>,
     pub overrides: Value,
     pub mode: ExecutionMode,
     pub files: Vec<storage::InputFile>,
+    pub allow_paid_fallback: bool,
     pub model: Option<String>,
 }
 
 impl Default for Task {
     fn default() -> Self {
         Self {
+            target: None,
+            attachments: Vec::new(),
             preset: None,
             instructions: String::new(),
             schema: None,
             overrides: json!({}),
             mode: ExecutionMode::Sync,
             files: Vec::new(),
+            // The legacy automatic routing contract includes configured HTTP routes.
+            allow_paid_fallback: true,
             model: None,
         }
     }
@@ -97,7 +104,7 @@ pub async fn manifest(
     };
     let max_effort = preset
         .as_ref()
-        .map_or(agenthub_core::models::ReasoningEffort::XHigh, |p| {
+        .map_or(agenthub_core::models::ReasoningEffort::Max, |p| {
             p.max_reasoning_effort
         });
     if parsed
@@ -109,7 +116,7 @@ pub async fn manifest(
         ));
     }
     let allow_external_egress = client.0.allow_external_egress;
-    let allow_paid_fallback = allow_external_egress;
+    let allow_paid_fallback = task.allow_paid_fallback;
     let max_cost_usd = client.0.max_cost_usd_per_job;
     let model = task.model.filter(|model| model != "pool/auto");
     let allowed_providers = match parsed.routing_hint {
@@ -118,6 +125,10 @@ pub async fn manifest(
         None => Vec::new(),
     };
     let routing = RoutingPolicy {
+        requested_account_id: None,
+        requested_effort: None,
+        require_native_schema: false,
+        failover_policy: agenthub_core::models::FailoverPolicy::PoolThenHttp,
         allowed_providers,
         explicit_model: model,
         requires_local_tools: preset.as_ref().is_some_and(|p| {
@@ -152,6 +163,7 @@ pub async fn manifest(
         allow_paid_fallback,
         allow_retry_on_unknown_outcome: false,
         deadline_at: execution::deadline(app.cfg.timeouts.job_deadline_secs)?,
+        dialogue: None,
         uploaded_files: task.files,
     })
 }
@@ -225,6 +237,43 @@ pub async fn analyze(
             ));
         }
     };
+    if let Some(target) = task.target.as_ref() {
+        let mut raw = json!({"target":target,"messages":[{"role":"user","content":if task.instructions.is_empty() {"Analyze the attached documents."} else {&task.instructions}}],
+            "execution_mode":task.mode,"preset":task.preset,"attachments":task.attachments,"allow_paid_fallback":false});
+        if let Some(schema) = task.schema {
+            raw["response_format"] =
+                json!({"type":"json_schema","json_schema":{"name":"document","schema":schema}});
+        }
+        let result = async {
+            let overrides = parse_overrides(&task.overrides)?;
+            if overrides.routing_hint.is_some() {
+                return Err(ApiError::invalid("routing_hint conflicts with target"));
+            }
+            if let Some(effort) = overrides.reasoning_effort {
+                if !raw["target"].is_object()
+                    || (!raw["target"]["reasoning_effort"].is_null()
+                        && raw["target"]["reasoning_effort"] != json!(effort))
+                {
+                    return Err(ApiError::invalid("Conflicting target effort"));
+                }
+                raw["target"]["reasoning_effort"] = json!(effort);
+            }
+            drop(permit);
+            jobs::enqueue_dialogue_inputs(
+                &app,
+                &client,
+                &headers,
+                raw,
+                None,
+                Some((&dir, &task.files)),
+            )
+            .await
+        }
+        .await;
+        storage::remove_dir(&dir).await?;
+        let (submitted, mode) = result?;
+        return jobs::dialogue_response(app, client.0.tenant_id.into(), submitted.id, mode).await;
+    }
     let digest = task_hash(&task);
     let mode = task.mode;
     let existing = execution::replay(&app, client.0.tenant_id, key.as_deref(), &digest).await;
@@ -330,11 +379,21 @@ async fn read_multipart(mut form: Multipart, app: &App, dir: &std::path::Path) -
             "preset" | "execution_mode" => 128,
             "instructions" => 1_048_576,
             "json_schema" => limits.max_schema_bytes,
-            "overrides" => 16_384,
+            "overrides" | "attachments" | "target" => 16_384,
             _ => return Err(ApiError::unsupported(&name)),
         };
         let value = storage::text(&mut field, bound).await?;
         match name.as_str() {
+            "target" => {
+                task.target = Some(
+                    serde_json::from_str(&value)
+                        .map_err(|_| ApiError::invalid("Invalid target"))?,
+                )
+            }
+            "attachments" => {
+                task.attachments = serde_json::from_str(&value)
+                    .map_err(|_| ApiError::invalid("Invalid attachments"))?
+            }
             "preset" => task.preset = Some(value),
             "instructions" => task.instructions = value,
             "json_schema" => {
@@ -354,13 +413,16 @@ async fn read_multipart(mut form: Multipart, app: &App, dir: &std::path::Path) -
             _ => return Err(ApiError::unsupported(&name)),
         }
     }
-    if task.files.is_empty() {
+    if !task.attachments.is_empty() && task.target.is_none() {
+        return Err(ApiError::invalid("Attachment references require a target"));
+    }
+    if task.files.is_empty() && task.attachments.is_empty() {
         return Err(ApiError::invalid("At least one files[] part is required"));
     }
     Ok(task)
 }
 
-fn document_events(app: App, tenant: TenantId, id: JobId) -> Response {
+pub(super) fn document_events(app: App, tenant: TenantId, id: JobId) -> Response {
     let events = stream::unfold(
         (app, None::<(String, i32)>, false),
         move |(app, previous, done)| async move {

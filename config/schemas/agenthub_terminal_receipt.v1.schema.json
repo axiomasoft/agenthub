@@ -1,0 +1,82 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://axiomasoft.internal/schemas/agenthub_terminal_receipt.v1.schema.json",
+  "title": "AgentHub Durable Terminal Receipt v1 (GET /v1/jobs/{id}/receipt)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "job_id",
+    "idempotency_key",
+    "request_sha256",
+    "status",
+    "actual_account_id",
+    "provider",
+    "resolved_route",
+    "requested_model",
+    "reported_model",
+    "requested_effort",
+    "billing_mode",
+    "cost_confirmed",
+    "total_cost_usd",
+    "usage",
+    "result_sha256",
+    "attempts",
+    "created_at",
+    "finished_at"
+  ],
+  "properties": {
+    "schema_version": { "const": "1.0" },
+    "job_id": { "type": "string", "format": "uuid" },
+    "idempotency_key": { "type": ["string", "null"] },
+    "request_sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+    "status": {
+      "type": "string",
+      "enum": ["COMPLETED", "FAILED", "VALIDATION_FAILED", "CANCELLED", "UNKNOWN_OUTCOME"]
+    },
+    "actual_account_id": { "type": ["string", "null"], "format": "uuid" },
+    "provider": { "type": ["string", "null"] },
+    "resolved_route": { "type": ["string", "null"] },
+    "requested_model": { "type": "string" },
+    "reported_model": { "type": ["string", "null"] },
+    "requested_effort": { "type": ["string", "null"] },
+    "billing_mode": { "type": "string", "enum": ["subscription_quota", "metered_api"] },
+    "cost_confirmed": { "type": "boolean" },
+    "total_cost_usd": { "type": "string", "pattern": "^[0-9]+(\\.[0-9]{1,8})?$" },
+    "usage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["input_tokens", "cached_read_tokens", "output_tokens", "reasoning_tokens"],
+      "properties": {
+        "input_tokens": { "type": "integer", "minimum": 0 },
+        "cached_read_tokens": { "type": "integer", "minimum": 0 },
+        "output_tokens": { "type": "integer", "minimum": 0 },
+        "reasoning_tokens": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "result_sha256": { "type": ["string", "null"], "pattern": "^[a-f0-9]{64}$" },
+    "error_code": { "type": ["string", "null"] },
+    "attempts": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["attempt_id", "attempt_number", "call_index", "is_repair", "status", "cost_usd"],
+        "properties": {
+          "attempt_id": { "type": "string", "format": "uuid" },
+          "attempt_number": { "type": "integer", "minimum": 1 },
+          "call_index": { "type": "integer", "minimum": 0 },
+          "is_repair": { "type": "boolean" },
+          "account_id": { "type": ["string", "null"], "format": "uuid" },
+          "dispatched_at": { "type": ["string", "null"], "format": "date-time" },
+          "status": { "type": "string" },
+          "error_code": { "type": ["string", "null"] },
+          "cost_usd": { "type": "string" },
+          "duration_ms": { "type": ["integer", "null"], "minimum": 0 }
+        }
+      }
+    },
+    "created_at": { "type": "string", "format": "date-time" },
+    "finished_at": { "type": ["string", "null"], "format": "date-time" }
+  }
+}

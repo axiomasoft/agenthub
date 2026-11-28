@@ -279,6 +279,10 @@ fn context(tenant_id: TenantId) -> JobContext {
         scratch_dir: None,
         sandbox_policy: SandboxPolicy::DocRead,
         routing_policy: RoutingPolicy {
+            requested_account_id: None,
+            requested_effort: None,
+            require_native_schema: false,
+            failover_policy: agenthub_core::models::FailoverPolicy::PoolThenHttp,
             allowed_providers: vec![],
             explicit_model: None,
             requires_local_tools: false,
@@ -287,6 +291,8 @@ fn context(tenant_id: TenantId) -> JobContext {
             allow_paid_fallback: true,
             max_cost_usd: Decimal::ONE,
         },
+        request_body_sha256: None,
+        previous_job_id: None,
         session_affinity: None,
         deadline_at: Utc::now() + TimeDelta::minutes(2),
         max_cost_usd: Decimal::ONE,
@@ -330,6 +336,7 @@ async fn s07_late_cli_publication_rolls_back_after_lock_wait() -> TestResult {
         id: AttemptId::new_v4(),
         number: 1,
         route_name: "agy".into(),
+        resolved_effort: None,
         resolved_model: "gemini-4-hydrogen".into(),
     };
     let acquired = lease::acquire_job_and_account_lease(
@@ -356,6 +363,8 @@ async fn s07_late_cli_publication_rolls_back_after_lock_wait() -> TestResult {
         model_group: "gemini",
         usage: &usage,
         duration_ms: None,
+        result_sha256: None,
+        reported_model: None,
         result_artifact_path: Some("/forbidden"),
         error_code: None,
         error_message: None,
@@ -1503,6 +1512,8 @@ async fn s17_durable_accepted_job_replays_across_restart_and_preset_versions() -
         model_group: "gemini",
         usage: &Usage::default(),
         duration_ms: None,
+        result_sha256: None,
+        reported_model: None,
         result_artifact_path: None,
         error_code: None,
         error_message: None,
@@ -1840,7 +1851,7 @@ async fn streaming_retry_replays_the_entire_committed_answer() -> TestResult {
         h.request(Method::POST, "/v1/chat/completions")
             .header("idempotency-key", "stream-replay")
             .json(
-                &json!({"model":"stream-model","stream":true,"max_tokens":16,
+                &json!({"model":"stream-model","stream":true,"max_completion_tokens":16,
             "messages":[{"role":"user","content":"stream once"}]}),
             )
     };
@@ -2194,5 +2205,264 @@ async fn post_job_cleanup_and_manual_maintenance_purge_work_and_keep_results() -
     );
     assert!(!stale_runtime.exists());
     assert!(!expired_bin.exists());
+    h.close().await
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL 17 and the isolated ingest and CLI sandbox"]
+async fn dialogue_snapshot_catalog_replay_and_pinned_refusal() -> TestResult {
+    let upstream = Upstream::start(|_, _| success("gemini-4-neon", "unexpected fallback")).await?;
+    let mut h = Harness::setup().await?;
+    h.bundle(ProviderKind::Agy)?;
+    h.add_http("paid_backup", "gemini-4-neon", upstream.addr, true);
+    h.start().await?;
+    h.require_sandbox(true).await?;
+    let account = h.active_account().await?;
+    let spare = h.active_account().await?;
+    sqlx::query("UPDATE cli_accounts SET allow_auto_failover_on_429=true WHERE id=ANY($1)")
+        .bind(vec![account, spare])
+        .execute(&h.db.db)
+        .await?;
+    h.admin(
+        Method::PUT,
+        &format!("/admin/api/accounts/{account}/models/gemini-4-neon"),
+    )
+    .json(&json!({"allowed_efforts":["high","max"],"enabled":true}))
+    .send()
+    .await?
+    .error_for_status()?;
+    let foreign = TenantId::new_v4();
+    let outsider = add_client(
+        &h.db.db,
+        foreign,
+        true,
+        &[
+            "catalog:read",
+            "chat:write",
+            "files:write",
+            "files:read",
+            "jobs:read",
+        ],
+    )
+    .await?;
+    assert_eq!(
+        h.request(Method::GET, "/v1/catalog").send().await?.status(),
+        StatusCode::FORBIDDEN
+    );
+    let reader = add_client(&h.db.db, h.tenant, true, &["catalog:read"]).await?;
+    let rows: Value = h
+        .client
+        .get(h.url("/v1/catalog"))
+        .bearer_auth(&reader)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let catalog_schema: Value = serde_json::from_str(include_str!(
+        "../../../config/schemas/agenthub_catalog.v1.schema.json"
+    ))?;
+    assert!(jsonschema::validator_for(&catalog_schema)?.is_valid(&rows));
+    assert!(
+        rows["targets"]
+            .as_array()
+            .ok_or("catalog targets")?
+            .iter()
+            .all(
+                |t| (t["account_id"] == json!(account) || t["account_id"] == json!(spare))
+                    && [
+                        "profile_dir",
+                        "secret_ref",
+                        "owner_tenant_id",
+                        "allowed_tenants",
+                        "quota_scope_id"
+                    ]
+                    .iter()
+                    .all(|k| t.get(*k).is_none())
+            )
+    );
+    assert!(
+        rows["targets"]
+            .as_array()
+            .ok_or("catalog")?
+            .iter()
+            .any(|t| t["account_id"] == json!(account)
+                && t["model_id"] == "gemini-4-neon"
+                && t["allowed_efforts"] == json!(["high"]))
+    );
+    let private: Value = h
+        .client
+        .get(h.url("/v1/catalog"))
+        .bearer_auth(&outsider)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(private["targets"], json!([]));
+    let target = json!({"account_id":account,"model":"gemini-4-neon","reasoning_effort":"high","failover_policy":"none"});
+    let mut request =
+        json!({"messages":[{"role":"user","content":"Read my attachment"}],"target":target});
+    request["response_format"] = json!({"type":"json_schema","json_schema":{"name":"snapshot","strict":true,"schema":{"type":"object","required":["files","read_only"]}}});
+    let mut denied = request.clone();
+    denied["target"]["reasoning_effort"] = json!("max");
+    assert_eq!(
+        h.request(Method::POST, "/v1/jobs")
+            .json(&denied)
+            .send()
+            .await?
+            .status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    let upload = || {
+        Form::new()
+            .text("purpose", "user_data")
+            .part("file", Part::text("snapshot canary").file_name("value.txt"))
+    };
+    let other: Value = h
+        .client
+        .post(h.url("/v1/files"))
+        .bearer_auth(&outsider)
+        .multipart(upload())
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    request["attachments"] = json!([{"file_id":other["id"]}]);
+    assert_eq!(
+        h.request(Method::POST, "/v1/jobs")
+            .json(&request)
+            .send()
+            .await?
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    let file: Value = h
+        .request(Method::POST, "/v1/files")
+        .multipart(upload())
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    request["attachments"] = json!([{"file_id":file["id"]}]);
+    let owner = ProfileOwner {
+        account_id: account.into(),
+        node_id: h.config.server.node_id.clone(),
+        owner_instance: "test-holder".into(),
+        cgroup_path: None,
+        ttl_secs: 60,
+    };
+    let hold =
+        lease::acquire_account_lease(&h.db.db, &owner, lease::Maintenance::ManualProbe).await?;
+    let send = |body: &Value| {
+        h.request(Method::POST, "/v1/jobs")
+            .header("idempotency-key", "dialogue-call")
+            .json(body)
+    };
+    let id = response_id(send(&request).send().await?).await?;
+    let file_id = file["id"].as_str().ok_or("file id")?;
+    h.request(Method::DELETE, &format!("/v1/files/{file_id}"))
+        .send()
+        .await?
+        .error_for_status()?;
+    assert_eq!(
+        std::fs::read(
+            h.config
+                .storage
+                .uploads_dir
+                .join(id.to_string())
+                .join(format!("{file_id}.bin"))
+        )?,
+        b"snapshot canary"
+    );
+    let lookup = "/v1/jobs/by-idempotency/dialogue-call";
+    let found: Value = h
+        .request(Method::GET, lookup)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(found["job_id"], json!(id));
+    assert_eq!(found["request_sha256"].as_str().map(str::len), Some(64));
+    assert_eq!(
+        h.client
+            .get(h.url(lookup))
+            .bearer_auth(&outsider)
+            .send()
+            .await?
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(response_id(send(&request).send().await?).await?, id);
+    assert_eq!(send(&denied).send().await?.status(), StatusCode::CONFLICT);
+    assert!(lease::release_maintenance_lease(&h.db.db, &hold.fence).await?);
+    h.job(id, "COMPLETED").await?;
+    let out: Value = h
+        .request(Method::GET, &format!("/v1/jobs/{id}/result"))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(out["output"]["files"], json!(["snapshot canary"]));
+    assert_eq!(out["output"]["read_only"], true);
+    let receipt: Value = h
+        .request(Method::GET, &format!("/v1/jobs/{id}/receipt"))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let receipt_schema: Value = serde_json::from_str(include_str!(
+        "../../../config/schemas/agenthub_terminal_receipt.v1.schema.json"
+    ))?;
+    assert!(jsonschema::validator_for(&receipt_schema)?.is_valid(&receipt));
+    assert_eq!(receipt["actual_account_id"], json!(account));
+    assert_eq!(receipt["requested_model"], "gemini-4-neon");
+    assert_eq!(receipt["attempts"].as_array().map(Vec::len), Some(1));
+    let follow = json!({"messages":[{"role":"user","content":"Read the previous document"}],"target":target,
+        "previous_job_id":id,"execution_mode":"sync","session_id":"thread"});
+    let next: Value = h
+        .request(Method::POST, "/v1/jobs")
+        .json(&follow)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(next["output"]["files"], out["output"]["files"]);
+    assert!(
+        next["output"]["instructions"]
+            .as_str()
+            .ok_or("instructions")?
+            .contains("Read my attachment")
+    );
+    for (pin, message, error) in [
+        (account, "fixture rate refusal", "quota_exhausted"),
+        (spare, "fixture auth refusal", "auth_required"),
+    ] {
+        let mut selected = target.clone();
+        selected["account_id"] = json!(pin);
+        let refusal = json!({"messages":[{"role":"user","content":message}],"target":selected,"allow_paid_fallback":true});
+        let id = response_id(
+            h.request(Method::POST, "/v1/jobs")
+                .json(&refusal)
+                .send()
+                .await?,
+        )
+        .await?;
+        let failure = h.job(id, "FAILED").await?;
+        assert_eq!(failure["error_code"], error);
+        let attempts: Vec<Option<Uuid>> =
+            sqlx::query_scalar("SELECT account_id FROM execution_attempts WHERE job_id=$1")
+                .bind(id)
+                .fetch_all(&h.db.db)
+                .await?;
+        assert_eq!(attempts, [Some(pin)]);
+    }
+    assert_eq!(upstream.count(), 0);
     h.close().await
 }

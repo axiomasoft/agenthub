@@ -9,11 +9,11 @@ pub(crate) fn allowed(job: &JobContext) -> bool {
     job.allow_external_egress
         && p.allow_external_egress
         && p.allow_paid_fallback
+        && p.failover_policy == agenthub_core::models::FailoverPolicy::PoolThenHttp
+        && p.requested_account_id.is_none()
         && !p.requires_local_tools
         && !p.requires_raw_pdf_vision
-        && (p.allowed_providers.is_empty()
-            || p.allowed_providers
-                .contains(&ProviderKind::OpenAiCompatible))
+        && p.allows_provider(ProviderKind::OpenAiCompatible)
 }
 #[derive(Deserialize)]
 struct Manifest {

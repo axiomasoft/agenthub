@@ -135,8 +135,152 @@ impl AccountPolicy {
     }
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FailoverPolicy {
+    #[default]
+    None,
+    Pool,
+    PoolThenHttp,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SchemaMode {
+    NativeFile,
+    NativeInline,
+    PostValidate,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelCapabilities {
+    pub schema_mode: SchemaMode,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_native_schema_bytes: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fallback_schema_mode: Option<SchemaMode>,
+    pub normalized_files: bool,
+    pub supports_attachments: bool,
+    #[serde(default)]
+    pub raw_pdf_vision: bool,
+    #[serde(default)]
+    pub enforces_output_token_cap: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderModel {
+    pub provider: String,
+    pub model_id: String,
+    pub display_name: String,
+    pub allowed_efforts: Vec<ReasoningEffort>,
+    pub default_effort: Option<ReasoningEffort>,
+    pub capabilities: ModelCapabilities,
+    pub pricing: Option<serde_json::Value>,
+    pub quota_group: String,
+    #[serde(default = "enabled")]
+    pub enabled: bool,
+    #[serde(default = "default_sort_order")]
+    pub sort_order: i32,
+}
+fn enabled() -> bool {
+    true
+}
+fn default_sort_order() -> i32 {
+    100
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CatalogTarget {
+    pub account_id: AccountId,
+    pub kind: String,
+    pub provider: ProviderKind,
+    pub label: String,
+    pub model_id: String,
+    pub display_name: String,
+    pub allowed_efforts: Vec<ReasoningEffort>,
+    pub default_effort: Option<ReasoningEffort>,
+    pub capabilities: ModelCapabilities,
+    pub pricing: Option<serde_json::Value>,
+    pub quota_group: String,
+    pub billing_mode: String,
+    pub availability: String,
+    pub cooldown_until: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum TargetSelector {
+    Account {
+        account_id: AccountId,
+        model: String,
+        reasoning_effort: Option<ReasoningEffort>,
+    },
+    Route {
+        route_id: String,
+        model: String,
+        reasoning_effort: Option<ReasoningEffort>,
+    },
+    Pool {
+        pool_id: String,
+        model: String,
+        reasoning_effort: Option<ReasoningEffort>,
+    },
+}
+impl TargetSelector {
+    pub fn matches(&self, account: AccountId, provider: &str, model: &str) -> bool {
+        if self.model_effort().0 != model {
+            return false;
+        }
+        match self {
+            Self::Account { account_id, .. } => *account_id == account,
+            Self::Route { route_id, .. } => {
+                route_id == provider || route_id.strip_suffix("_cli") == Some(provider)
+            }
+            Self::Pool { pool_id, .. } => {
+                matches!(pool_id.as_str(), "auto" | "pool/auto" | "cli_pool") || pool_id == provider
+            }
+        }
+    }
+
+    pub fn model_effort(&self) -> (&str, Option<ReasoningEffort>) {
+        match self {
+            Self::Account {
+                model,
+                reasoning_effort,
+                ..
+            }
+            | Self::Route {
+                model,
+                reasoning_effort,
+                ..
+            }
+            | Self::Pool {
+                model,
+                reasoning_effort,
+                ..
+            } => (model, *reasoning_effort),
+        }
+    }
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RequestedTarget {
+    #[serde(flatten)]
+    pub selector: TargetSelector,
+    #[serde(default)]
+    pub failover_policy: FailoverPolicy,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RoutingPolicy {
+    #[serde(default)]
+    pub requested_account_id: Option<AccountId>,
+    #[serde(default)]
+    pub requested_effort: Option<ReasoningEffort>,
+    #[serde(default = "legacy_failover_policy")]
+    pub failover_policy: FailoverPolicy,
+    #[serde(default)]
+    pub require_native_schema: bool,
     pub allowed_providers: Vec<ProviderKind>,
     pub explicit_model: Option<String>,
     pub requires_local_tools: bool,
@@ -146,8 +290,12 @@ pub struct RoutingPolicy {
     pub max_cost_usd: Decimal,
 }
 
+fn legacy_failover_policy() -> FailoverPolicy {
+    FailoverPolicy::PoolThenHttp
+}
+
 impl RoutingPolicy {
-    pub(crate) fn allows_provider(&self, provider: ProviderKind) -> bool {
+    pub fn allows_provider(&self, provider: ProviderKind) -> bool {
         self.allowed_providers.is_empty() || self.allowed_providers.contains(&provider)
     }
 }
@@ -168,6 +316,10 @@ pub struct JobContext {
     pub scratch_dir: Option<PathBuf>,
     pub sandbox_policy: SandboxPolicy,
     pub routing_policy: RoutingPolicy,
+    #[serde(default)]
+    pub request_body_sha256: Option<String>,
+    #[serde(default)]
+    pub previous_job_id: Option<JobId>,
     pub session_affinity: Option<String>,
     pub deadline_at: DateTime<Utc>,
     #[serde(default)]

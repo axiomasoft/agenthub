@@ -1,6 +1,7 @@
 //! Transactional PostgreSQL repositories for AgentHub.
 pub mod accounts;
 pub mod auth_sessions;
+pub mod catalog;
 pub mod clients;
 pub mod error;
 pub mod jobs;

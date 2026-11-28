@@ -1,4 +1,5 @@
 mod admin;
+mod catalog;
 mod documents;
 mod files;
 mod jobs;
@@ -6,6 +7,7 @@ mod mcp;
 mod metrics;
 mod openai;
 mod webhooks;
+pub(crate) use documents::hash as request_hash;
 
 use std::{net::SocketAddr, sync::atomic::Ordering};
 
@@ -33,6 +35,10 @@ pub fn router(app: App) -> Router {
         .route("/v1/documents/analyze", post(documents::analyze))
         .route("/v1/files", post(files::upload).get(files::list))
         .route("/v1/files/{id}", get(files::get).delete(files::delete))
+        .route("/v1/catalog", get(catalog::get))
+        .route("/v1/jobs", post(jobs::submit))
+        .route("/v1/jobs/by-idempotency/{key}", get(jobs::by_idempotency))
+        .route("/v1/jobs/{id}/receipt", get(jobs::receipt))
         .route("/v1/jobs/{id}", get(jobs::get))
         .route("/v1/jobs/{id}/cancel", post(jobs::cancel))
         .route("/v1/jobs/{id}/result", get(jobs::result))
@@ -51,6 +57,17 @@ pub fn router(app: App) -> Router {
         .route(
             "/admin/api/accounts/{id}/eligibility",
             axum::routing::patch(admin::update_eligibility),
+        )
+        .route("/admin/api/models", get(admin::models))
+        .route(
+            "/admin/api/models/{provider}/{model_id}",
+            axum::routing::put(admin::put_model).delete(admin::delete_model),
+        )
+        .route(
+            "/admin/api/accounts/{id}/models/{model_id}",
+            axum::routing::put(admin::put_policy)
+                .get(admin::get_policy)
+                .delete(admin::delete_policy),
         )
         .route("/admin/api/presets", get(admin::list_presets))
         .route(

@@ -148,6 +148,7 @@ impl From<DbError> for ApiError {
                 "idempotency_conflict",
                 "Idempotency key belongs to another request",
             ),
+            DbError::Ineligible(_) => Self::denied("Account model policy changed"),
             DbError::Invalid(message) => Self::invalid(message),
             _ => Self::internal(),
         }

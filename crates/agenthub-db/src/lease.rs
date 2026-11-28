@@ -6,7 +6,7 @@ use crate::{
 };
 use agenthub_core::{
     AccountId, AttemptId, AuthSessionId, JobId, LeaseId,
-    eligibility::{EligibilityMatrix, FailoverContext},
+    eligibility::{EligibilityMatrix, FailoverContext, PolicyDenyReason},
     models::{AccountStatus, JobContext, ProviderKind},
 };
 use chrono::{DateTime, Utc};
@@ -140,6 +140,12 @@ pub async fn acquire_job_and_account_lease(
     let profile = p.profile;
     let id = p.job.job_id;
     let job = jobs::lock(&mut tx, id, true).await?;
+    if job
+        .requested_account_id
+        .is_some_and(|pin| pin != profile.account_id.0)
+    {
+        return Err(DbError::Ineligible(PolicyDenyReason::AccountNotRequested));
+    }
     let after_auth: bool = if job.status == "RUNNING" {
         sqlx::query_scalar("SELECT COALESCE((SELECT status='AUTH_EXPIRED' FROM execution_attempts WHERE job_id=$1 ORDER BY attempt_number DESC LIMIT 1),false)")
             .bind(id.0).fetch_one(&mut *tx).await?
@@ -165,7 +171,7 @@ pub async fn acquire_job_and_account_lease(
         let origin = accounts::lock(&mut tx, ctx.origin_account_id).await?;
         if !origin.allow_auto_failover_on_429 {
             return Err(DbError::Ineligible(
-                agenthub_core::eligibility::PolicyDenyReason::FailoverOn429Disallowed,
+                PolicyDenyReason::FailoverOn429Disallowed,
             ));
         }
     }
@@ -213,20 +219,38 @@ pub async fn acquire_job_and_account_lease(
         }
     }
     let job_generation = sqlx::query_scalar(
-        "UPDATE execution_jobs SET status='RUNNING',owner_instance=$2,
+        "UPDATE execution_jobs j SET status='RUNNING',owner_instance=$2,
         job_generation=job_generation+1,pinned_account_id=$3 WHERE id=$1 AND job_generation=$4
+        AND (j.requested_account_id IS NULL OR j.requested_account_id=$3)
+        AND (j.requested_model IS NULL OR (j.requested_model=$5 AND (j.requested_effort IS NULL OR j.requested_effort=$6::jsonb#>>'{}') AND catalog_permits_attempt($3,j.tenant_id,j.node_id,$5,$6::jsonb#>>'{}')))
+        AND (j.failover_policy <> 'none' OR NOT EXISTS (SELECT FROM execution_attempts a
+             WHERE a.job_id=j.id AND a.account_id IS DISTINCT FROM $3))
         AND clock_timestamp()<deadline_at RETURNING job_generation",
     )
     .bind(id.0)
     .bind(&profile.owner_instance)
     .bind(profile.account_id.0)
     .bind(p.expected_job_generation)
+    .bind(&p.attempt.resolved_model)
+    .bind(sqlx::types::Json(p.attempt.resolved_effort))
     .fetch_optional(&mut *tx)
-    .await?
-    .ok_or(DbError::DeadlineExceeded)?;
+    .await?;
+    let Some(job_generation) = job_generation else {
+        let expired: bool = sqlx::query_scalar(
+            "SELECT clock_timestamp() >= deadline_at FROM execution_jobs WHERE id=$1",
+        )
+        .bind(id.0)
+        .fetch_one(&mut *tx)
+        .await?;
+        return Err(if expired {
+            DbError::DeadlineExceeded
+        } else {
+            DbError::LeaseLost
+        });
+    };
     let lease = insert_lease(&mut tx, profile, "work", Some(id), None).await?;
     let sql = "INSERT INTO execution_attempts(id,job_id,lease_id,attempt_number,call_index,is_repair,route_tier,
-        route_name,account_id,lease_generation,resolved_model) VALUES($1,$2,$3,$4,0,false,'cli',$5,$6,$7,$8)";
+        route_name,account_id,lease_generation,resolved_model,resolved_effort) VALUES($1,$2,$3,$4,0,false,'cli',$5,$6,$7,$8,$9::jsonb#>>'{}')";
     sqlx::query(sql)
         .bind(p.attempt.id.0)
         .bind(id.0)
@@ -236,6 +260,7 @@ pub async fn acquire_job_and_account_lease(
         .bind(profile.account_id.0)
         .bind(lease.fence.generation)
         .bind(&p.attempt.resolved_model)
+        .bind(sqlx::types::Json(p.attempt.resolved_effort))
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
@@ -374,6 +399,9 @@ pub async fn mark_attempt_dispatched(
     let sql = "UPDATE execution_attempts a SET dispatched_at=clock_timestamp()
         FROM account_leases l JOIN execution_jobs j ON j.id=l.job_id
         WHERE j.status IN ('RUNNING','VALIDATING','REPAIRING') AND j.owner_instance=l.owner_instance
+        AND (j.requested_account_id IS NULL OR j.requested_account_id=l.account_id)
+        AND (j.requested_model IS NULL OR (a.resolved_model=j.requested_model AND
+             catalog_permits_attempt(l.account_id,j.tenant_id,j.node_id,a.resolved_model,a.resolved_effort)))
         AND j.pinned_account_id=l.account_id AND j.cancel_requested_at IS NULL AND clock_timestamp()<j.deadline_at
         AND a.id=$4 AND a.lease_id=l.id AND a.status='RUNNING' AND a.dispatched_at IS NULL
         AND l.id=$1 AND l.owner_instance=$2 AND l.generation=$3 AND l.state='ACTIVE' AND clock_timestamp()<l.expires_at";
@@ -459,6 +487,8 @@ pub struct FinalizeParams<'a> {
     pub model_group: &'a str,
     pub usage: &'a Usage,
     pub duration_ms: Option<i32>,
+    pub result_sha256: Option<&'a str>,
+    pub reported_model: Option<&'a str>,
     pub result_artifact_path: Option<&'a str>,
     pub error_code: Option<&'a str>,
     pub error_message: Option<&'a str>,
@@ -577,7 +607,7 @@ async fn finalize(
     };
     let usage = p.usage;
     let sql = "UPDATE execution_attempts SET status=$4,input_tokens=$5,cached_read_tokens=$6,
-        output_tokens=$7,reasoning_tokens=$8,cost_usd=$9,duration_ms=$10,result_artifact_path=$11,error_code=$12,
+        output_tokens=$7,reasoning_tokens=$8,reported_model=$15,cost_usd=$9,duration_ms=$10,result_artifact_path=$11,error_code=$12,
         finished_at=clock_timestamp() WHERE id=$1 AND job_id=$2 AND lease_id IS NOT DISTINCT FROM $3
         AND route_tier=$13 AND status='RUNNING' AND (NOT $14 OR NOT is_repair) RETURNING account_id,route_name,resolved_model";
     let attempt: Option<FinishedAttempt> = sqlx::query_as(sql)
@@ -599,6 +629,7 @@ async fn finalize(
             "http_fallback"
         })
         .bind(matches!(continuation, Continuation::Route))
+        .bind(p.reported_model)
         .fetch_optional(&mut *tx)
         .await?;
     let Some(attempt) = attempt else {
@@ -614,8 +645,8 @@ async fn finalize(
     )
     .await?;
     if let Continuation::Repair(next) = continuation {
-        sqlx::query("INSERT INTO execution_attempts(id,job_id,lease_id,attempt_number,call_index,is_repair,route_tier,route_name,account_id,lease_generation,resolved_model)
-            SELECT $2,job_id,lease_id,attempt_number+1,call_index+1,true,route_tier,route_name,account_id,lease_generation,resolved_model FROM execution_attempts WHERE id=$1")
+        sqlx::query("INSERT INTO execution_attempts(id,job_id,lease_id,attempt_number,call_index,is_repair,route_tier,route_name,account_id,lease_generation,resolved_model,resolved_effort)
+            SELECT $2,job_id,lease_id,attempt_number+1,call_index+1,true,route_tier,route_name,account_id,lease_generation,resolved_model,resolved_effort FROM execution_attempts WHERE id=$1")
             .bind(p.attempt_id.0).bind(next.0).execute(&mut *tx).await?;
     }
     if result == AttemptResult::AuthExpired
@@ -627,7 +658,7 @@ async fn finalize(
     let terminal =
         matches!(continuation, Continuation::Terminal) || result == AttemptResult::Cancelled;
     let sql = "UPDATE execution_jobs SET status=$2,resolved_route=$3,resolved_model=$4,
-        result_artifact_path=$5,winning_attempt_id=$6,error_code=$7,error_message=$8,total_input_tokens=total_input_tokens+$9,
+        result_sha256=$16,result_artifact_path=$5,winning_attempt_id=$6,error_code=$7,error_message=$8,total_input_tokens=total_input_tokens+$9,
         total_cached_tokens=total_cached_tokens+$10,total_output_tokens=total_output_tokens+$11,total_cost_usd=total_cost_usd+$12,
         finished_at=CASE WHEN $15 THEN clock_timestamp() END WHERE id=$1 AND owner_instance=$13 AND job_generation=$14
         AND status NOT IN ('COMPLETED','FAILED','VALIDATION_FAILED','CANCELLED','UNKNOWN_OUTCOME')";
@@ -653,6 +684,7 @@ async fn finalize(
         .bind(p.owner_instance)
         .bind(p.job_generation)
         .bind(terminal)
+        .bind(path.and(p.result_sha256))
         .execute(&mut *tx)
         .await?
         .rows_affected();

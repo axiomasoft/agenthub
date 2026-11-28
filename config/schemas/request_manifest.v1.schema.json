@@ -44,6 +44,7 @@
     "allow_paid_fallback": { "type": "boolean" },
     "allow_retry_on_unknown_outcome": { "type": "boolean" },
     "deadline_at": { "type": "string", "format": "date-time" },
+    "dialogue": { "type": "object", "required": ["requested_target", "request", "body_sha256"] },
     "uploaded_files": {
       "type": "array",
       "items": {
@@ -53,6 +54,7 @@
         "properties": {
           "file_id": { "type": "string", "format": "uuid" },
           "original_filename": { "type": "string", "maxLength": 255 },
+          "role": { "enum": ["document", "reference"] },
           "server_rel_path": { "type": "string", "pattern": "^[0-9a-f-]+\\.bin$" },
           "size_bytes": { "type": "integer", "minimum": 0 },
           "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }

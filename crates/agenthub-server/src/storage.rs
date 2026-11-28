@@ -60,11 +60,20 @@ pub async fn text(field: &mut Field<'_>, limit: u64) -> Result<String> {
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct InputFile {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
     pub file_id: Uuid,
     pub original_filename: String,
     pub server_rel_path: String,
     pub size_bytes: u64,
     pub sha256: String,
+}
+
+pub fn file_digests(files: &[InputFile]) -> Vec<(String, u64, String)> {
+    files
+        .iter()
+        .map(|f| (f.original_filename.clone(), f.size_bytes, f.sha256.clone()))
+        .collect()
 }
 
 pub async fn receive(field: &mut Field<'_>, dir: &Path, limit: u64) -> Result<InputFile> {
@@ -88,6 +97,7 @@ pub async fn receive(field: &mut Field<'_>, dir: &Path, limit: u64) -> Result<In
     }
     file.sync_all().await?;
     Ok(InputFile {
+        role: None,
         file_id,
         original_filename,
         server_rel_path,
@@ -111,5 +121,31 @@ pub async fn remove_dir(path: &Path) -> io::Result<()> {
     match fs::remove_dir_all(path).await {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         result => result,
+    }
+}
+
+/// Ingest requires a private file with a single link for each job input.
+pub async fn snapshot_file(source: &Path, destination: &Path) -> io::Result<()> {
+    let mut input = File::open(source).await?;
+    let mut output = file(destination).await?;
+    tokio::io::copy(&mut input, &mut output).await?;
+    output.sync_all().await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn ingest_can_read_attachment_snapshot_while_source_exists() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("original.bin");
+        let snapshot = Path::new("snapshot.bin");
+        fs::write(&source, b"attachment").await?;
+        snapshot_file(&source, &dir.path().join(snapshot)).await?;
+
+        let bytes = agenthub_sandbox::workspace::read_artifact(dir.path(), snapshot, 10)?;
+        assert_eq!(bytes, b"attachment");
+        Ok(())
     }
 }

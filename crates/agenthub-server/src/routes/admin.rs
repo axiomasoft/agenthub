@@ -567,3 +567,59 @@ async fn bridge_pty(mut socket: WebSocket, mut pty: PtyWsBridgeHandle, stop: Can
     )
     .await;
 }
+
+pub async fn models(State(app): State<App>) -> Result<Json<Value>> {
+    Ok(Json(
+        json!({"data":agenthub_db::catalog::list_models(&app.db).await?}),
+    ))
+}
+pub async fn put_model(
+    State(app): State<App>,
+    Path((provider, model)): Path<(String, String)>,
+    Json(mut body): Json<Value>,
+) -> Result<StatusCode> {
+    let obj = body
+        .as_object_mut()
+        .ok_or_else(|| ApiError::invalid("Expected a model object"))?;
+    obj.insert("provider".into(), provider.into());
+    obj.insert("model_id".into(), model.into());
+    let model = serde_json::from_value(body).map_err(|_| ApiError::invalid("Invalid model"))?;
+    agenthub_db::catalog::put_model(&app.db, &model).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+pub async fn delete_model(
+    State(app): State<App>,
+    Path((provider, model)): Path<(String, String)>,
+) -> Result<StatusCode> {
+    agenthub_db::catalog::delete_model(&app.db, &provider, &model).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+pub async fn put_policy(
+    State(app): State<App>,
+    Path((id, model)): Path<(Uuid, String)>,
+    Json(policy): Json<agenthub_db::catalog::AccountModelPolicy>,
+) -> Result<StatusCode> {
+    agenthub_db::catalog::put_policy(&app.db, id.into(), &model, &policy).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+pub async fn get_policy(
+    State(app): State<App>,
+    Path((id, model)): Path<(Uuid, String)>,
+) -> Result<Json<Value>> {
+    let row = sqlx::query_scalar(
+        "SELECT to_jsonb(p) FROM account_model_policy p WHERE account_id=$1 AND model_id=$2",
+    )
+    .bind(id)
+    .bind(model)
+    .fetch_optional(&app.db)
+    .await?
+    .ok_or_else(ApiError::missing)?;
+    Ok(Json(row))
+}
+pub async fn delete_policy(
+    State(app): State<App>,
+    Path((id, model)): Path<(Uuid, String)>,
+) -> Result<StatusCode> {
+    agenthub_db::catalog::delete_policy(&app.db, id.into(), &model).await?;
+    Ok(StatusCode::NO_CONTENT)
+}

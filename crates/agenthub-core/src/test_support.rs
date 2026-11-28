@@ -39,6 +39,10 @@ pub fn account(provider: ProviderKind) -> AccountPolicy {
 
 pub fn routing_policy() -> RoutingPolicy {
     RoutingPolicy {
+        requested_account_id: None,
+        requested_effort: None,
+        require_native_schema: false,
+        failover_policy: crate::models::FailoverPolicy::PoolThenHttp,
         allowed_providers: vec![],
         explicit_model: None,
         requires_local_tools: false,
@@ -65,6 +69,8 @@ pub fn job() -> JobContext {
         scratch_dir: None,
         sandbox_policy: SandboxPolicy::DocRead,
         routing_policy: routing_policy(),
+        request_body_sha256: None,
+        previous_job_id: None,
         session_affinity: None,
         deadline_at: timestamp(),
         max_cost_usd: Decimal::ONE,

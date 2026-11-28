@@ -96,6 +96,10 @@ exec bash "$dir/bundle/cli" "$@"
             cooldown_until: None,
         };
         let routing = RoutingPolicy {
+            requested_account_id: None,
+            requested_effort: None,
+            require_native_schema: false,
+            failover_policy: agenthub_core::models::FailoverPolicy::PoolThenHttp,
             allowed_providers: vec![],
             explicit_model: None,
             requires_local_tools: false,
@@ -119,6 +123,8 @@ exec bash "$dir/bundle/cli" "$@"
             scratch_dir: None,
             sandbox_policy: SandboxPolicy::DocRead,
             routing_policy: routing.clone(),
+            request_body_sha256: None,
+            previous_job_id: None,
             session_affinity: None,
             deadline_at: Utc::now() + chrono::Duration::seconds(30),
             max_cost_usd: Decimal::ONE,

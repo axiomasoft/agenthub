@@ -9,6 +9,8 @@ use crate::{
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PolicyDenyReason {
+    AccountNotRequested,
+    EffortNotAllowed,
     TenantNotAllowed,
     AccountNotActive,
     WrongNode,
@@ -58,6 +60,12 @@ pub fn evaluate_candidate(
     failover_ctx: Option<&FailoverContext>,
 ) -> Result<(), PolicyDenyReason> {
     let routing = &job.routing_policy;
+    if routing
+        .requested_account_id
+        .is_some_and(|id| id != account.account_id)
+    {
+        return Err(PolicyDenyReason::AccountNotRequested);
+    }
     if account.status != AccountStatus::Active {
         return Err(PolicyDenyReason::AccountNotActive);
     }
@@ -106,6 +114,20 @@ pub fn evaluate_candidate(
         || !account.allows_model(target_model)
     {
         return Err(PolicyDenyReason::ModelDenied(target_model.to_owned()));
+    }
+    Ok(())
+}
+
+pub fn check_model_effort(
+    target: &crate::models::CatalogTarget,
+    model: &str,
+    effort: Option<crate::models::ReasoningEffort>,
+) -> Result<(), PolicyDenyReason> {
+    if model != target.model_id {
+        return Err(PolicyDenyReason::ModelDenied(model.to_owned()));
+    }
+    if effort.is_some_and(|value| !target.allowed_efforts.contains(&value)) {
+        return Err(PolicyDenyReason::EffortNotAllowed);
     }
     Ok(())
 }

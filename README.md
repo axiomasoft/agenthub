@@ -23,7 +23,7 @@
   - Профили `DocRead` (строго RO `/workspace`, без `/scratch`) и `WorkspaceCompute` (квотированный `/scratch` tmpfs, `/workspace` RO).
   - Наличие песочницы проверяется при старте (`StartupPreflight`) и отражается в `/readyz`.
 - **Автоматическая очистка мусора (Post-Job GC & Retention)**:
-  - По умолчанию (`cleanup_after_job_completion = true`) сразу после завершения задачи удаляются `uploads/<job_id>` и `snapshots/<job_id>`, при этом результат остаётся доступным через `GET /v1/jobs/{id}/result` до истечения `results_ttl_hours`.
+  - По умолчанию (`cleanup_after_job_completion = true`) сразу после завершения задачи удаляются `uploads/<job_id>` и `snapshots/<job_id>`, для диалоговых задач с успешным результатом входные файлы сохраняются для следующего хода до истечения TTL. Результат остаётся доступным через `GET /v1/jobs/{id}/result` до истечения `results_ttl_hours`.
   - Фоновый воркер и ручной endpoint `POST /admin/api/maintenance/cleanup` очищают просроченные `/v1/files`, осиротевшие каталоги `runtime/`, старые результаты, доставленные вебхуки и метаданные задач.
 
 ---
@@ -231,6 +231,27 @@ curl -s "$BASE_URL/v1/jobs/$JOB_ID/result" -H "Authorization: Bearer $API_TOKEN"
 # Отмена задачи (если ещё выполняется)
 curl -s -X POST "$BASE_URL/v1/jobs/$JOB_ID/cancel" -H "Authorization: Bearer $API_TOKEN" | jq
 ```
+
+### Каталог и диалог с вложениями
+
+`GET /v1/catalog` требует `catalog:read`. Каждая запись содержит доступную клиенту учётку, модель, допустимые значения `reasoning_effort` и состояние. Для закрепления учётки передайте её UUID и модель в `target`. Именованный маршрут CLI принимает имя провайдера или его имя с суффиксом `_cli`. Общий CLI-пул имеет идентификатор `pool/auto`.
+
+```bash
+curl -s "$BASE_URL/v1/jobs" -H "Authorization: Bearer $API_TOKEN" \
+  -H "Content-Type: application/json" -H "Idempotency-Key: $CALL_ID" \
+  -d "$(jq -n --arg a "$ACCOUNT_ID" --arg f "$FILE_ID" '{
+    messages:[{role:"user",content:"Разбери приложенную смету"}],
+    attachments:[{file_id:$f}],target:{account_id:$a,model:"gemini-4-neon",
+    reasoning_effort:"high",failover_policy:"none"}
+  }')"
+```
+
+`POST /v1/jobs` требует `chat:write`, а для вложений также `files:read` или `documents:analyze`. Асинхронный ответ `202` содержит `job_id` и `request_sha256`. Потерянный ответ можно восстановить через `GET /v1/jobs/by-idempotency/{key}`. Повтор ключа с другим запросом возвращает `409`. После завершения `GET /v1/jobs/{id}/receipt` отдаёт квитанцию и попытки в течение срока хранения метаданных. Оба GET требуют `jobs:read`.
+
+Задайте `execution_mode` равным `sync` для ответа с результатом и квитанцией или `sse` для событий хода выполнения. Следующий ход может указать `previous_job_id` завершённой задачи своего тенанта. Файлы и история копируются до подтверждения приёма. Платный резерв для диалога требует `pool_then_http`, `allow_paid_fallback: true` и разрешения внешней передачи у клиента.
+
+Контракты доступны в [схеме запроса](config/schemas/agenthub_job_request.v1.schema.json), [схеме каталога](config/schemas/agenthub_catalog.v1.schema.json) и [схеме квитанции](config/schemas/agenthub_terminal_receipt.v1.schema.json).
+
 
 ### Вебхуки (`/v1/webhooks`) и MCP (`/mcp`)
 

@@ -84,6 +84,10 @@ fn context(tenant: TenantId) -> JobContext {
         scratch_dir: None,
         sandbox_policy: SandboxPolicy::DocRead,
         routing_policy: RoutingPolicy {
+            requested_account_id: None,
+            requested_effort: None,
+            require_native_schema: false,
+            failover_policy: agenthub_core::models::FailoverPolicy::PoolThenHttp,
             allowed_providers: vec![ProviderKind::Codex],
             explicit_model: None,
             requires_local_tools: false,
@@ -92,6 +96,8 @@ fn context(tenant: TenantId) -> JobContext {
             allow_paid_fallback: true,
             max_cost_usd: Decimal::ONE,
         },
+        request_body_sha256: None,
+        previous_job_id: None,
         session_affinity: None,
         deadline_at: Utc::now() + TimeDelta::hours(1),
         max_cost_usd: Decimal::ONE,
@@ -151,6 +157,7 @@ fn attempt() -> Attempt {
         id: AttemptId::new_v4(),
         number: 1,
         route_name: "route".into(),
+        resolved_effort: None,
         resolved_model: "model".into(),
     }
 }
@@ -198,6 +205,8 @@ fn publication<'a>(
         model_group: "group",
         usage,
         duration_ms: Some(5),
+        result_sha256: None,
+        reported_model: None,
         result_artifact_path: Some("/result"),
         error_code: None,
         error_message: None,
@@ -1438,5 +1447,123 @@ async fn dispatch_balances_tenants_and_obeys_queue_wait_at_claim() -> TestResult
         .await?,
         FinalizeOutcome::Published { .. },
     ));
+    db.close().await
+}
+
+#[tokio::test]
+async fn tenant_catalog_and_durable_pin_survive_requeue_and_artifact_purge() -> TestResult {
+    use agenthub_db::catalog::{self, AccountModelPolicy};
+    let db = Database::open().await?;
+    let tenant = TenantId::new_v4();
+    let pin = profile(&db.pool, tenant).await?;
+    let other = profile(&db.pool, tenant).await?;
+    let foreign = profile(&db.pool, TenantId::new_v4()).await?;
+    let (revision, _) = catalog::list_tenant_catalog(&db.pool, tenant, "node").await?;
+    let model = "gpt-6.1-sol";
+    catalog::put_policy(
+        &db.pool,
+        pin.account_id,
+        model,
+        &AccountModelPolicy {
+            allowed_efforts: Some(vec![ReasoningEffort::Medium, ReasoningEffort::Max]),
+            enabled: true,
+        },
+    )
+    .await?;
+    let (next, targets) = catalog::list_tenant_catalog(&db.pool, tenant, "node").await?;
+    assert!(next > revision);
+    assert!(targets.iter().all(|t| t.account_id != foreign.account_id));
+    let entry = catalog::resolve_model_for_account(
+        &db.pool,
+        pin.account_id,
+        model,
+        Some(ReasoningEffort::Medium),
+    )
+    .await?;
+    assert_eq!(entry.allowed_efforts, [ReasoningEffort::Medium]);
+    assert!(matches!(
+        catalog::resolve_model_for_account(
+            &db.pool,
+            pin.account_id,
+            model,
+            Some(ReasoningEffort::Max)
+        )
+        .await,
+        Err(DbError::Ineligible(_))
+    ));
+    let mut job = context(tenant);
+    job.routing_policy.requested_account_id = Some(pin.account_id);
+    job.routing_policy.explicit_model = Some(model.into());
+    job.routing_policy.requested_effort = Some(ReasoningEffort::Medium);
+    job.routing_policy.failover_policy = FailoverPolicy::None;
+    job.idempotency_key = Some("recover".into());
+    let sha = "f".repeat(64);
+    jobs::create_job_idempotent(&db.pool, &job, &sha, "node", "/manifest", 10).await?;
+    assert_eq!(
+        jobs::find_by_idempotency_key(&db.pool, tenant, "recover").await?,
+        Some((job.job_id.0, sha))
+    );
+    assert!(
+        jobs::find_by_idempotency_key(&db.pool, TenantId::new_v4(), "recover")
+            .await?
+            .is_none()
+    );
+    let mut physical = attempt();
+    physical.resolved_model = model.into();
+    physical.resolved_effort = Some(ReasoningEffort::Medium);
+    // Simulate a stale dispatcher's view, including loss of the in-memory pin.
+    let mut stale = job.clone();
+    stale.routing_policy.requested_account_id = None;
+    let scheduler = Default::default();
+    let generation =
+        jobs::claim_job_for_ingest(&db.pool, job.job_id, "node", &pin.owner_instance, 0).await?;
+    sqlx::query("UPDATE execution_jobs SET status='QUEUED',owner_instance=NULL,pinned_account_id=NULL WHERE id=$1")
+        .bind(job.job_id.0).execute(&db.pool).await?;
+    let mut params = AcquireLeaseParams {
+        job: &stale,
+        profile: &other,
+        expected_job_generation: generation,
+        attempt: &physical,
+        model_group: "codex",
+        scheduler: &scheduler,
+        failover: None,
+    };
+    assert!(
+        lease::acquire_job_and_account_lease(&db.pool, &params)
+            .await
+            .is_err()
+    );
+    params.profile = &pin;
+    let lease = lease::acquire_job_and_account_lease(&db.pool, &params).await?;
+    lease::mark_attempt_dispatched(&db.pool, &lease.fence(), physical.id).await?;
+    let usage = Usage::default();
+    let mut done = publication(
+        job.job_id,
+        physical.id,
+        &pin.owner_instance,
+        lease.job_generation,
+        &usage,
+    );
+    let result = "a".repeat(64);
+    done.result_sha256 = Some(&result);
+    lease::finalize_attempt_and_publish(&db.pool, &lease.fence(), &done).await?;
+    let receipt = jobs::load_terminal_receipt(&db.pool, tenant, job.job_id)
+        .await?
+        .ok_or("missing receipt")?;
+    assert_eq!(receipt["requested_model"], model);
+    assert!(receipt["reported_model"].is_null());
+    assert_eq!(receipt["result_sha256"], result);
+    assert_eq!(
+        receipt["attempts"][0]["account_id"],
+        serde_json::json!(pin.account_id)
+    );
+    sqlx::query("UPDATE execution_jobs SET artifact_purged_at=clock_timestamp() WHERE id=$1")
+        .bind(job.job_id.0)
+        .execute(&db.pool)
+        .await?;
+    assert_eq!(
+        jobs::load_terminal_receipt(&db.pool, tenant, job.job_id).await?,
+        Some(receipt)
+    );
     db.close().await
 }

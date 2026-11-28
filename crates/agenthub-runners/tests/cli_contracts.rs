@@ -40,6 +40,10 @@ async fn cold_cli_contracts() -> TestResult {
                     let out = r?;
                     assert!(StubResponseValidator.validate(&out.content).is_ok());
                     assert!(out.usage.total_tokens > 0);
+                    assert_eq!(out.requested_model, h.req.compiled_preset.model);
+                    if provider == Codex {
+                        assert_eq!(out.reported_model, None);
+                    }
                     let args = fs::read_to_string(h.root.path().join("argv"))?;
                     assert!(
                         args.contains("/workspace")
@@ -497,7 +501,7 @@ fn grok_wire_parser_handles_text_structured_and_errors() -> TestResult {
         }),
     )?;
     assert_eq!(structured.content, r#"{"ok":true}"#);
-    assert_eq!(structured.resolved_model, "grok-4.7-build");
+    assert_eq!(structured.reported_model.as_deref(), Some("grok-4.7-build"));
     assert_eq!(structured.usage.cached_read_tokens, Some(20));
     assert_eq!(structured.usage.reasoning_tokens, Some(4));
 
@@ -512,7 +516,7 @@ fn grok_wire_parser_handles_text_structured_and_errors() -> TestResult {
         }),
     )?;
     assert_eq!(plain.content, "OK");
-    assert_eq!(plain.resolved_model, "grok-4.7");
+    assert_eq!(plain.reported_model.as_deref(), Some("grok-4.7"));
 
     assert!(matches!(
         grok::parse(
@@ -615,5 +619,54 @@ async fn reported_source_discrepancy_completes_without_a_repair_turn() -> TestRe
             .count(),
         1
     );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires the 0.172.0 Codex bundle, bubblewrap and a local Ollama model"]
+async fn codex_doc_read_from_real_bundle_returns_both_file_canaries() -> TestResult {
+    let mut h = Harness::new(Codex, "success")?;
+    h.sandbox.bwrap_bin = "/usr/bin/bwrap".into();
+    h.sandbox.bundle.host_bundle_dir = std::env::var("TEST_CODEX_BUNDLE")?.into();
+    h.sandbox.bundle.entrypoint_rel = std::env::var("TEST_CODEX_ENTRYPOINT")
+        .unwrap_or_else(|_| "bin/codex".into())
+        .into();
+    let local_model = std::env::var("TEST_OLLAMA_MODEL")?;
+    let compiled = &mut h.req.compiled_preset;
+    compiled.model = local_model.clone();
+    let index = compiled
+        .cli_args
+        .iter()
+        .position(|a| a == "-m")
+        .ok_or("model flag")?;
+    compiled.cli_args[index + 1] = local_model;
+    compiled.cli_args.splice(
+        index..index,
+        ["--oss", "--local-provider", "ollama"].map(str::to_owned),
+    );
+    let snapshot = &h.req.job_ctx.snapshot_dir;
+    for (file, content) in &compiled.files_to_stage {
+        let path = snapshot.join(file);
+        fs::create_dir_all(path.parent().ok_or("missing parent")?)?;
+        fs::write(path, content)?;
+    }
+    let raw = uuid::Uuid::new_v4().to_string();
+    let normalized = uuid::Uuid::new_v4().to_string();
+    fs::create_dir(snapshot.join("raw"))?;
+    fs::write(snapshot.join("raw/value.txt"), &raw)?;
+    fs::write(snapshot.join("normalized/value.txt"), &normalized)?;
+    fs::write(
+        snapshot.join("task_instructions.md"),
+        "Read /workspace/raw/value.txt and /workspace/normalized/value.txt and return their exact contents as JSON string properties raw and normalized.",
+    )?;
+    h.req.remaining_deadline = Duration::from_secs(120);
+    std::sync::Arc::make_mut(&mut h.req.job_ctx).deadline_at =
+        chrono::Utc::now() + chrono::TimeDelta::seconds(120);
+    let output = invoke_cold(&h.req, &h.sandbox).await?;
+    assert_eq!(
+        serde_json::from_str::<Value>(&output.content)?,
+        json!({"raw":raw,"normalized":normalized})
+    );
+    assert_eq!(output.reported_model, None);
     Ok(())
 }

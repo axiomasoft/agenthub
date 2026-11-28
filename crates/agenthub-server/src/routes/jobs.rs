@@ -20,6 +20,7 @@ use crate::{
 #[derive(FromRow)]
 pub struct Job {
     pub id: Uuid,
+    pub request_sha256: String,
     pub status: String,
     pub node_id: String,
     pub resolved_route: Option<String>,
@@ -42,7 +43,7 @@ impl Job {
         json!({"input_tokens":self.total_input_tokens,"cached_read_tokens":self.total_cached_tokens,"output_tokens":self.total_output_tokens})
     }
     pub fn metadata(&self) -> Value {
-        json!({"job_id":self.id,"status":self.status,"resolved_route":self.resolved_route,"resolved_model":self.resolved_model,
+        json!({"job_id":self.id,"request_sha256":self.request_sha256,"status":self.status,"resolved_route":self.resolved_route,"resolved_model":self.resolved_model,
             "usage":self.usage(),"total_cost_usd":self.total_cost_usd.to_string(),"error_code":self.error_code,
             "created_at":self.created_at,"finished_at":self.finished_at})
     }
@@ -240,4 +241,408 @@ pub async fn cancel(
         return Err(ApiError::conflict(format!("Job status is {}", job.status)));
     }
     Ok(Json(job.metadata()))
+}
+
+pub async fn by_idempotency(
+    State(app): State<App>,
+    Extension(client): Extension<Arc<TenantPrincipal>>,
+    AxumPath(key): AxumPath<String>,
+) -> Result<Json<Value>> {
+    client.require(&["jobs:read"])?;
+    let tenant = client.0.tenant_id.into();
+    let (id, _) = agenthub_db::jobs::find_by_idempotency_key(&app.db, tenant, &key)
+        .await?
+        .ok_or_else(ApiError::missing)?;
+    Ok(Json(find(&app, tenant, id.into()).await?.metadata()))
+}
+
+async fn terminal(app: &App, tenant: TenantId, id: JobId) -> Result<Value> {
+    if let Some(receipt) = agenthub_db::jobs::load_terminal_receipt(&app.db, tenant, id).await? {
+        return Ok(receipt);
+    }
+    find(app, tenant, id).await?;
+    Err(ApiError::conflict("Job is still running"))
+}
+
+pub async fn receipt(
+    State(app): State<App>,
+    Extension(client): Extension<Arc<TenantPrincipal>>,
+    AxumPath(id): AxumPath<Uuid>,
+) -> Result<Json<Value>> {
+    client.require(&["jobs:read"])?;
+    Ok(Json(
+        terminal(&app, client.0.tenant_id.into(), id.into()).await?,
+    ))
+}
+
+use super::{documents, openai};
+use crate::{
+    execution::{self, DialogueManifest, RequestManifest},
+    storage,
+};
+use agenthub_core::models::{ExecutionMode, FailoverPolicy, RequestedTarget, TargetSelector};
+use axum::{
+    http::{HeaderMap, header},
+    response::{IntoResponse, Response},
+};
+use embacle::types::ChatRequest;
+use serde::Deserialize;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Attachment {
+    role: Option<String>,
+    file_id: Uuid,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DialogueRequest {
+    messages: Vec<Value>,
+    #[serde(default)]
+    attachments: Vec<Attachment>,
+    response_format: Option<Value>,
+    target: RequestedTarget,
+    execution_mode: Option<ExecutionMode>,
+    preset: Option<String>,
+    max_repair_turns: Option<u8>,
+    #[serde(default)]
+    allow_paid_fallback: bool,
+    max_cost_usd: Option<String>,
+    previous_job_id: Option<JobId>,
+    session_id: Option<String>,
+}
+
+fn request_schema() -> Result<&'static jsonschema::Validator> {
+    static SCHEMA: std::sync::OnceLock<Option<jsonschema::Validator>> = std::sync::OnceLock::new();
+    SCHEMA
+        .get_or_init(|| {
+            let schema = serde_json::from_str(include_str!(
+                "../../../../config/schemas/agenthub_job_request.v1.schema.json"
+            ))
+            .ok()?;
+            jsonschema::options()
+                .should_validate_formats(true)
+                .build(&schema)
+                .ok()
+        })
+        .as_ref()
+        .ok_or_else(ApiError::internal)
+}
+
+pub async fn submit(
+    State(app): State<App>,
+    Extension(client): Extension<Arc<TenantPrincipal>>,
+    headers: HeaderMap,
+    Json(raw): Json<Value>,
+) -> Result<Response> {
+    client.require(&["chat:write"])?;
+    let (submission, mode) = enqueue_dialogue(&app, &client, &headers, raw, None).await?;
+    dialogue_response(app, client.0.tenant_id.into(), submission.id, mode).await
+}
+
+pub(super) async fn dialogue_response(
+    app: App,
+    tenant: TenantId,
+    id: JobId,
+    mode: ExecutionMode,
+) -> Result<Response> {
+    match mode {
+        ExecutionMode::Async => Ok((
+            StatusCode::ACCEPTED,
+            [(header::LOCATION, format!("/v1/jobs/{id}"))],
+            Json(find(&app, tenant, id).await?.metadata()),
+        )
+            .into_response()),
+        ExecutionMode::Sse => Ok(documents::document_events(app, tenant, id)),
+        ExecutionMode::Sync => {
+            let job = wait(&app, tenant, id).await?;
+            if job.status != "COMPLETED" {
+                return Err(job.failed());
+            }
+            let mut result = output(&app, &job).await?;
+            result["receipt"] = terminal(&app, tenant, id).await?;
+            Ok(Json(result).into_response())
+        }
+    }
+}
+
+pub(super) async fn enqueue_dialogue(
+    app: &App,
+    client: &TenantPrincipal,
+    headers: &HeaderMap,
+    raw: Value,
+    token_cap: Option<u32>,
+) -> Result<(execution::Submission, ExecutionMode)> {
+    enqueue_dialogue_inputs(app, client, headers, raw, token_cap, None).await
+}
+
+pub(super) async fn enqueue_dialogue_inputs(
+    app: &App,
+    client: &TenantPrincipal,
+    headers: &HeaderMap,
+    raw: Value,
+    token_cap: Option<u32>,
+    inline: Option<(&Path, &[storage::InputFile])>,
+) -> Result<(execution::Submission, ExecutionMode)> {
+    if !request_schema()?.is_valid(&raw) {
+        return Err(ApiError::invalid("Invalid dialogue request"));
+    }
+    let req: DialogueRequest = serde_json::from_value(raw.clone())
+        .map_err(|_| ApiError::invalid("Invalid target selector"))?;
+    if !req.attachments.is_empty() {
+        client.require(&["files:read", "documents:analyze"])?;
+    }
+    let mode = req.execution_mode.unwrap_or(ExecutionMode::Async);
+    let tenant = client.0.tenant_id.into();
+    let key = documents::idempotency(headers)?;
+    let inline_files = inline.map(|(_, files)| storage::file_digests(files));
+    let fingerprint = execution::dialogue_body_hash(&raw, token_cap, &inline_files);
+    if let Some(key) = &key {
+        let existing: Option<(Uuid, Option<String>)> = sqlx::query_as(
+            "SELECT id,request_body_sha256 FROM execution_jobs WHERE tenant_id=$1 AND idempotency_key=$2",
+        )
+            .bind(client.0.tenant_id).bind(key).fetch_optional(&app.db).await?;
+        if let Some((id, digest)) = existing {
+            if digest.as_ref() != Some(&fingerprint) {
+                return Err(agenthub_db::DbError::IdempotencyConflict.into());
+            }
+            return Ok((
+                execution::Submission {
+                    id: id.into(),
+                    updates: None,
+                },
+                mode,
+            ));
+        }
+    }
+    let id = JobId::new_v4();
+    let mut task = documents::Task {
+        mode,
+        preset: req.preset.clone(),
+        allow_paid_fallback: req.allow_paid_fallback,
+        ..Default::default()
+    };
+    let mut messages = Vec::new();
+    let mut sources = Vec::new();
+    let mut history = None;
+    if let Some(previous) = req.previous_job_id {
+        let prior = find(app, tenant, previous).await?;
+        let answer = content(app, &prior).await?;
+        let dir = app.cfg.storage.uploads_dir.join(previous.to_string());
+        let bytes = agenthub_sandbox::workspace::read_artifact(
+            &dir,
+            Path::new(execution::MANIFEST),
+            app.cfg.server.max_request_body_bytes.saturating_mul(4),
+        )
+        .map_err(|err| {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                ApiError::gone()
+            } else {
+                ApiError::internal()
+            }
+        })?;
+        let manifest: RequestManifest =
+            serde_json::from_slice(&bytes).map_err(|_| ApiError::internal())?;
+        if manifest.tenant_id != tenant || manifest.job_id != previous {
+            return Err(ApiError::missing());
+        }
+        messages = serde_json::from_str::<Vec<Value>>(&manifest.instructions)
+            .unwrap_or_else(|_| vec![json!({"role":"user","content":manifest.instructions})]);
+        messages.push(json!({"role":"assistant","content":answer}));
+        history = Some(json!({"previous_job_id":previous,"messages":messages}));
+        if !manifest.uploaded_files.is_empty() {
+            client.require(&["files:read", "documents:analyze"])?;
+        }
+        for file in manifest.uploaded_files {
+            sources.push(dir.join(format!("{}.bin", file.file_id)));
+            task.files.push(file);
+        }
+    }
+    if let Some((dir, files)) = inline {
+        for file in files {
+            sources.push(dir.join(&file.server_rel_path));
+            task.files.push(file.clone());
+        }
+    }
+    messages.extend(req.messages);
+    task.instructions =
+        serde_json::to_string(&messages).map_err(|_| ApiError::invalid("Invalid messages"))?;
+    let mut chat = ChatRequest::new(
+        messages
+            .into_iter()
+            .map(openai::message)
+            .collect::<Result<_>>()?,
+    );
+    chat.response_format = req
+        .response_format
+        .as_ref()
+        .map(|v| openai::format_type(v, true))
+        .transpose()?;
+    chat.max_tokens = token_cap;
+    task.schema = execution::schema_format(&chat);
+    if let Some(schema) = &task.schema {
+        agenthub_ingest::limits::parse_json_schema(
+            schema.to_string().as_bytes(),
+            &app.cfg.ingest_limits,
+        )
+        .map_err(|_| ApiError::invalid("Invalid JSON Schema"))?;
+    }
+    for attachment in req.attachments {
+        let file = agenthub_db::uploaded_files::get(&app.db, tenant, attachment.file_id)
+            .await?
+            .filter(|f| f.node_id == app.cfg.server.node_id)
+            .ok_or_else(ApiError::missing)?;
+        if let Some(input) = task.files.iter_mut().find(|f| f.file_id == file.id) {
+            input.role = attachment.role;
+            continue;
+        }
+        let name = format!("{}.bin", file.id);
+        sources.push(app.cfg.storage.files_dir.join(&name));
+        task.files.push(storage::InputFile {
+            role: attachment.role,
+            file_id: file.id,
+            original_filename: file.original_filename,
+            server_rel_path: name,
+            size_bytes: u64::try_from(file.size_bytes).map_err(|_| ApiError::internal())?,
+            sha256: file.sha256,
+        });
+    }
+    let total = task
+        .files
+        .iter()
+        .try_fold(0u64, |n, f| n.checked_add(f.size_bytes))
+        .ok_or_else(storage::too_large)?;
+    if task.files.len() as u64 > app.cfg.ingest_limits.max_files.min(32)
+        || total > app.cfg.ingest_limits.max_total_upload_bytes
+    {
+        return Err(storage::too_large());
+    }
+    let has_files = !task.files.is_empty();
+    let requested = &req.target;
+    let (model, effort) = requested.selector.model_effort();
+    task.model = Some(model.to_owned());
+    if let Some(effort) = effort {
+        task.overrides["reasoning_effort"] = json!(effort);
+    }
+    let mut manifest = documents::manifest(app, client, id, task).await?;
+    if let Some(max) = req.max_cost_usd {
+        let max = max
+            .parse::<rust_decimal::Decimal>()
+            .map_err(|_| ApiError::invalid("Invalid cost limit"))?;
+        if max > manifest.effective_max_cost_usd {
+            return Err(ApiError::denied("Cost exceeds client limit"));
+        }
+        manifest.effective_max_cost_usd = max;
+        manifest.effective_routing_policy.max_cost_usd = max;
+    }
+    let native = req
+        .response_format
+        .as_ref()
+        .and_then(|f| f.pointer("/json_schema/require_native_schema"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let policy = &mut manifest.effective_routing_policy;
+    policy.require_native_schema = native;
+    policy.failover_policy = requested.failover_policy;
+    let candidates =
+        agenthub_db::catalog::list_tenant_catalog(&app.db, tenant, &app.cfg.server.node_id)
+            .await?
+            .1;
+    let matching = candidates.iter().filter(|t| {
+        requested.selector.matches(
+            t.account_id,
+            crate::lifecycle::provider_name(t.provider),
+            &t.model_id,
+        )
+    });
+    if let TargetSelector::Account { account_id, .. } = &requested.selector {
+        if requested.failover_policy != FailoverPolicy::None {
+            return Err(ApiError::invalid(
+                "Account pin requires failover_policy none",
+            ));
+        }
+        policy.requested_account_id = Some(*account_id);
+    }
+    let bytes = manifest
+        .custom_json_schema
+        .as_ref()
+        .map_or(0, |s| s.to_string().len());
+    let mut usable = Vec::new();
+    for t in matching {
+        if agenthub_core::eligibility::check_model_effort(t, model, effort).is_err()
+            || (has_files && !t.capabilities.supports_attachments)
+        {
+            continue;
+        }
+        if native
+            && (t.capabilities.schema_mode == agenthub_core::models::SchemaMode::PostValidate
+                || t.capabilities
+                    .max_native_schema_bytes
+                    .is_some_and(|max| bytes > max)
+                || (t.provider == agenthub_core::models::ProviderKind::Grok && bytes > 32768))
+        {
+            continue;
+        }
+        if token_cap.is_some() && !t.capabilities.enforces_output_token_cap {
+            continue;
+        }
+        usable.push(t);
+    }
+    if usable.is_empty() {
+        return Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "unsupported_parameter",
+            "Target cannot fulfill the requested model, effort or capabilities",
+        ));
+    }
+    agenthub_db::catalog::resolve_model_for_account(&app.db, usable[0].account_id, model, effort)
+        .await?;
+    policy.requested_effort = effort;
+    for t in usable {
+        if !policy.allowed_providers.contains(&t.provider) {
+            policy.allowed_providers.push(t.provider);
+        }
+    }
+    if req.allow_paid_fallback && requested.failover_policy == FailoverPolicy::PoolThenHttp {
+        policy
+            .allowed_providers
+            .push(agenthub_core::models::ProviderKind::OpenAiCompatible);
+    }
+    let dialogue = DialogueManifest {
+        requested_target: req.target,
+        request: raw,
+        body_sha256: fingerprint,
+        inline_files,
+        previous_job_id: req.previous_job_id,
+        session_id: req.session_id,
+        max_repair_turns: req.max_repair_turns,
+        history,
+    };
+    let digest = dialogue.request_digest(&manifest.uploaded_files);
+    manifest.dialogue = Some(dialogue);
+    let _permit = documents::upload_permit(app, client)?;
+    let dir = app.cfg.storage.uploads_dir.join(id.to_string());
+    storage::private_dir(&dir).await?;
+    for (source, file) in sources.iter().zip(&manifest.uploaded_files) {
+        let dest = dir.join(format!("{}.bin", file.file_id));
+        if let Err(err) = storage::snapshot_file(source, &dest).await {
+            storage::remove_dir(&dir).await?;
+            return Err(if err.kind() == std::io::ErrorKind::NotFound {
+                ApiError::missing()
+            } else {
+                err.into()
+            });
+        }
+    }
+    let submitted = execution::submit(
+        app,
+        &manifest,
+        &digest,
+        key,
+        client.0.max_concurrent_jobs,
+        Some(&chat),
+    )
+    .await?;
+    Ok((submitted, mode))
 }

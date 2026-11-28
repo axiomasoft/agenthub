@@ -25,7 +25,7 @@ fn doc_read_artifacts_and_exact_argv_for_all_four_clis() -> TestResult {
     for provider in PROVIDERS {
         let compiled = PresetCompiler::compile(&account(provider), &preset, &tenant, &request, 31)?;
         assert_eq!(compiled.provider, provider);
-        assert_eq!(compiled.reasoning_effort, ReasoningEffort::XHigh);
+        assert_eq!(compiled.reasoning_effort, Some(ReasoningEffort::XHigh));
         assert_eq!(compiled.allowed_tools, ["view_file", "grep_search"]);
         assert_eq!(compiled.mcp_servers, json!({}));
         assert_eq!(compiled.skills_enabled, ["minstroy-421pr-rules"]);
@@ -318,7 +318,7 @@ fn gemini_writes_the_effective_thinking_budget_and_rejects_unmapped_models() -> 
     ] {
         let request = json!({"reasoning_effort": effort});
         let compiled = PresetCompiler::compile(&account, &preset, &tenant, &request, 31)?;
-        assert_eq!(compiled.reasoning_effort, effort);
+        assert_eq!(compiled.reasoning_effort, Some(effort));
         assert_eq!(budget(&compiled)?, json!(expected));
     }
 
@@ -467,6 +467,44 @@ fn agy_rejects_unknown_tools_in_both_sandbox_modes_and_quotes_front_matter() -> 
             PresetCompiler::compile(&account(provider), &preset, &tenant, &json!({}), 31),
             Err(DomainError::InvalidRequest(_)),
         ));
+    }
+    Ok(())
+}
+
+#[test]
+fn grok_schema_limit_counts_serialized_bytes_and_honors_native_requirement() -> TestResult {
+    let preset = smeta_preset()?;
+    let mut tenant = tenant();
+    for size in [32768, 32769] {
+        let mut schema = json!({"type":"object","description":""});
+        schema["description"] = json!("x".repeat(size - schema.to_string().len()));
+        assert_eq!(schema.to_string().len(), size);
+        let overrides = json!({"json_schema":schema});
+        for native in [false, true] {
+            tenant.routing_policy.require_native_schema = native;
+            let result = PresetCompiler::compile(
+                &account(ProviderKind::Grok),
+                &preset,
+                &tenant,
+                &overrides,
+                31,
+            );
+            if size > 32768 && native {
+                assert!(matches!(result, Err(DomainError::UnsupportedParameter(_))));
+            } else {
+                let compiled = result?;
+                assert_eq!(
+                    argument(&compiled, "--json-schema").is_some(),
+                    size <= 32768
+                );
+                assert_eq!(file(&compiled, "schema.json").len(), size);
+                if size > 32768 {
+                    assert!(
+                        file(&compiled, "task_instructions.md").contains("/workspace/schema.json")
+                    );
+                }
+            }
+        }
     }
     Ok(())
 }

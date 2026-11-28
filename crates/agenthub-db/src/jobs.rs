@@ -47,8 +47,9 @@ pub async fn create_job_idempotent(
     }
     sqlx::query(
         "INSERT INTO execution_jobs(id,tenant_id,node_id,caller_project,idempotency_key,
-        request_sha256,execution_mode,preset_slug,preset_version,request_manifest_path,deadline_at,upload_dir)
-        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)",
+        request_sha256,execution_mode,preset_slug,preset_version,request_manifest_path,deadline_at,upload_dir,
+        requested_account_id,requested_model,requested_effort,failover_policy,previous_job_id,session_id,request_body_sha256)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15::jsonb#>>'{}',$16::jsonb#>>'{}',$17,$18,$19)",
     )
     .bind(job.job_id.0)
     .bind(job.tenant_id.0)
@@ -66,6 +67,13 @@ pub async fn create_job_idempotent(
     .bind(manifest)
     .bind(job.deadline_at)
     .bind(manifest.strip_suffix("/request_manifest.json").filter(|dir| !dir.is_empty()))
+    .bind(job.routing_policy.requested_account_id.map(|id| id.0))
+    .bind(&job.routing_policy.explicit_model)
+    .bind(sqlx::types::Json(job.routing_policy.requested_effort))
+    .bind(sqlx::types::Json(job.routing_policy.failover_policy))
+    .bind(job.previous_job_id.map(|id| id.0))
+    .bind(&job.session_affinity)
+    .bind(&job.request_body_sha256)
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -81,6 +89,7 @@ pub(crate) struct LockedJob {
     pub job_generation: i64,
     pub winning_attempt_id: Option<Uuid>,
     pub cancel_requested_at: Option<DateTime<Utc>>,
+    pub requested_account_id: Option<Uuid>,
     pub pinned_account_id: Option<Uuid>,
 }
 impl LockedJob {
@@ -122,7 +131,7 @@ pub(crate) async fn lock(
     skip_locked: bool,
 ) -> Result<LockedJob, DbError> {
     let base = "SELECT tenant_id,node_id,status,owner_instance,job_generation,winning_attempt_id,
-        cancel_requested_at,pinned_account_id FROM execution_jobs WHERE id=$1 FOR UPDATE";
+        cancel_requested_at,requested_account_id,pinned_account_id FROM execution_jobs WHERE id=$1 FOR UPDATE";
     let sql = if skip_locked {
         format!("{base} SKIP LOCKED")
     } else {
@@ -141,6 +150,14 @@ pub(crate) async fn lock(
 
 #[derive(FromRow)]
 pub struct QueueEntry {
+    pub request_sha256: String,
+    pub request_body_sha256: Option<String>,
+    pub requested_account_id: Option<Uuid>,
+    pub requested_model: Option<String>,
+    pub requested_effort: Option<String>,
+    pub failover_policy: String,
+    pub previous_job_id: Option<Uuid>,
+    pub session_id: Option<String>,
     pub id: Uuid,
     pub tenant_id: Uuid,
     pub job_generation: i64,
@@ -165,7 +182,8 @@ pub async fn dispatch_candidates(
         ), occupied AS (
             SELECT tenant_id,count(*) AS slots FROM execution_jobs WHERE id=ANY($2) GROUP BY tenant_id
         )
-        SELECT q.id,q.tenant_id,q.job_generation,q.request_manifest_path,q.deadline_at,q.preset_slug,q.preset_version
+        SELECT q.request_sha256,q.request_body_sha256,q.requested_account_id,q.requested_model,q.requested_effort,q.failover_policy,q.previous_job_id,q.session_id,
+        q.id,q.tenant_id,q.job_generation,q.request_manifest_path,q.deadline_at,q.preset_slug,q.preset_version
         FROM queued q LEFT JOIN occupied o USING (tenant_id)
         ORDER BY q.position+COALESCE(o.slots,0),q.created_at,q.id LIMIT $3",
     )
@@ -223,6 +241,7 @@ pub struct Attempt {
     pub number: i32,
     pub route_name: String,
     pub resolved_model: String,
+    pub resolved_effort: Option<agenthub_core::models::ReasoningEffort>,
 }
 
 pub(crate) async fn ensure_no_inflight(tx: &mut Tx<'_>, job: JobId) -> Result<(), DbError> {
@@ -254,7 +273,7 @@ pub async fn claim_job_for_http_fallback(
     ensure_no_inflight(&mut tx, id).await?;
     let generation = sqlx::query_scalar(
         "UPDATE execution_jobs SET status='RUNNING',owner_instance=$2,
-        job_generation=job_generation+1,pinned_account_id=NULL WHERE id=$1 AND job_generation=$3
+        job_generation=job_generation+1,pinned_account_id=NULL WHERE id=$1 AND job_generation=$3 AND requested_account_id IS NULL AND failover_policy='pool_then_http'
         AND clock_timestamp()<deadline_at RETURNING job_generation",
     )
     .bind(id.0)
@@ -410,4 +429,43 @@ pub async fn get(pool: &PgPool, tenant: TenantId, id: JobId) -> Result<Option<Jo
             .fetch_optional(pool)
             .await?,
     )
+}
+
+pub async fn find_by_idempotency_key(
+    pool: &PgPool,
+    tenant: TenantId,
+    key: &str,
+) -> Result<Option<(Uuid, String)>, DbError> {
+    Ok(sqlx::query_as(
+        "SELECT id,request_sha256 FROM execution_jobs WHERE tenant_id=$1 AND idempotency_key=$2",
+    )
+    .bind(tenant.0)
+    .bind(key)
+    .fetch_optional(pool)
+    .await?)
+}
+
+pub async fn load_terminal_receipt(
+    pool: &PgPool,
+    tenant: TenantId,
+    id: JobId,
+) -> Result<Option<serde_json::Value>, DbError> {
+    Ok(sqlx::query_scalar("SELECT jsonb_build_object(
+        'schema_version','1.0','job_id',j.id,'idempotency_key',j.idempotency_key,'request_sha256',j.request_sha256,
+        'status',j.status,'actual_account_id',w.account_id,'provider',CASE WHEN w.route_tier='http_fallback' THEN 'openai_compatible' ELSE c.provider END,
+        'resolved_route',w.route_name,'requested_model',coalesce(j.requested_model,w.resolved_model,'pool/auto'),
+        'reported_model',w.reported_model,'requested_effort',j.requested_effort,
+        'billing_mode',CASE WHEN w.route_tier='http_fallback' THEN 'metered_api' ELSE 'subscription_quota' END,
+        'cost_confirmed',j.status <> 'UNKNOWN_OUTCOME' AND NOT EXISTS(SELECT FROM execution_attempts WHERE job_id=j.id AND route_tier='http_fallback' AND dispatched_at IS NOT NULL AND status NOT IN ('SUCCEEDED','VALIDATION_FAILED','AUTH_EXPIRED','RATE_LIMITED')),
+        'total_cost_usd',j.total_cost_usd::text,'usage',jsonb_build_object('input_tokens',j.total_input_tokens,
+        'cached_read_tokens',j.total_cached_tokens,'output_tokens',j.total_output_tokens,'reasoning_tokens',a.reasoning_tokens),
+        'result_sha256',j.result_sha256,'error_code',j.error_code,'created_at',j.created_at,'finished_at',j.finished_at,'attempts',a.attempts)
+        FROM execution_jobs j LEFT JOIN LATERAL (SELECT * FROM execution_attempts WHERE job_id=j.id
+        ORDER BY attempt_number DESC LIMIT 1) w ON true LEFT JOIN cli_accounts c ON c.id=w.account_id
+        CROSS JOIN LATERAL (SELECT coalesce(sum(reasoning_tokens),0) reasoning_tokens,
+        coalesce(jsonb_agg(jsonb_build_object('attempt_id',id,'attempt_number',attempt_number,'call_index',call_index,'is_repair',is_repair,
+        'account_id',account_id,'dispatched_at',dispatched_at,'status',status,'error_code',error_code,'cost_usd',cost_usd::text,
+        'duration_ms',duration_ms) ORDER BY attempt_number),'[]') attempts FROM execution_attempts WHERE job_id=j.id) a
+        WHERE j.id=$1 AND j.tenant_id=$2 AND j.finished_at IS NOT NULL")
+        .bind(id.0).bind(tenant.0).fetch_optional(pool).await?)
 }

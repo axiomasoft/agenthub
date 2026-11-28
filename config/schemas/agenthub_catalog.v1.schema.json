@@ -1,0 +1,87 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://axiomasoft.internal/schemas/agenthub_catalog.v1.schema.json",
+  "title": "AgentHub Client Catalog Response v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["revision", "observed_at", "targets"],
+  "properties": {
+    "revision": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "observed_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "targets": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "account_id",
+          "kind",
+          "provider",
+          "label",
+          "model_id",
+          "display_name",
+          "allowed_efforts",
+          "default_effort",
+          "capabilities",
+          "quota_group",
+          "billing_mode",
+          "availability",
+          "cooldown_until"
+        ],
+        "properties": {
+          "account_id": { "type": "string", "format": "uuid" },
+          "kind": { "type": "string", "enum": ["cli", "api"] },
+          "provider": {
+            "type": "string",
+            "enum": ["agy", "grok", "codex", "claude", "gemini", "openai", "openai_compatible"]
+          },
+          "label": { "type": "string", "minLength": 1, "maxLength": 128 },
+          "model_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+          "display_name": { "type": "string", "minLength": 1, "maxLength": 128 },
+          "allowed_efforts": {
+            "type": "array",
+            "items": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max"] },
+            "uniqueItems": true
+          },
+          "default_effort": {
+            "type": ["string", "null"],
+            "enum": ["low", "medium", "high", "xhigh", "max", null]
+          },
+          "capabilities": {
+            "type": "object",
+            "additionalProperties": true,
+            "required": ["schema_mode", "normalized_files", "supports_attachments"],
+            "properties": {
+              "schema_mode": { "type": "string", "enum": ["native_file", "native_inline", "post_validate"] },
+              "max_native_schema_bytes": { "type": "integer", "minimum": 1 },
+              "fallback_schema_mode": { "type": "string", "enum": ["post_validate"] },
+              "normalized_files": { "type": "boolean" },
+              "raw_pdf_vision": { "type": "boolean" },
+              "supports_attachments": { "type": "boolean" },
+              "enforces_output_token_cap": { "type": "boolean" }
+            }
+          },
+          "pricing": {
+            "type": ["object", "null"],
+            "properties": {
+              "currency": { "type": "string", "pattern": "^[A-Z]{3}$" },
+              "input_per_million_usd": { "type": "string" },
+              "cached_input_per_million_usd": { "type": "string" },
+              "output_per_million_usd": { "type": "string" }
+            }
+          },
+          "quota_group": { "type": "string", "minLength": 1 },
+          "billing_mode": { "type": "string", "enum": ["subscription_quota", "metered_api"] },
+          "availability": { "type": "string", "enum": ["ready", "cooldown", "auth_expired", "disabled", "busy"] },
+          "cooldown_until": { "type": ["string", "null"], "format": "date-time" }
+        }
+      }
+    }
+  }
+}

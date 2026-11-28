@@ -328,9 +328,13 @@ else:
         preset: CompiledPreset {
             provider: ProviderKind::Claude,
             model: "mock".into(),
-            reasoning_effort: ReasoningEffort::Low,
+            reasoning_effort: Some(ReasoningEffort::Low),
             sandbox_policy: SandboxPolicy::DocRead,
             routing_policy: RoutingPolicy {
+                requested_account_id: None,
+                requested_effort: None,
+                require_native_schema: false,
+                failover_policy: agenthub_core::models::FailoverPolicy::PoolThenHttp,
                 allowed_providers: vec![],
                 explicit_model: None,
                 requires_local_tools: true,

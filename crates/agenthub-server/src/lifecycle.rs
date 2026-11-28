@@ -92,6 +92,9 @@ pub async fn sync_declarative_config(
     db: &PgPool,
     pepper: &RedactedString,
 ) -> ServerResult<()> {
+    for model in &cfg.provider_models {
+        agenthub_db::catalog::put_model(db, model).await?;
+    }
     let mut tenants_by_key = HashMap::new();
     for client_cfg in &cfg.api_clients {
         if client_cfg.key_id.trim().is_empty() || client_cfg.label.trim().is_empty() {
@@ -307,6 +310,10 @@ pub async fn preflight(
             preset.sandbox_policy = policy;
             let ctx = TenantContext {
                 routing_policy: RoutingPolicy {
+                    requested_account_id: None,
+                    requested_effort: None,
+                    require_native_schema: false,
+                    failover_policy: Default::default(),
                     explicit_model: None,
                     allowed_providers: vec![provider],
                     requires_local_tools: true,
@@ -636,7 +643,8 @@ struct JobArtifactRow {
 
 pub async fn cleanup_finished_job_artifacts(app: &App, job_id: Uuid) -> ServerResult<bool> {
     let row: Option<JobArtifactRow> = sqlx::query_as(
-        "SELECT upload_dir, snapshot_dir, finished_at FROM execution_jobs WHERE id=$1 AND node_id=$2",
+        "SELECT CASE WHEN request_body_sha256 IS NULL OR status <> 'COMPLETED' THEN upload_dir END AS upload_dir,
+        snapshot_dir, finished_at FROM execution_jobs WHERE id=$1 AND node_id=$2",
     )
     .bind(job_id)
     .bind(&app.cfg.server.node_id)

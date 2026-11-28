@@ -55,14 +55,17 @@ pub fn model_list(app: &App, client: &TenantPrincipal) -> Value {
 struct ChatBody {
     model: String,
     messages: Vec<Message>,
+    attachments: Option<Value>,
     #[serde(default)]
     stream: bool,
+    #[serde(alias = "max_completion_tokens")]
     max_tokens: Option<u32>,
+    reasoning_effort: Option<agenthub_core::models::ReasoningEffort>,
     response_format: Option<Value>,
     #[serde(default)]
     agenthub: ChatOptions,
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 struct Message {
     role: String,
@@ -81,6 +84,9 @@ impl Message {
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ChatOptions {
+    target: Option<Value>,
+    attachments: Option<Value>,
+    allow_paid_fallback: Option<bool>,
     preset: Option<String>,
     reasoning_effort: Option<agenthub_core::models::ReasoningEffort>,
     routing_hint: Option<agenthub_core::models::ProviderKind>,
@@ -110,8 +116,11 @@ pub async fn submit_chat(
         &[
             "model",
             "messages",
+            "attachments",
             "stream",
             "max_tokens",
+            "max_completion_tokens",
+            "reasoning_effort",
             "response_format",
             "agenthub",
         ],
@@ -123,25 +132,98 @@ pub async fn submit_chat(
                 "preset",
                 "reasoning_effort",
                 "routing_hint",
+                "target",
+                "attachments",
+                "allow_paid_fallback",
                 "idempotency_key",
             ],
         )?;
     }
     let hash = documents::hash(json!({"chat_completions":body}));
     let body: ChatBody = decode(body)?;
-    let mut overrides = serde_json::Map::new();
-    if let Some(effort) = body.agenthub.reasoning_effort {
-        overrides.insert("reasoning_effort".into(), json!(effort));
+    if body.max_tokens == Some(0) || body.model.is_empty() || body.model.len() > 128 {
+        return Err(ApiError::invalid("Invalid model or token cap"));
     }
-    if let Some(hint) = body.agenthub.routing_hint {
-        overrides.insert("routing_hint".into(), json!(hint));
+    if body
+        .reasoning_effort
+        .zip(body.agenthub.reasoning_effort)
+        .is_some_and(|(a, b)| a != b)
+    {
+        return Err(ApiError::invalid("Conflicting reasoning_effort"));
     }
+    let effort = body.reasoning_effort.or(body.agenthub.reasoning_effort);
     let key = documents::idempotency(headers)?.or(body.agenthub.idempotency_key);
     if key
         .as_ref()
         .is_some_and(|key| key.is_empty() || key.len() > 256)
     {
         return Err(ApiError::invalid("Invalid idempotency key"));
+    }
+    let native_schema = body
+        .response_format
+        .as_ref()
+        .and_then(|f| f.pointer("/json_schema/require_native_schema"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if native_schema
+        || body.agenthub.target.is_some()
+        || body.attachments.is_some()
+        || body.agenthub.attachments.is_some()
+    {
+        if body.agenthub.routing_hint.is_some()
+            || (body.attachments.is_some() && body.agenthub.attachments.is_some())
+        {
+            return Err(ApiError::invalid("Conflicting dialogue options"));
+        }
+        let mut target = body
+            .agenthub
+            .target
+            .unwrap_or_else(|| json!({"pool_id":"auto","model":body.model}));
+        if body.model != "pool/auto" && target["model"] != body.model {
+            return Err(ApiError::invalid("Conflicting target model"));
+        }
+        if let Some(effort) = effort {
+            if !target.is_object()
+                || (!target["reasoning_effort"].is_null()
+                    && target["reasoning_effort"] != json!(effort))
+            {
+                return Err(ApiError::invalid("Conflicting target effort"));
+            }
+            target["reasoning_effort"] = json!(effort);
+        }
+        let mut dialogue = json!({"target":target,"messages":body.messages,"preset":body.agenthub.preset,
+            "attachments":body.attachments.or(body.agenthub.attachments).unwrap_or_else(||json!([])),
+            "allow_paid_fallback":body.agenthub.allow_paid_fallback.unwrap_or(false),
+            "execution_mode":if body.stream{"sse"}else{"sync"}});
+        if let Some(format) = body.response_format {
+            dialogue["response_format"] = format;
+        }
+        let mut headers = headers.clone();
+        if let Some(key) = key {
+            headers.insert(
+                "idempotency-key",
+                key.parse()
+                    .map_err(|_| ApiError::invalid("Invalid idempotency key"))?,
+            );
+        }
+        let (submission, _) =
+            jobs::enqueue_dialogue(app, client, &headers, dialogue, body.max_tokens).await?;
+        return Ok((
+            submission,
+            WireOptions {
+                model: body.model,
+                stream: body.stream,
+                metadata: None,
+                responses: false,
+            },
+        ));
+    }
+    let mut overrides = serde_json::Map::new();
+    if let Some(effort) = effort {
+        overrides.insert("reasoning_effort".into(), json!(effort));
+    }
+    if let Some(hint) = body.agenthub.routing_hint {
+        overrides.insert("routing_hint".into(), json!(hint));
     }
     let messages = body
         .messages
@@ -158,6 +240,7 @@ pub async fn submit_chat(
         .transpose()?;
     let task = Task {
         preset: body.agenthub.preset,
+        allow_paid_fallback: body.agenthub.allow_paid_fallback.unwrap_or(true),
         overrides: Value::Object(overrides),
         ..Task::default()
     };
@@ -174,6 +257,8 @@ pub async fn submit_chat(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ResponsesBody {
+    attachments: Option<Value>,
+    agenthub: Option<Value>,
     model: String,
     input: Value,
     instructions: Option<String>,
@@ -200,6 +285,8 @@ pub async fn responses(
             "instructions",
             "text",
             "max_output_tokens",
+            "attachments",
+            "agenthub",
             "stream",
             "metadata",
         ],
@@ -232,6 +319,37 @@ pub async fn responses(
             .get("format")
             .map(|format| format_type(format, false))
             .transpose()?;
+    }
+    if body.agenthub.is_some() || body.attachments.is_some() {
+        let messages: Vec<_> = req
+            .messages
+            .iter()
+            .map(|m| json!({"role":m.role,"content":m.content}))
+            .collect();
+        let mut chat = json!({"model":body.model,"messages":messages,"stream":body.stream});
+        if let Some(value) = body.agenthub {
+            chat["agenthub"] = value;
+        }
+        if let Some(value) = body.attachments {
+            chat["attachments"] = value;
+        }
+        if let Some(value) = req.max_tokens {
+            chat["max_completion_tokens"] = json!(value);
+        }
+        if let Some(mut format) = body.text.and_then(|t| t.get("format").cloned()) {
+            if format["type"] == "json_schema" {
+                format
+                    .as_object_mut()
+                    .ok_or_else(|| ApiError::invalid("Invalid response format"))?
+                    .remove("type");
+                format = json!({"type":"json_schema","json_schema":format});
+            }
+            chat["response_format"] = format;
+        }
+        let (submitted, mut options) = submit_chat(&app, &client, &headers, chat).await?;
+        options.responses = true;
+        options.metadata = body.metadata.map(|meta| json!(meta));
+        return finish(app, client.0.tenant_id.into(), submitted, options).await;
     }
     let options = WireOptions {
         model: body.model,
@@ -299,7 +417,7 @@ fn decode<T: DeserializeOwned>(value: Value) -> Result<T> {
     serde_json::from_value(value).map_err(|_| ApiError::invalid("Invalid request parameters"))
 }
 
-fn format_type(value: &Value, chat: bool) -> Result<ResponseFormat> {
+pub(super) fn format_type(value: &Value, chat: bool) -> Result<ResponseFormat> {
     match value["type"].as_str() {
         Some("text") => {
             check_fields(value, &["type"])?;
@@ -313,7 +431,15 @@ fn format_type(value: &Value, chat: bool) -> Result<ResponseFormat> {
             let object = if chat {
                 check_fields(value, &["type", "json_schema"])?;
                 let schema = &value["json_schema"];
-                check_fields(schema, &["name", "schema"])?;
+                check_fields(
+                    schema,
+                    &["name", "schema", "strict", "require_native_schema"],
+                )?;
+                for name in ["strict", "require_native_schema"] {
+                    if schema.get(name).is_some_and(|v| !v.is_boolean()) {
+                        return Err(ApiError::invalid("schema options must be boolean"));
+                    }
+                }
                 schema
             } else {
                 check_fields(value, &["type", "name", "schema"])?;
@@ -386,7 +512,24 @@ async fn enqueue(
     let manifest = documents::manifest(app, client, id, task).await?;
     if req.max_tokens.is_some() {
         let context = manifest.context();
-        let supports_limit = app.http_routes.iter().any(|route| route.permits(&context));
+        let supports_limit = app.http_routes.iter().any(|route| route.permits(&context))
+            || agenthub_db::catalog::list_tenant_catalog(
+                &app.db,
+                context.tenant_id,
+                &app.cfg.server.node_id,
+            )
+            .await?
+            .1
+            .iter()
+            .any(|t| {
+                t.capabilities.enforces_output_token_cap
+                    && context.routing_policy.allows_provider(t.provider)
+                    && context
+                        .routing_policy
+                        .explicit_model
+                        .as_ref()
+                        .is_none_or(|m| *m == t.model_id)
+            });
         if !supports_limit {
             let parameter = if options.responses {
                 "max_output_tokens"
@@ -585,4 +728,8 @@ fn stream_response(
         }
     });
     documents::sse(events)
+}
+
+pub(super) fn message(value: Value) -> Result<ChatMessage> {
+    decode::<Message>(value)?.into_chat()
 }

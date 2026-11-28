@@ -27,6 +27,7 @@ rust_decimal.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 sqlx.workspace = true
+sha2.workspace = true
 
 [dev-dependencies]
 agenthub-ingest.workspace = true

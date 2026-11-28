@@ -120,7 +120,7 @@ fn merge_enforces_account_and_preset_limits_and_tenant_route_policy() -> TestRes
             31,
         )?;
         assert_eq!(accepted.model, model);
-        assert_eq!(accepted.reasoning_effort, ReasoningEffort::Low);
+        assert_eq!(accepted.reasoning_effort, Some(ReasoningEffort::Low));
         assert_eq!(accepted.routing_hint, Some(provider));
         assert_eq!(
             file(&accepted, "task_instructions.md"),
@@ -128,7 +128,7 @@ fn merge_enforces_account_and_preset_limits_and_tenant_route_policy() -> TestRes
         );
         assert_eq!(
             PresetCompiler::compile(&account, &preset, &tenant, &json!({}), 31)?.reasoning_effort,
-            ReasoningEffort::Medium,
+            Some(ReasoningEffort::Medium),
         );
         for request in [
             json!({"reasoning_effort": "high"}),
@@ -159,7 +159,7 @@ fn merge_enforces_account_and_preset_limits_and_tenant_route_policy() -> TestRes
                 31
             )?
             .reasoning_effort,
-            ReasoningEffort::XHigh,
+            Some(ReasoningEffort::XHigh),
         );
         account.denied_models.push(model.into());
         assert!(matches!(
@@ -469,9 +469,9 @@ fn claude_inlines_up_to_32_kib_and_always_stages_schema() -> TestResult {
         .to_string()
         .len();
     for length in [
-        CLAUDE_INLINE_SCHEMA_LIMIT - 1,
-        CLAUDE_INLINE_SCHEMA_LIMIT,
-        CLAUDE_INLINE_SCHEMA_LIMIT + 1,
+        INLINE_SCHEMA_LIMIT - 1,
+        INLINE_SCHEMA_LIMIT,
+        INLINE_SCHEMA_LIMIT + 1,
     ] {
         let schema = json!({"type": "object", "description": "a".repeat(length - overhead)});
         let compiled = PresetCompiler::compile(
@@ -485,7 +485,7 @@ fn claude_inlines_up_to_32_kib_and_always_stages_schema() -> TestResult {
         assert_eq!(staged.len(), length);
         assert_eq!(
             argument(&compiled, "--json-schema"),
-            if length <= CLAUDE_INLINE_SCHEMA_LIMIT {
+            if length <= INLINE_SCHEMA_LIMIT {
                 Some(staged.as_str())
             } else {
                 None

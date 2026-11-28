@@ -30,6 +30,12 @@ enum Command {
         #[arg(long)]
         url: Option<String>,
     },
+    Models {
+        #[arg(long, default_value = "/etc/agenthub/agenthub.toml")]
+        config: PathBuf,
+        #[arg(long)]
+        api_url: Option<String>,
+    },
     Accounts {
         #[command(subcommand)]
         action: AccountsCommand,
@@ -133,6 +139,9 @@ async fn run(command: Command) -> agenthub_server::ServerResult<()> {
         }
         Command::Healthcheck { url } => {
             agenthub_server::cli_admin::healthcheck(url.as_deref()).await
+        }
+        Command::Models { config, api_url } => {
+            agenthub_server::cli_admin::models(&config, api_url.as_deref()).await
         }
         Command::Accounts { action } => match action {
             AccountsCommand::List { config, api_url } => {

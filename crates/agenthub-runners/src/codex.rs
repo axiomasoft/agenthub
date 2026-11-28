@@ -9,6 +9,7 @@ pub fn parse(
     limit: u64,
 ) -> WireResult<CliInvokeOutput> {
     let mut completed = None;
+    let mut reported_model = None;
     for line in stdout
         .split(|b| *b == b'\n')
         .filter(|line| !line.is_empty())
@@ -23,6 +24,7 @@ pub fn parse(
                 ));
             }
             Some("turn.completed") => {
+                reported_model = event["model"].as_str().map(str::to_owned);
                 completed = Some(usage(
                     &event["usage"],
                     "input_tokens",
@@ -41,7 +43,7 @@ pub fn parse(
     if req.compiled_preset.json_schema.is_some() || req.job_ctx.schema_path.is_some() {
         json(content.as_bytes())?;
     }
-    Ok(result(req, content, None, tokens))
+    Ok(result(req, content, reported_model.as_deref(), tokens))
 }
 
 use crate::rpc::Wire;
@@ -133,7 +135,7 @@ pub(crate) async fn turn(
                         .and_then(|items| items.iter().rev().find(|x| x["type"] == "agentMessage"))
                         .and_then(|item| item["text"].as_str())
                         .ok_or_else(|| unknown("missing agentMessage"))?;
-                    return Ok(result(req, text.into(), None, tokens));
+                    return Ok(result(req, text.into(), t["model"].as_str(), tokens));
                 }
                 _ => {
                     return Err(wire_error(

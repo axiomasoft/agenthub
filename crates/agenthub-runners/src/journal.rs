@@ -36,6 +36,7 @@ struct Current {
     id: AttemptId,
     fence: Option<LeaseFence>,
     group: String,
+    reported_model: Option<String>,
 }
 struct State {
     between_routes: bool,
@@ -78,7 +79,7 @@ impl JobDatabase {
     pub(crate) async fn acquire(
         &self,
         profile: &ProfileOwner,
-        model: &str,
+        preset: &agenthub_core::preset_compiler::CompiledPreset,
         route: &str,
         group: &str,
         scheduler: &SchedulerConfig,
@@ -89,7 +90,8 @@ impl JobDatabase {
             id: AttemptId::new_v4(),
             number: s.number,
             route_name: route.into(),
-            resolved_model: model.into(),
+            resolved_model: preset.model.clone(),
+            resolved_effort: preset.reasoning_effort,
         };
         let lease = lease::acquire_job_and_account_lease(
             &self.pool,
@@ -112,6 +114,7 @@ impl JobDatabase {
             id: attempt.id,
             fence: Some(lease.fence()),
             group: group.into(),
+            reported_model: None,
         });
         Ok(lease)
     }
@@ -122,6 +125,7 @@ impl JobDatabase {
             number: s.number,
             route_name: route.into(),
             resolved_model: model.into(),
+            resolved_effort: None,
         };
         s.generation = jobs::claim_job_for_http_fallback(
             &self.pool,
@@ -140,9 +144,16 @@ impl JobDatabase {
             id: attempt.id,
             fence: None,
             group: model.into(),
+            reported_model: None,
         });
         Ok(())
     }
+    pub(crate) async fn report_model(&self, model: Option<String>) {
+        if let Some(current) = self.state.lock().await.current.as_mut() {
+            current.reported_model = model;
+        }
+    }
+
     pub(crate) async fn dispatch(&self) -> Result<(), DomainError> {
         let s = self.state.lock().await;
         let c = s.current.as_ref().ok_or(DomainError::LeaseLost)?;
@@ -217,7 +228,16 @@ impl JobDatabase {
         } else {
             None
         };
+        use sha2::{Digest, Sha256};
+        let digest =
+            response.map(|response| format!("{:x}", Sha256::digest(response.content.as_bytes())));
         let params = FinalizeParams {
+            result_sha256: digest.as_deref(),
+            reported_model: if c.fence.is_some() {
+                c.reported_model.as_deref()
+            } else {
+                response.map(|r| r.model.as_str())
+            },
             job_id: self.job.job_id,
             attempt_id: c.id,
             owner_instance: &self.owner,
@@ -260,6 +280,7 @@ impl JobDatabase {
             } if matches!(next, Next::Repair) => {
                 let current = s.current.as_mut().ok_or(DomainError::LeaseLost)?;
                 current.id = next_id;
+                current.reported_model = None;
                 current.turn += 1;
                 s.number += 1;
                 Ok(())

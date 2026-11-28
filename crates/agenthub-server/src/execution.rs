@@ -53,6 +53,8 @@ const CHAT: &str = "chat_request.json";
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RequestManifest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dialogue: Option<DialogueManifest>,
     pub schema_version: String,
     pub job_id: JobId,
     pub tenant_id: TenantId,
@@ -73,6 +75,34 @@ pub struct RequestManifest {
     pub uploaded_files: Vec<storage::InputFile>,
 }
 
+#[derive(Serialize, Deserialize)]
+pub struct DialogueManifest {
+    pub requested_target: agenthub_core::models::RequestedTarget,
+    pub request: Value,
+    pub body_sha256: String,
+    pub inline_files: Option<Vec<(String, u64, String)>>,
+    pub previous_job_id: Option<JobId>,
+    pub session_id: Option<String>,
+    pub max_repair_turns: Option<u8>,
+    pub history: Option<Value>,
+}
+
+pub fn dialogue_body_hash(
+    raw: &Value,
+    token_cap: Option<u32>,
+    inline: &Option<Vec<(String, u64, String)>>,
+) -> String {
+    crate::routes::request_hash(
+        json!({"dialogue":raw,"max_tokens":token_cap,"inline_files":inline}),
+    )
+}
+impl DialogueManifest {
+    pub fn request_digest(&self, files: &[storage::InputFile]) -> String {
+        crate::routes::request_hash(
+            json!({"body_sha256":self.body_sha256,"history":self.history,"attachments":storage::file_digests(files)}),
+        )
+    }
+}
 impl RequestManifest {
     pub fn context(&self) -> JobContext {
         JobContext {
@@ -90,7 +120,9 @@ impl RequestManifest {
             scratch_dir: None,
             sandbox_policy: SandboxPolicy::DocRead,
             routing_policy: self.effective_routing_policy.clone(),
-            session_affinity: None,
+            request_body_sha256: self.dialogue.as_ref().map(|d| d.body_sha256.clone()),
+            previous_job_id: self.dialogue.as_ref().and_then(|d| d.previous_job_id),
+            session_affinity: self.dialogue.as_ref().and_then(|d| d.session_id.clone()),
             deadline_at: self.deadline_at,
             max_cost_usd: self.effective_max_cost_usd,
             allow_external_egress: self.allow_external_egress,
@@ -123,13 +155,7 @@ pub async fn replay(
     let Some(key) = key else {
         return Ok(None);
     };
-    let existing: Option<(Uuid, String)> = sqlx::query_as(
-        "SELECT id, request_sha256 FROM execution_jobs WHERE tenant_id=$1 AND idempotency_key=$2",
-    )
-    .bind(tenant)
-    .bind(key)
-    .fetch_optional(&app.db)
-    .await?;
+    let existing = jobs::find_by_idempotency_key(&app.db, tenant.into(), key).await?;
     match existing {
         Some((id, hash)) if hash == sha => Ok(Some(Submission {
             id: id.into(),
@@ -158,6 +184,9 @@ pub async fn submit(
             return Err(ApiError::invalid("Invalid durable request manifest"));
         }
         let bytes = serde_json::to_vec(&value).map_err(|_| ApiError::internal())?;
+        if bytes.len() > 4 << 20 {
+            return Err(storage::too_large());
+        }
         storage::write_durable(&path, &bytes).await?;
         if let Some(chat) = chat {
             let bytes =
@@ -237,7 +266,7 @@ pub fn default_preset() -> AgentPreset {
             (ProviderKind::Grok, "grok-4.7".into()),
         ]),
         reasoning_effort: ReasoningEffort::High,
-        max_reasoning_effort: ReasoningEffort::XHigh,
+        max_reasoning_effort: ReasoningEffort::Max,
         sandbox_policy: SandboxPolicy::DocRead,
         allowed_tools: vec!["view_file".into(), "grep_search".into()],
         skills_enabled: Vec::new(),
@@ -483,7 +512,11 @@ async fn execute(
     job.deadline_at = row.deadline_at;
     job.sandbox_policy = preset.sandbox_policy;
     job.enable_smeta_validator = preset.enable_smeta_validator;
-    job.max_repair_turns = preset.max_repair_turns;
+    job.max_repair_turns = manifest
+        .dialogue
+        .as_ref()
+        .and_then(|d| d.max_repair_turns)
+        .unwrap_or(preset.max_repair_turns);
     job.methodology_config = preset.methodology_config.clone();
     let schema = manifest
         .custom_json_schema
@@ -507,6 +540,36 @@ async fn execute(
         }
         Err(error) => return Err(error.into()),
     };
+    if row.request_body_sha256.is_some() || manifest.dialogue.is_some() {
+        let d = manifest
+            .dialogue
+            .as_ref()
+            .ok_or_else(|| io::Error::other("missing dialogue manifest"))?;
+        let routing = &manifest.effective_routing_policy;
+        let body_hash = dialogue_body_hash(&d.request, request.max_tokens, &d.inline_files);
+        let accepted: agenthub_core::models::RequestedTarget =
+            serde_json::from_value(d.request["target"].clone())?;
+        let paid = d.request["allow_paid_fallback"].as_bool().unwrap_or(false);
+        if accepted != d.requested_target
+            || accepted.failover_policy != routing.failover_policy
+            || routing.allow_paid_fallback != paid
+            || manifest.allow_paid_fallback != paid
+            || d.max_repair_turns.map(u64::from) != d.request["max_repair_turns"].as_u64()
+            || row.request_body_sha256.as_ref() != Some(&body_hash)
+            || d.body_sha256 != body_hash
+            || d.request_digest(&manifest.uploaded_files) != row.request_sha256
+            || row.requested_model != routing.explicit_model
+            || row.requested_account_id != routing.requested_account_id.map(|id| id.0)
+            || row.requested_effort.as_deref() != json!(routing.requested_effort).as_str()
+            || Some(row.failover_policy.as_str()) != json!(routing.failover_policy).as_str()
+            || row.previous_job_id != d.previous_job_id.map(|id| id.0)
+            || row.session_id != d.session_id
+        {
+            return Err(
+                io::Error::other("dialogue manifest does not match accepted target").into(),
+            );
+        }
+    }
     let native_stream = request.stream && schema.is_none() && !preset.enable_smeta_validator;
     let mut staged = BTreeMap::from([(
         PathBuf::from("task_instructions.md"),
@@ -523,13 +586,32 @@ async fn execute(
         let bytes = read_artifact(&s.skills_root_dir, &path, 1 << 20)?;
         staged.insert(Path::new("skills").join(path), String::from_utf8(bytes)?);
     }
-    let mut candidates = if request.max_tokens.is_some() {
-        CliResources::default()
-    } else {
-        cli_routes(app, &job, &preset, &manifest).await?
-    };
+    let mut candidates = cli_routes(app, &job, &preset, &manifest, request.max_tokens).await?;
     for route in &candidates.routes {
         staged.extend(route.preset.files_to_stage.clone());
+    }
+    if manifest.dialogue.is_some() {
+        let instructions = staged.entry("task_instructions.md".into()).or_default();
+        if schema.is_some() {
+            instructions.push_str("\nThe response must conform to /workspace/schema.json.");
+        }
+        if !manifest.uploaded_files.is_empty() {
+            let roles: Vec<_> = manifest
+                .uploaded_files
+                .iter()
+                .map(
+                    |f| json!({"file_id":f.file_id,"role":f.role.as_deref().unwrap_or("document")}),
+                )
+                .collect();
+            instructions.push_str("\nAttachment roles by manifest file_id\n");
+            instructions.push_str(&serde_json::to_string(&roles)?);
+        }
+    }
+    if let Some(history) = manifest.dialogue.as_ref().and_then(|d| d.history.as_ref()) {
+        staged.insert(
+            "history/previous.json".into(),
+            serde_json::to_string(history)?,
+        );
     }
     stage(app, &manifest, &upload, &staging).await?;
     let snapshot = publish(app, &manifest, &upload, &staging, staged, cancel).await;
@@ -870,15 +952,17 @@ async fn cli_routes(
     job: &JobContext,
     preset: &AgentPreset,
     manifest: &RequestManifest,
+    token_cap: Option<u32>,
 ) -> ServerResult<CliResources> {
     let mut resources = CliResources::default();
     if app.cgroups.is_none() {
         return Ok(resources);
     }
     let ids: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT id FROM cli_accounts WHERE node_id=$1 AND status IN ('ACTIVE','COOLDOWN')",
+        "SELECT id FROM cli_accounts WHERE node_id=$1 AND (id=$2 OR ($2 IS NULL AND status IN ('ACTIVE','COOLDOWN')))",
     )
     .bind(&app.cfg.server.node_id)
+    .bind(job.routing_policy.requested_account_id.map(|id|id.0))
     .fetch_all(&app.db)
     .await?;
     let tenant = TenantContext {
@@ -905,16 +989,90 @@ async fn cli_routes(
         let Some(bundle) = lifecycle::bundle(&app.cfg, account.provider) else {
             continue;
         };
-        let Ok(compiled) = PresetCompiler::compile(
+        if job
+            .routing_policy
+            .requested_account_id
+            .is_some_and(|pin| pin != account.account_id)
+        {
+            continue;
+        }
+        let Some(model) = job
+            .routing_policy
+            .explicit_model
+            .as_ref()
+            .or_else(|| preset.preferred_models.get(&account.provider))
+        else {
+            continue;
+        };
+        if manifest.dialogue.as_ref().is_some_and(|d| {
+            !d.requested_target.selector.matches(
+                account.account_id,
+                lifecycle::provider_name(account.provider),
+                model,
+            )
+        }) {
+            continue;
+        }
+        let target = match agenthub_db::catalog::resolve_model_for_account(
+            &app.db,
+            account.account_id,
+            model,
+            job.routing_policy.requested_effort,
+        )
+        .await
+        {
+            Ok(target) => target,
+            Err(DbError::Ineligible(_)) => continue,
+            Err(e) => return Err(e.into()),
+        };
+        if job.routing_policy.requested_account_id.is_some() {
+            match target.availability.as_str() {
+                "auth_expired" => return Err(DomainError::AuthRequired.into()),
+                "cooldown" => {
+                    return Err(DomainError::QuotaExhausted {
+                        scope_id: account.quota_scope_id.clone(),
+                        retry_after_secs: target
+                            .cooldown_until
+                            .map(|t| (t - Utc::now()).num_seconds().max(1) as u64),
+                    }
+                    .into());
+                }
+                "disabled" => {
+                    return Err(DomainError::NoEligibleRoute("account disabled".into()).into());
+                }
+                _ => {}
+            }
+        }
+        if !manifest.uploaded_files.is_empty() && !target.capabilities.supports_attachments {
+            continue;
+        }
+        if token_cap.is_some() && !target.capabilities.enforces_output_token_cap {
+            continue;
+        }
+        let Ok(compiled) = PresetCompiler::compile_for_target(
             &account,
             preset,
             &tenant,
             &overrides,
+            &target,
+            token_cap,
             app.cfg.timeouts.job_deadline_secs,
         ) else {
             continue;
         };
-        let model_group = model_group(account.provider, &compiled.model);
+        if agenthub_core::eligibility::EligibilityMatrix::evaluate_candidate(
+            &account,
+            &account.quota_scope_id,
+            job,
+            &compiled.model,
+            &app.cfg.server.node_id,
+            None,
+        )
+        .is_err()
+        {
+            continue;
+        }
+        let model_group = target.quota_group;
         let warm = account.provider == ProviderKind::Codex && compiled.warm_args.is_some();
         let candidate = candidate(app, &account, &model_group).await?;
         let sandbox = SandboxResources::new(app, bundle)?;
@@ -931,17 +1089,6 @@ async fn cli_routes(
         resources.sandboxes.push(sandbox);
     }
     Ok(resources)
-}
-
-fn model_group(provider: ProviderKind, model: &str) -> String {
-    match provider {
-        ProviderKind::Agy => model.split('-').next().unwrap_or(model).into(),
-        ProviderKind::Codex => "codex".into(),
-        ProviderKind::Claude => "claude".into(),
-        ProviderKind::Gemini => "gemini".into(),
-        ProviderKind::Grok => "grok".into(),
-        ProviderKind::OpenAiCompatible => model.into(),
-    }
 }
 
 type QuotaRow = (

@@ -1,0 +1,144 @@
+use crate::DbError;
+use agenthub_core::{
+    AccountId, TenantId,
+    eligibility::{PolicyDenyReason, check_model_effort},
+    models::{CatalogTarget, ProviderModel, ReasoningEffort},
+};
+use serde::{Deserialize, Serialize};
+use sqlx::{PgPool, types::Json};
+
+// Explicit projection shared by admission and dispatch. The view's tenant ACL is private.
+const TARGET: &str = "SELECT e.account_id, 'cli' AS kind, e.provider, e.label, e.model_id,
+    e.display_name, e.allowed_efforts, e.default_effort, e.capabilities, e.pricing,
+    e.quota_group, 'subscription_quota' AS billing_mode, e.availability, e.cooldown_until
+    FROM effective_account_models e";
+
+pub async fn list_tenant_catalog(
+    pool: &PgPool,
+    tenant: TenantId,
+    node: &str,
+) -> Result<(i64, Vec<CatalogTarget>), DbError> {
+    let sql = format!("SELECT revision, COALESCE((SELECT jsonb_agg(to_jsonb(t)) FROM
+        ({TARGET} WHERE e.node_id=$2 AND (e.owner_tenant_id=$1 OR e.allowed_tenants ? ($1::uuid)::text OR e.shared)
+        ORDER BY e.label,e.sort_order,e.model_id) t),'[]') FROM catalog_state WHERE id=1");
+    let (revision, Json(targets)) = sqlx::query_as(&sql)
+        .bind(tenant.0)
+        .bind(node)
+        .fetch_one(pool)
+        .await?;
+    Ok((revision, targets))
+}
+
+pub async fn resolve_model_for_account(
+    pool: &PgPool,
+    account: AccountId,
+    model: &str,
+    effort: Option<ReasoningEffort>,
+) -> Result<CatalogTarget, DbError> {
+    let sql =
+        format!("SELECT to_jsonb(t) FROM ({TARGET} WHERE e.account_id=$1 AND e.model_id=$2) t");
+    let Json(target): Json<CatalogTarget> = sqlx::query_scalar(&sql)
+        .bind(account.0)
+        .bind(model)
+        .fetch_optional(pool)
+        .await?
+        .ok_or_else(|| DbError::Ineligible(PolicyDenyReason::ModelDenied(model.to_owned())))?;
+    check_model_effort(&target, model, effort).map_err(DbError::Ineligible)?;
+    Ok(target)
+}
+
+pub async fn list_models(pool: &PgPool) -> Result<Vec<ProviderModel>, DbError> {
+    let models = sqlx::query_scalar::<_, Json<ProviderModel>>(
+        "SELECT to_jsonb(m)-'updated_at' FROM provider_models m ORDER BY provider,sort_order,model_id",
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(models.into_iter().map(|model| model.0).collect())
+}
+
+pub async fn put_model(pool: &PgPool, model: &ProviderModel) -> Result<(), DbError> {
+    if (model.capabilities.enforces_output_token_cap
+        && !matches!(
+            model.provider.as_str(),
+            "gemini" | "openai" | "openai_compatible"
+        ))
+        || model.capabilities.max_native_schema_bytes == Some(0)
+        || model
+            .capabilities
+            .fallback_schema_mode
+            .is_some_and(|mode| mode != agenthub_core::models::SchemaMode::PostValidate)
+        || model.pricing.as_ref().is_some_and(|p| {
+            !p.is_object() || !matches!(model.provider.as_str(), "openai" | "openai_compatible")
+        })
+        || model.model_id.trim().is_empty()
+        || model.model_id.starts_with('-')
+        || model.model_id.len() > 128
+        || model.display_name.trim().is_empty()
+        || model.display_name.len() > 128
+        || model.quota_group.trim().is_empty()
+        || model
+            .default_effort
+            .is_some_and(|e| !model.allowed_efforts.contains(&e))
+        || !matches!(
+            model.provider.as_str(),
+            "agy" | "codex" | "claude" | "grok" | "gemini" | "openai" | "openai_compatible"
+        )
+    {
+        return Err(DbError::Invalid("invalid provider model"));
+    }
+    sqlx::query("INSERT INTO provider_models(provider,model_id,display_name,allowed_efforts,default_effort,capabilities,pricing,quota_group,enabled,sort_order)
+        SELECT provider,model_id,display_name,allowed_efforts,default_effort,capabilities,pricing,quota_group,enabled,sort_order
+        FROM jsonb_populate_record(NULL::provider_models,$1)
+        ON CONFLICT(provider,model_id) DO UPDATE SET display_name=excluded.display_name,allowed_efforts=excluded.allowed_efforts,
+        default_effort=excluded.default_effort,capabilities=excluded.capabilities,pricing=excluded.pricing,quota_group=excluded.quota_group,
+        enabled=excluded.enabled,sort_order=excluded.sort_order,updated_at=clock_timestamp()").bind(Json(model)).execute(pool).await?;
+    Ok(())
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AccountModelPolicy {
+    pub allowed_efforts: Option<Vec<ReasoningEffort>>,
+    pub enabled: bool,
+}
+
+pub async fn put_policy(
+    pool: &PgPool,
+    account: AccountId,
+    model: &str,
+    policy: &AccountModelPolicy,
+) -> Result<(), DbError> {
+    let updated = sqlx::query(
+        "INSERT INTO account_model_policy(account_id,provider,model_id,allowed_efforts,enabled)
+        SELECT a.id,a.provider,m.model_id,p.allowed_efforts,p.enabled FROM cli_accounts a JOIN provider_models m USING(provider),
+        jsonb_populate_record(NULL::account_model_policy,$3) p WHERE a.id=$1 AND m.model_id=$2
+        ON CONFLICT(account_id,provider,model_id) DO UPDATE SET allowed_efforts=excluded.allowed_efforts,
+        enabled=excluded.enabled,updated_at=clock_timestamp()",
+    )
+    .bind(account.0)
+    .bind(model)
+    .bind(Json(policy))
+    .execute(pool)
+    .await?;
+    if updated.rows_affected() == 0 {
+        return Err(DbError::NotFound);
+    }
+    Ok(())
+}
+
+pub async fn delete_model(pool: &PgPool, provider: &str, model: &str) -> Result<(), DbError> {
+    sqlx::query("DELETE FROM provider_models WHERE provider=$1 AND model_id=$2")
+        .bind(provider)
+        .bind(model)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+pub async fn delete_policy(pool: &PgPool, account: AccountId, model: &str) -> Result<(), DbError> {
+    sqlx::query("DELETE FROM account_model_policy WHERE account_id=$1 AND model_id=$2")
+        .bind(account.0)
+        .bind(model)
+        .execute(pool)
+        .await?;
+    Ok(())
+}

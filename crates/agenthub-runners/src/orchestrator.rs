@@ -398,7 +398,12 @@ impl Orchestrator {
         HttpRoute::validate_names(routes.iter().map(|r| r.name))?;
         let allowed_routes: Vec<_> = routes
             .iter()
-            .filter(|route| route.permits(&repair.job))
+            .filter(|route| {
+                repair.job.routing_policy.failover_policy
+                    == agenthub_core::models::FailoverPolicy::PoolThenHttp
+                    && repair.job.routing_policy.allow_paid_fallback
+                    && route.permits(&repair.job)
+            })
             .collect();
         if let Some(mut cli) = cli {
             cli.has_http = !allowed_routes.is_empty();

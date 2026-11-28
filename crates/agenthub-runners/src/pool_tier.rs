@@ -218,6 +218,9 @@ impl LlmProvider for PinnedCli {
                 }
             },
         };
+        if let Ok(output) = &outcome {
+            db.report_model(output.reported_model.clone()).await;
+        }
         outcome.map(ChatResponse::from).map_err(|error| {
             let e = match &error {
                 DomainError::QuotaExhausted { .. } => {
@@ -298,9 +301,22 @@ impl LlmProvider for PoolTierProvider {
             .routes
             .iter()
             .filter(|r| eligible(r, None))
-            .map(|r| r.candidate.clone())
+            .map(|r| {
+                let mut candidate = r.candidate.clone();
+                if Some(candidate.account_id) == self.repair.job.routing_policy.requested_account_id
+                {
+                    // The database slot is authoritative. Wait on this account even if the snapshot is busy.
+                    candidate.has_free_slot = true;
+                }
+                candidate
+            })
             .collect();
-        let ranked = rank_candidates(&candidates, &self.scheduler, now);
+        let mut ranked = rank_candidates(&candidates, &self.scheduler, now);
+        if self.repair.job.routing_policy.failover_policy
+            == agenthub_core::models::FailoverPolicy::None
+        {
+            ranked.truncate(1);
+        }
         let mut failover = None;
         let mut exhausted = HashSet::new();
         // Count snapshot contention only when a free slot would make this
@@ -347,24 +363,42 @@ impl LlmProvider for PoolTierProvider {
                     .map(|h| h.path.to_string_lossy().into_owned()),
                 ttl_secs: self.lease_ttl_secs,
             };
-            let lease = match db
-                .acquire(
-                    &profile,
-                    &route.preset.model,
-                    route.name,
-                    &route.model_group,
-                    &self.scheduler,
-                    failover.as_ref(),
-                )
-                .await
-            {
-                Ok(lease) => lease,
-                Err(error) => {
-                    refusals
-                        .record_acquire(error, &route.quota_scope_id)
-                        .map_err(|e| self.repair.abort.record(e))?;
-                    continue;
+            let lease = loop {
+                match db
+                    .acquire(
+                        &profile,
+                        &route.preset,
+                        route.name,
+                        &route.model_group,
+                        &self.scheduler,
+                        failover.as_ref(),
+                    )
+                    .await
+                {
+                    Ok(lease) => break Some(lease),
+                    Err(DbError::LeaseConflict)
+                        if self.repair.job.routing_policy.requested_account_id == Some(*id) =>
+                    {
+                        if Utc::now() >= self.repair.job.deadline_at {
+                            return Err(self.repair.abort.record(DomainError::PoolBusy {
+                                retry_after_secs: 1,
+                            }));
+                        }
+                        tokio::select! {
+                            ()=self.cancel.cancelled()=>return Err(self.repair.abort.record(DomainError::Cancelled)),
+                            ()=tokio::time::sleep(Duration::from_millis(150))=>{},
+                        }
+                    }
+                    Err(error) => {
+                        refusals
+                            .record_acquire(error, &route.quota_scope_id)
+                            .map_err(|e| self.repair.abort.record(e))?;
+                        break None;
+                    }
                 }
+            };
+            let Some(lease) = lease else {
+                continue;
             };
             let heartbeat = Arc::new(LeaseHeartbeatHandle::start(
                 db.pool.clone(),
@@ -465,9 +499,11 @@ impl LlmProvider for PoolTierProvider {
                     exhausted_quota_scopes: exhausted.clone(),
                 });
             }
-            let retry = error
-                .as_ref()
-                .is_some_and(DomainError::may_failover_within_cli_pool)
+            let retry = self.repair.job.routing_policy.failover_policy
+                != agenthub_core::models::FailoverPolicy::None
+                && error
+                    .as_ref()
+                    .is_some_and(DomainError::may_failover_within_cli_pool)
                 && self.repair.abort.check().is_ok();
             let another = ranked[idx + 1..].iter().any(|(id, _)| {
                 self.routes

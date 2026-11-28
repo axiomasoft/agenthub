@@ -34,7 +34,7 @@ pub async fn expired_artifacts(
     limit: i64,
 ) -> Result<Vec<ArtifactCleanup>, DbError> {
     let sql = "WITH due AS (SELECT id AS job_id,
-        CASE WHEN finished_at<=clock_timestamp()-make_interval(hours=>$2) THEN upload_dir END AS upload_dir,
+        CASE WHEN finished_at<=clock_timestamp()-make_interval(hours=>CASE WHEN request_body_sha256 IS NOT NULL AND status='COMPLETED' THEN GREATEST($2,$3) ELSE $2 END) THEN upload_dir END AS upload_dir,
         CASE WHEN finished_at<=clock_timestamp()-make_interval(hours=>$2) THEN snapshot_dir END AS snapshot_dir,
         CASE WHEN finished_at<=clock_timestamp()-make_interval(hours=>$3) AND artifact_purged_at IS NULL
         THEN result_artifact_path END AS result_artifact_path,finished_at FROM execution_jobs WHERE node_id=$1)
@@ -110,6 +110,7 @@ pub async fn purge(pool: &PgPool, config: &RetentionConfig, limit: i64) -> Resul
         .await?;
     let sql = "SELECT id FROM execution_jobs j WHERE finished_at<=clock_timestamp()-make_interval(days=>$1)
         AND upload_dir IS NULL AND snapshot_dir IS NULL AND (result_artifact_path IS NULL OR artifact_purged_at IS NOT NULL)
+        AND NOT EXISTS(SELECT FROM execution_jobs child WHERE child.previous_job_id=j.id)
         AND NOT EXISTS(SELECT FROM webhook_outbox WHERE job_id=j.id)
         AND NOT EXISTS(SELECT FROM account_leases WHERE job_id=j.id AND state IN ('ACTIVE','RECLAIMING'))
         ORDER BY id LIMIT $2 FOR UPDATE SKIP LOCKED";
