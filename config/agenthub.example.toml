@@ -70,6 +70,11 @@ enabled = false
 bundle_dir = "/opt/cli-bundles/gemini"
 entrypoint_rel = "bin/gemini"
 
+[cli_bundles.grok]
+enabled = true
+bundle_dir = "/opt/cli-bundles/grok"
+entrypoint_rel = "bin/grok"
+
 [leases]
 ttl_secs = 30
 heartbeat_interval_secs = 10
@@ -147,6 +152,8 @@ auth_sessions_ttl_hours = 24
 webhook_delivered_ttl_days = 7
 webhook_dead_letter_ttl_days = 30
 job_metadata_ttl_days = 90
+cleanup_after_job_completion = true
+retention_poll_interval_secs = 30
 
 # Явная серверная таблица цен платных HTTP-моделей (USD за 1M токенов).
 # Модель без записи в таблице запрещена для платного fallback (никогда не доверяем 0.0 из embacle!).

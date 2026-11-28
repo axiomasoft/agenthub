@@ -2,3 +2,4 @@
 .env
 var/
 *.local.toml
+cli-bundles/

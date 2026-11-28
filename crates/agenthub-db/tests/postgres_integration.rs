@@ -928,6 +928,8 @@ async fn immutable_presets_client_and_file_retention() -> TestResult {
         webhook_delivered_ttl_days: 0,
         webhook_dead_letter_ttl_days: 0,
         job_metadata_ttl_days: 0,
+        cleanup_after_job_completion: true,
+        retention_poll_interval_secs: 30,
     };
     let (job, p, l) = ready(&db.pool).await?;
     let usage = Usage::default();

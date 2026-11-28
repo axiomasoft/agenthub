@@ -1,7 +1,7 @@
 mod support;
 use agenthub_core::{errors::TimeoutStage, models::ProviderKind::*, validation::ResponseValidator};
 use agenthub_runners::{
-    agy, claude, codex, invoke_cold, prober, types::CliInvokeError as E,
+    agy, claude, codex, grok, invoke_cold, prober, types::CliInvokeError as E,
     warm_registry::WarmWorkerRegistry,
 };
 use serde_json::{Value, json};
@@ -15,7 +15,7 @@ macro_rules! fixture {
 
 #[tokio::test]
 async fn cold_cli_contracts() -> TestResult {
-    for provider in [Agy, Codex, Claude, Gemini] {
+    for provider in [Agy, Codex, Claude, Gemini, Grok] {
         for mode in [
             "success",
             "rate_limit",
@@ -276,7 +276,7 @@ async fn cold_and_warm_repair_contracts() -> TestResult {
     use agenthub_runners::repair::SmetaRepairExecutor;
     use embacle::types::{ChatMessage, ChatRequest};
     use std::sync::Arc;
-    let cold = [Agy, Codex, Claude, Gemini]
+    let cold = [Agy, Codex, Claude, Gemini, Grok]
         .into_iter()
         .flat_map(|p| [(p, "invalid_arithmetic"), (p, "repair_once")]);
     for (provider, mode) in cold.chain([(Agy, "warm_agy_stream"), (Codex, "warm_codex_app_server")])
@@ -480,6 +480,50 @@ async fn gemini_rejects_json_error_at_exit_zero() -> TestResult {
     assert!(matches!(
         invoke_cold(&h.req, &h.sandbox).await,
         Err(E::ProcessFault(_))
+    ));
+    Ok(())
+}
+
+#[test]
+fn grok_wire_parser_handles_text_structured_and_errors() -> TestResult {
+    let mut h = Harness::new(Grok, "success")?;
+    let structured = grok::parse(
+        &h.req,
+        &json!({
+            "text": "{\"ok\":true}",
+            "structuredOutput": {"ok": true},
+            "usage": {"input_tokens": 100, "cache_read_input_tokens": 20, "output_tokens": 10, "reasoning_tokens": 4},
+            "modelUsage": {"grok-4.7-build": {"inputTokens": 100}}
+        }),
+    )?;
+    assert_eq!(structured.content, r#"{"ok":true}"#);
+    assert_eq!(structured.resolved_model, "grok-4.7-build");
+    assert_eq!(structured.usage.cached_read_tokens, Some(20));
+    assert_eq!(structured.usage.reasoning_tokens, Some(4));
+
+    h.req.compiled_preset.json_schema = None;
+    std::sync::Arc::make_mut(&mut h.req.job_ctx).schema_path = None;
+    let plain = grok::parse(
+        &h.req,
+        &json!({
+            "text": "OK",
+            "usage": {"input_tokens": 50, "output_tokens": 5},
+            "modelUsage": {"grok-4.7": {}}
+        }),
+    )?;
+    assert_eq!(plain.content, "OK");
+    assert_eq!(plain.resolved_model, "grok-4.7");
+
+    assert!(matches!(
+        grok::parse(
+            &h.req,
+            &json!({"is_error": true, "error": "429 rate_limit_exceeded"})
+        ),
+        Err(E::QuotaRefusal { .. })
+    ));
+    assert!(matches!(
+        grok::parse(&h.req, &json!({"error": "401 unauthorized"})),
+        Err(E::AuthExpired(_))
     ));
     Ok(())
 }

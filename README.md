@@ -1,0 +1,292 @@
+# AgentHub
+
+**AgentHub** — высокоизолированный мультипровайдерный шлюз и оркестратор агентных CLI-задач на Rust + PostgreSQL 17.
+Сервер запускает официальные CLI-агенты (**Grok**, **Codex**, **Antigravity / agy**, **Claude**, **Gemini**) и HTTP fallback-модели внутри изолированных `bubblewrap`-песочниц (`bwrap`), маршрутизирует запросы по квотным окнам (5h/7d PAMWS) с fencing-арендами профилей и предоставляет OpenAI-совместимый API, анализ документов (`xlsx`/`xls`/`xlsb`/`gge`/`xml`/`pdf`), MCP-сервер, вебхуки и автоматическую очистку артефактов.
+
+---
+
+## Возможности
+
+- **Мультипровайдерный CLI-пул и HTTP-резерв**:
+  - `grok` (Grok Build CLI, `-p ... --output-format json`, Device Code OAuth)
+  - `codex` (Codex CLI `exec` и warm `app-server`, Device Code + Loopback Relay OAuth)
+  - `agy` (Antigravity CLI `-p ... --output-format json` и warm `stream-json`, PTY Code-Paste OAuth)
+  - `claude` (Claude Code CLI)
+  - `gemini` (Gemini CLI, PTY Code-Paste OAuth)
+  - `openai_compatible` (платные HTTP fallback-маршруты с явной таблицей цен `[http_pricing]`)
+- **Декларативная конфигурация через TOML**:
+  - Клиенты API (`[[api_clients]]`) и аккаунты провайдеров (`[[accounts]]`) описываются прямо в конфиге и идемпотентно синхронизируются при старте сервера (`status`, `profile_dir` и `auth_generation` существующих аккаунтов сохраняются).
+- **Прозрачная headless-авторизация через CLI (`agenthub-server auth login`)**:
+  - Работает без веб-интерфейса (локально или через `docker compose exec -it ...`), учитывая особенности каждого провайдера (`device_code`, `loopback_relay`, `pty_code_paste`), выдаёт ссылку и при необходимости принимает код или callback URL из терминала.
+- **Изоляция и безопасность**:
+  - Отдельный `IngestWorker` без сети (`--unshare-net`) для разбора загружаемых файлов, Excel/XML-ограничений и создания immutable snapshot.
+  - Профили `DocRead` (строго RO `/workspace`, без `/scratch`) и `WorkspaceCompute` (квотированный `/scratch` tmpfs, `/workspace` RO).
+  - Наличие песочницы проверяется при старте (`StartupPreflight`) и отражается в `/readyz`.
+- **Автоматическая очистка мусора (Post-Job GC & Retention)**:
+  - По умолчанию (`cleanup_after_job_completion = true`) сразу после завершения задачи удаляются `uploads/<job_id>` и `snapshots/<job_id>`, при этом результат остаётся доступным через `GET /v1/jobs/{id}/result` до истечения `results_ttl_hours`.
+  - Фоновый воркер и ручной endpoint `POST /admin/api/maintenance/cleanup` очищают просроченные `/v1/files`, осиротевшие каталоги `runtime/`, старые результаты, доставленные вебхуки и метаданные задач.
+
+---
+
+## Архитектура workspace
+
+| Крейт / Каталог | Назначение |
+| --- | --- |
+| `crates/agenthub-core` | Доменные модели, `PresetCompiler`, `EligibilityMatrix`, планировщик квот `pamws`, конфиги |
+| `crates/agenthub-db` | PostgreSQL 17 миграции (`migrations/`), `account_leases` с fencing generation, `jobs`, `outbox`, `retention` |
+| `crates/agenthub-sandbox` | Сборщик argv `bwrap`, `StartupPreflight`, cgroup v2 / process-group управление |
+| `crates/agenthub-runners` | Адаптеры провайдеров (`agy`, `codex`, `grok`, `claude`, `gemini`), `WarmWorkerRegistry`, repair-цикл и `Orchestrator` |
+| `crates/agenthub-auth` | Headless OAuth-менеджер (`device_code`, `loopback_relay`, `pty_code_paste`), OSC-фильтр, `secret_ref` |
+| `crates/agenthub-ingest` | Детерминированный парсер `.xlsx`/`.xls`/`.xlsb`/`.gge`/`.xml`/PDF + `SmetaValidator` |
+| `crates/agenthub-server` | Axum HTTP-сервер, маршруты `/v1/*`, `/mcp`, `/admin/*`, `cli_admin` и `lifecycle` |
+| `deploy/` | `Dockerfile`, production `docker-compose.yml` (Nginx + mTLS), `nginx.compose.conf`, `agenthub.service`, `docling-ocr` |
+
+Подробное описание архитектуры находится в [ARCHITECTURE.md](ARCHITECTURE.md).
+
+---
+
+## Быстрый старт в Docker
+
+### 1. Подготовка секретов и CLI-комплектов
+
+```bash
+cp deploy/.env.example .env
+# При необходимости отредактируйте пароли и токены в .env
+```
+
+Соберите RO-комплекты локально установленных CLI (`agy`, `codex`, `grok`, `claude`, `gemini`) в `./cli-bundles`:
+
+```bash
+./scripts/prepare-cli-bundles.sh
+```
+
+> Если какие-то CLI ещё не установлены, можно временно отключить их (`enabled = false`) в `config/agenthub.docker.toml` или создать пустой каталог `./cli-bundles` — сервер всё равно запустится (готовые маршруты отобразятся в `/readyz`).
+
+### 2. Настройка клиентов и аккаунтов в конфиге
+
+Отредактируйте `config/agenthub.docker.toml` (или укажите свой файл через `AGENTHUB_CONFIG_FILE`):
+
+```toml
+[[api_clients]]
+key_id = "local-dev"
+secret_ref = "env:AGENTHUB_DEFAULT_CLIENT_SECRET"
+label = "Local Developer Client"
+max_concurrent_jobs = 8
+max_cost_usd_per_job = "5.00"
+allow_external_egress = true
+
+[[accounts]]
+email_label = "grok-main@example.com"
+provider = "grok"
+contract_tier = "personal_subscription"
+owner_client_key_id = "local-dev"
+quota_scope_id = "grok-main"
+
+[[accounts]]
+email_label = "codex-main@example.com"
+provider = "codex"
+contract_tier = "personal_subscription"
+owner_client_key_id = "local-dev"
+quota_scope_id = "codex-main"
+
+[[accounts]]
+email_label = "agy-main@example.com"
+provider = "agy"
+contract_tier = "personal_subscription"
+owner_client_key_id = "local-dev"
+quota_scope_id = "agy-main"
+```
+
+### 3. Запуск контейнеров
+
+```bash
+docker compose up -d --build
+```
+
+Проверка готовности:
+
+```bash
+curl -s http://127.0.0.1:8080/healthz
+curl -s http://127.0.0.1:8080/readyz | jq
+```
+
+Для production-контура с Nginx + mTLS и изолированным `docling-ocr` используйте `deploy/docker-compose.yml` (см. комментарии внутри файла).
+
+---
+
+## Headless-авторизация провайдеров (без веб-интерфейса)
+
+После запуска контейнера все объявленные в `[[accounts]]` аккаунты создаются в БД в изолированных каталогах `/var/lib/agenthub/profiles/<account_id>`.
+
+Посмотреть список аккаунтов и рекомендованный flow для каждого провайдера:
+
+```bash
+docker compose exec -T agenthub-server \
+  agenthub-server accounts list --config /etc/agenthub/agenthub.toml
+```
+
+Запустить вход под нужным аккаунтом:
+
+```bash
+docker compose exec -it agenthub-server \
+  agenthub-server auth login --config /etc/agenthub/agenthub.toml --account grok-main@example.com
+```
+
+Как работает `auth login` для каждого провайдера:
+
+| Провайдер | Flow по умолчанию | Механика |
+| --- | --- | --- |
+| `grok` | `device_code` | Запускает `grok login --device-auth` в `bwrap`, печатает URL (`https://accounts.x.ai/oauth2/device?...`) и user code, ждёт подтверждения в браузере, проверяет статус через `grok models` и переводит аккаунт в `ACTIVE`. |
+| `codex` | `device_code` (опц. `--flow loopback_relay`) | При `device_code` печатает URL и код; при `loopback_relay` печатает OAuth URL и принимает от вас redirect URL (`http://localhost:1455/auth/callback?...`), безопасно проксируя его в песочницу. Проверяется через `codex login status`. |
+| `agy`, `gemini` | `pty_code_paste` | Открывает PTY-сессию внутри `bwrap`, печатает OAuth URL, читает код авторизации из вашего терминала и отправляет в CLI. Проверяется через `/usage` / `/stats`. |
+
+Проверить квоты аккаунта вручную:
+
+```bash
+docker compose exec -T agenthub-server \
+  agenthub-server accounts probe --config /etc/agenthub/agenthub.toml --account codex-main@example.com
+```
+
+---
+
+## Примеры работы с API
+
+Заголовок клиентской аутентификации (для клиента `local-dev` из `config/agenthub.docker.toml`):
+
+```bash
+export API_TOKEN="sk-agenthub-local-dev.change-me-local-dev-secret"
+export BASE_URL="http://127.0.0.1:8080"
+```
+
+### Проверка доступных моделей
+
+```bash
+curl -s "$BASE_URL/v1/models" \
+  -H "Authorization: Bearer $API_TOKEN" | jq
+```
+
+### OpenAI-совместимый Chat Completions
+
+```bash
+curl -s "$BASE_URL/v1/chat/completions" \
+  -H "Authorization: Bearer $API_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "pool/auto",
+    "messages": [
+      {"role": "user", "content": "Кратко опиши статус задачи."}
+    ],
+    "agenthub": {
+      "routing_hint": "grok",
+      "reasoning_effort": "medium"
+    }
+  }' | jq
+```
+
+### OpenAI Responses API
+
+```bash
+curl -s "$BASE_URL/v1/responses" \
+  -H "Authorization: Bearer $API_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "pool/auto",
+    "input": "Верни JSON {\"ok\": true}"
+  }' | jq
+```
+
+### Загрузка и управление файлами (`/v1/files`)
+
+```bash
+# Загрузить файл
+FILE_ID=$(curl -s "$BASE_URL/v1/files" \
+  -H "Authorization: Bearer $API_TOKEN" \
+  -F "purpose=user_data" \
+  -F "file=@./README.md" | jq -r '.id')
+
+# Список файлов
+curl -s "$BASE_URL/v1/files" -H "Authorization: Bearer $API_TOKEN" | jq
+
+# Удалить файл
+curl -s -X DELETE "$BASE_URL/v1/files/$FILE_ID" -H "Authorization: Bearer $API_TOKEN" | jq
+```
+
+### Анализ документов (`/v1/documents/analyze`)
+
+Поддерживает `execution_mode`: `sync`, `async`, `sse`.
+
+```bash
+# Асинхронный запуск с пресетом
+JOB_ID=$(curl -s "$BASE_URL/v1/documents/analyze" \
+  -H "Authorization: Bearer $API_TOKEN" \
+  -F "execution_mode=async" \
+  -F "preset=code-architect" \
+  -F "instructions=Проверь файл и кратко перечисли ключевые разделы." \
+  -F "files[]=@./README.md" | jq -r '.job_id')
+
+# Статус и результат задачи
+curl -s "$BASE_URL/v1/jobs/$JOB_ID" -H "Authorization: Bearer $API_TOKEN" | jq
+curl -s "$BASE_URL/v1/jobs/$JOB_ID/result" -H "Authorization: Bearer $API_TOKEN" | jq
+
+# Отмена задачи (если ещё выполняется)
+curl -s -X POST "$BASE_URL/v1/jobs/$JOB_ID/cancel" -H "Authorization: Bearer $API_TOKEN" | jq
+```
+
+### Вебхуки (`/v1/webhooks`) и MCP (`/mcp`)
+
+- `POST /v1/webhooks` (`{"url": "https://hooks.yourdomain.internal/agenthub"}`), `GET /v1/webhooks`, `DELETE /v1/webhooks/{id}` (внешние хосты по умолчанию запрещены и разрешаются через `webhooks.allowed_host_suffixes`).
+- `POST /mcp` — JSON-RPC 2.0 (`initialize`, `ping`, `tools/list`, `tools/call` с инструментами `list_models`, `get_job`, `get_job_result`, `chat_completions`).
+
+---
+
+## Очистка мусора и Retention
+
+В секции `[retention]` файла конфигурации управляются политики очистки:
+
+```toml
+[retention]
+orphan_runtime_max_age_secs = 3600
+uploads_ttl_hours = 24
+files_ttl_hours = 24
+results_ttl_hours = 24
+auth_sessions_ttl_hours = 24
+webhook_delivered_ttl_days = 7
+webhook_dead_letter_ttl_days = 30
+job_metadata_ttl_days = 90
+cleanup_after_job_completion = true
+retention_poll_interval_secs = 30
+```
+
+- При `cleanup_after_job_completion = true` рабочие каталоги `uploads/<job_id>` и `snapshots/<job_id>` удаляются **сразу** по завершении задачи, сохраняя `results/<job_id>` до истечения `results_ttl_hours`.
+- Фоновый цикл (`retention_poll_interval_secs`) удаляет просроченные `/v1/files`, осиротевшие UUID-каталоги в `runtime/` старше `orphan_runtime_max_age_secs` и устаревшие записи БД.
+- Ручной запуск очистки:
+
+```bash
+docker compose exec -T agenthub-server \
+  agenthub-server cleanup run --config /etc/agenthub/agenthub.toml
+```
+
+---
+
+## Тестирование и CI
+
+В репозитории настроен CI-пайплайн [`.github/workflows/ci.yml`](.github/workflows/ci.yml):
+1. **Lint**: `cargo fmt --all --check` и `cargo clippy --workspace --all-targets -- -D warnings`.
+2. **Unit & Contract Tests**: быстрые тесты всех крейтов, контракты CLI (`agy`, `codex`, `grok`, `claude`, `gemini`), тесты безопасности `bwrap` и OAuth.
+3. **PostgreSQL 17 & E2E Tests**: интеграционные тесты БД (`postgres_integration`), `ingest_worker` и полная E2E-матрица `agenthub-server` (`phase6`).
+4. **Docker Smoke**: сборка `deploy/Dockerfile`, запуск `docker compose up -d --build` и проверка `/healthz`, `/readyz`, `/v1/models`, `/admin/api/accounts`, `/admin/api/maintenance/cleanup` и CLI.
+
+Локальный запуск проверок:
+
+```bash
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace --locked --exclude agenthub-db
+cargo test -p agenthub-db --lib --locked
+
+# Полные интеграционные тесты с PostgreSQL 17:
+TEST_DATABASE_URL=postgres://agenthub:password@127.0.0.1:5432/agenthub_test \
+  cargo test -p agenthub-db --test postgres_integration --locked
+TEST_DATABASE_URL=postgres://agenthub:password@127.0.0.1:5432/agenthub_test \
+  cargo test -p agenthub-server --test phase6 --locked -- --include-ignored --test-threads=1
+```

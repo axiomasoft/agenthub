@@ -175,12 +175,13 @@ impl AuthManager {
         if !matches!(
             (provider, flow),
             (
-                ProviderKind::Codex,
-                AuthFlowType::DeviceCode | AuthFlowType::LoopbackRelay
-            ) | (
-                ProviderKind::Agy | ProviderKind::Gemini,
-                AuthFlowType::PtyCodePaste
-            )
+                ProviderKind::Codex | ProviderKind::Grok,
+                AuthFlowType::DeviceCode
+            ) | (ProviderKind::Codex, AuthFlowType::LoopbackRelay)
+                | (
+                    ProviderKind::Agy | ProviderKind::Gemini,
+                    AuthFlowType::PtyCodePaste
+                )
         ) {
             return Err(invalid("unsupported login flow for provider"));
         }
@@ -502,6 +503,7 @@ impl LoginRun<'_> {
                 "/home/runner/.codex",
                 vec![("CODEX_HOME", "/home/runner/.codex")],
             ),
+            ProviderKind::Grok => ("/home/runner/.grok", vec![]),
             ProviderKind::Gemini => (
                 "/home/runner/.gemini",
                 vec![
@@ -604,6 +606,8 @@ impl LoginRun<'_> {
         fs::set_permissions(&self.profile, fs::Permissions::from_mode(0o700)).map_err(fault)?;
         let credentials = if self.provider == ProviderKind::Codex {
             codex_device::configure_file_store(&self.profile)?;
+            Some(self.profile.join("auth.json"))
+        } else if self.provider == ProviderKind::Grok {
             Some(self.profile.join("auth.json"))
         } else {
             None
@@ -750,6 +754,7 @@ impl LoginRun<'_> {
         }
         let args: &[&str] = match self.provider {
             ProviderKind::Codex => &["login", "status"],
+            ProviderKind::Grok => &["models"],
             ProviderKind::Agy => &["-p", "/usage", "--output-format", "json"],
             _ => &["-p", "/stats", "-o", "json"],
         };
@@ -763,7 +768,7 @@ impl LoginRun<'_> {
         if !status.success() {
             return Err(AuthError::AuthRequired);
         }
-        if self.provider == ProviderKind::Codex {
+        if matches!(self.provider, ProviderKind::Codex | ProviderKind::Grok) {
             let status = format!(
                 "{}\n{}",
                 codex_device::plain_output(&out),

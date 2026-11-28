@@ -12,8 +12,9 @@ fn example_config_deserializes_with_all_limits() -> Result<(), toml::de::Error> 
 
     assert!(config.server.bind_addr.ip().is_loopback());
     assert_eq!(config.sandbox.cgroup_mode, CgroupMode::StrictV2);
-    assert_eq!(config.cli_bundles.len(), 4);
+    assert_eq!(config.cli_bundles.len(), 5);
     assert!(config.cli_bundles[&ProviderKind::Codex].enabled);
+    assert!(config.cli_bundles[&ProviderKind::Grok].enabled);
     assert_eq!(config.http_pricing.len(), 2);
     assert_eq!(config.http_fallbacks.len(), 2);
 
@@ -105,12 +106,27 @@ fn example_config_deserializes_with_all_limits() -> Result<(), toml::de::Error> 
     assert_eq!(retention.webhook_delivered_ttl_days, 7);
     assert_eq!(retention.webhook_dead_letter_ttl_days, 30);
     assert_eq!(retention.job_metadata_ttl_days, 90);
+    assert!(retention.cleanup_after_job_completion);
+    assert_eq!(retention.retention_poll_interval_secs, 30);
 
     for (fallback, max_context_tokens) in config.http_fallbacks.iter().zip([64_000, 128_000]) {
         assert_eq!(fallback.max_context_tokens, max_context_tokens);
         assert_eq!(fallback.timeout_secs, 120);
         assert!(config.http_pricing.contains_key(&fallback.default_model));
     }
+    Ok(())
+}
+
+#[test]
+fn docker_config_deserializes_with_declarative_client() -> Result<(), toml::de::Error> {
+    let config: AgentHubConfig =
+        toml::from_str(include_str!("../../../config/agenthub.docker.toml"))?;
+    assert!(config.server.admin_allow_loopback);
+    assert_eq!(config.sandbox.cgroup_mode, CgroupMode::FallbackProcessGroup);
+    assert!(config.retention.cleanup_after_job_completion);
+    assert_eq!(config.api_clients.len(), 1);
+    assert_eq!(config.api_clients[0].key_id, "local-dev");
+    assert!(config.cli_bundles[&ProviderKind::Grok].enabled);
     Ok(())
 }
 

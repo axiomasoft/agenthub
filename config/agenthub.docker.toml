@@ -1,0 +1,188 @@
+# Конфигурация AgentHub для локального / Docker Compose развёртывания.
+# Секреты задаются через env:... (см. docker-compose.yml и deploy/.env.example).
+
+http_fallbacks = []
+
+[server]
+bind_addr = "0.0.0.0:8080"
+node_id = "node-local-1"
+shutdown_grace_secs = 30
+# Разрешаем локальной админ-CLI (`docker compose exec ...`) обращаться на loopback.
+admin_allow_loopback = true
+mcp_allowed_origins = []
+admin_allowed_origins = ["https://admin.agenthub.internal"]
+admin_token_secret_ref = "env:AGENTHUB_ADMIN_TOKEN"
+client_key_pepper_secret_ref = "env:AGENTHUB_CLIENT_KEY_PEPPER"
+max_request_body_bytes = 115343360  # 110 MiB
+
+[database]
+url_env = "DATABASE_URL"
+max_connections = 20
+acquire_timeout_secs = 5
+lock_timeout_ms = 2000
+
+[storage]
+data_root = "/var/lib/agenthub"
+profiles_dir = "/var/lib/agenthub/profiles"
+uploads_dir = "/var/lib/agenthub/uploads"
+files_dir = "/var/lib/agenthub/files"
+staging_dir = "/var/lib/agenthub/staging"
+snapshots_dir = "/var/lib/agenthub/snapshots"
+runtime_dir = "/var/lib/agenthub/runtime"
+results_dir = "/var/lib/agenthub/results"
+locks_dir = "/var/lib/agenthub/locks"
+seed_presets_dir = "/etc/agenthub/seed_presets"
+schemas_dir = "/etc/agenthub/schemas"
+skills_root_dir = "/etc/agenthub/skills"
+
+[sandbox]
+bwrap_bin = "/usr/bin/bwrap"
+cgroup_mode = "fallback_pgroup"
+cgroup_root = "/sys/fs/cgroup/system.slice/agenthub.service"
+ingest_memory_max_bytes = 536870912     # 512 MiB
+ingest_pids_max = 32
+attempt_memory_max_bytes = 2147483648   # 2 GiB
+attempt_pids_max = 128
+scratch_tmpfs_bytes = 268435456         # 256 MiB
+max_result_artifact_bytes = 16777216    # 16 MiB
+
+[cli_bundles.agy]
+enabled = true
+bundle_dir = "/opt/cli-bundles/agy"
+entrypoint_rel = "bin/agy"
+
+[cli_bundles.codex]
+enabled = true
+bundle_dir = "/opt/cli-bundles/codex"
+entrypoint_rel = "bin/codex"
+
+[cli_bundles.grok]
+enabled = true
+bundle_dir = "/opt/cli-bundles/grok"
+entrypoint_rel = "bin/grok"
+
+[cli_bundles.claude]
+enabled = false
+bundle_dir = "/opt/cli-bundles/claude"
+entrypoint_rel = "bin/claude"
+
+[cli_bundles.gemini]
+enabled = false
+bundle_dir = "/opt/cli-bundles/gemini"
+entrypoint_rel = "bin/gemini"
+
+[leases]
+ttl_secs = 30
+heartbeat_interval_secs = 10
+reaper_interval_secs = 5
+
+[scheduler]
+max_5h_utilization = 0.94
+max_7d_utilization = 0.96
+weight_7d = 0.65
+weight_5h = 0.35
+urgency_cap = 3.5
+min_tau_7d = 0.02
+min_tau_5h = 0.05
+beta_warm = 1.00
+unknown_window_assumed_remaining = 0.50
+warm_worker_idle_ttl_secs = 300
+
+[timeouts]
+upload_timeout_secs = 120
+queue_wait_timeout_secs = 60
+spawn_timeout_secs = 10
+handshake_timeout_secs = 15
+idle_no_progress_timeout_secs = 180
+job_deadline_secs = 480
+ingest_timeout_secs = 60
+probe_rpc_timeout_secs = 10
+
+[ingest_limits]
+max_total_upload_bytes = 104857600
+max_part_bytes = 52428800
+max_files = 32
+max_parts = 48
+max_concurrent_uploads_per_tenant = 4
+max_zip_entries = 2000
+max_zip_entry_uncompressed_bytes = 33554432
+max_zip_total_uncompressed_bytes = 134217728
+max_zip_compression_ratio = 100
+max_sheets = 64
+max_rows_per_sheet = 50000
+max_cols_per_sheet = 256
+max_cells_per_workbook = 500000
+max_shared_strings_bytes = 33554432
+max_ole_file_bytes = 33554432
+max_ole_streams = 256
+max_xml_depth = 64
+max_xml_nodes = 500000
+max_xml_attrs_per_node = 128
+max_xml_text_bytes = 67108864
+max_schema_bytes = 262144
+max_pdf_pages = 200
+max_ocr_pixels_per_page = 25000000
+max_ocr_output_bytes = 33554432
+
+[docling_ocr]
+enabled = false
+base_url = "http://docling-ocr:8091"
+timeout_secs = 120
+
+[webhooks]
+worker_poll_interval_secs = 2
+batch_size = 20
+claim_ttl_secs = 60
+request_timeout_secs = 10
+max_attempts = 6
+allowed_host_suffixes = []
+
+[retention]
+orphan_runtime_max_age_secs = 3600
+uploads_ttl_hours = 24
+files_ttl_hours = 24
+results_ttl_hours = 24
+auth_sessions_ttl_hours = 24
+webhook_delivered_ttl_days = 7
+webhook_dead_letter_ttl_days = 30
+job_metadata_ttl_days = 90
+cleanup_after_job_completion = true
+retention_poll_interval_secs = 30
+
+[http_pricing."deepseek-chat"]
+input_per_million_usd = "0.27"
+cached_input_per_million_usd = "0.07"
+output_per_million_usd = "1.10"
+
+# Клиент по умолчанию для API (`Authorization: Bearer sk-agenthub-local-dev.<AGENTHUB_DEFAULT_CLIENT_SECRET>`).
+[[api_clients]]
+key_id = "local-dev"
+secret_ref = "env:AGENTHUB_DEFAULT_CLIENT_SECRET"
+label = "Local Developer Client"
+max_concurrent_jobs = 8
+max_cost_usd_per_job = "5.00"
+allow_external_egress = true
+
+# Декларативные CLI-аккаунты. После добавления раскомментируйте и выполните:
+#   docker compose exec -it agenthub-server agenthub-server auth login --account <email_label>
+#
+# [[accounts]]
+# email_label = "grok-main@example.com"
+# provider = "grok"
+# contract_tier = "personal_subscription"
+# owner_client_key_id = "local-dev"
+# quota_scope_id = "grok-main"
+#
+# [[accounts]]
+# email_label = "codex-main@example.com"
+# provider = "codex"
+# contract_tier = "personal_subscription"
+# owner_client_key_id = "local-dev"
+# quota_scope_id = "codex-main"
+#
+# [[accounts]]
+# email_label = "agy-main@example.com"
+# provider = "agy"
+# contract_tier = "personal_subscription"
+# owner_client_key_id = "local-dev"
+# quota_scope_id = "agy-main"

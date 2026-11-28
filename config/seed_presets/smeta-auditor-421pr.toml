@@ -28,6 +28,7 @@ agy = "gemini-4-hydrogen"
 codex = "gpt-6.1-sol"
 claude = "sonnet"
 gemini = "gemini-2.5-pro"
+grok = "grok-4.7"
 
 [methodology_config]
 version = "421pr-2024"

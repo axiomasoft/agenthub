@@ -297,6 +297,13 @@ pub async fn list_jobs(State(app): State<App>) -> Result<Json<Value>> {
     Ok(Json(json!({"data":data})))
 }
 
+pub async fn cleanup(State(app): State<App>) -> Result<Json<lifecycle::CleanupReport>> {
+    let report = lifecycle::clean_retention(&app)
+        .await
+        .map_err(|_| ApiError::internal())?;
+    Ok(Json(report))
+}
+
 fn manager(app: &App) -> Result<&AuthManager> {
     app.auth.as_ref().ok_or_else(|| {
         ApiError::new(

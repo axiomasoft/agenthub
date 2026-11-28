@@ -3,6 +3,7 @@ pub mod agy;
 pub mod claude;
 pub mod codex;
 pub mod gemini;
+pub mod grok;
 pub mod http_context;
 pub mod orchestrator;
 pub mod pool_tier;

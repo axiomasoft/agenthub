@@ -319,6 +319,16 @@ async fn device_and_pty_login_under_real_bwrap_do_not_log_credentials() -> Resul
         "Logged in using ChatGPT",
         "owner@example.test"
     )?);
+    assert!(!authenticated_identity(
+        "You are logged in with grok.com.",
+        "owner@example.test"
+    )?);
+    let (grok_url, grok_code) = device_challenge(
+        "\nTo sign in, open this URL in your browser:\n\n  https://accounts.x.ai/oauth2/device?user_code=A9TW-J38J\n\nConfirm this code in your browser:\n\n  A9TW-J38J\n\nWaiting for authorization...\n",
+    )
+    .ok_or("missing grok device challenge")?;
+    assert_eq!(grok_url.host_str(), Some("accounts.x.ai"));
+    assert_eq!(grok_code.expose(), "A9TW-J38J");
     symlink(&path, store.join("linked"))?;
     assert!(before_login(&store.join("linked")).is_err());
 

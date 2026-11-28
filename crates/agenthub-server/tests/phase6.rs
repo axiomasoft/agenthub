@@ -56,7 +56,11 @@ async fn agy_harness() -> TestResult<Harness> {
 #[tokio::test]
 #[ignore = "requires a PostgreSQL 17 integration fixture"]
 async fn s01_s02_s03_parallel_snapshots_read_only_and_policy_probes() -> TestResult {
-    let h = agy_harness().await?;
+    let mut h = Harness::setup().await?;
+    h.bundle(ProviderKind::Agy)?;
+    h.config.retention.cleanup_after_job_completion = false;
+    h.start().await?;
+    h.require_sandbox(true).await?;
     let a = h.active_account().await?;
     let b = h.active_account().await?;
     for (slug, prompt) in [
@@ -2011,5 +2015,184 @@ async fn admin_trusts_only_the_configured_proxy_peer() -> TestResult {
         h.client.get(h.url("/healthz")).send().await?.status(),
         StatusCode::OK
     );
+    h.close().await
+}
+
+#[tokio::test]
+#[ignore = "requires a PostgreSQL 17 integration fixture"]
+async fn declarative_config_sync_is_idempotent_and_allows_loopback_opt_in() -> TestResult {
+    use agenthub_core::config::{DeclarativeAccountConfig, DeclarativeClientConfig};
+
+    let mut h = Harness::setup().await?;
+    h.config.server.admin_proxy_ip = Some("127.0.0.2".parse()?);
+    h.config.server.admin_allow_loopback = true;
+    h.config.api_clients.push(DeclarativeClientConfig {
+        key_id: "decl-dev".into(),
+        secret_ref: "env:AGENTHUB_E2E_HTTP_KEY".into(),
+        tenant_id: None,
+        label: "Declarative Dev".into(),
+        scopes: vec!["chat:write".into(), "jobs:read".into()],
+        max_concurrent_jobs: 6,
+        max_cost_usd_per_job: Decimal::new(250, 2),
+        allow_external_egress: true,
+    });
+    h.config.accounts.push(DeclarativeAccountConfig {
+        email_label: "grok-decl@example.test".into(),
+        provider: ProviderKind::Grok,
+        contract_tier: ContractTier::PersonalSubscription,
+        owner_tenant_id: None,
+        owner_client_key_id: Some("decl-dev".into()),
+        allowed_tenants: vec![],
+        allow_shared_tenants: false,
+        allow_auto_failover_on_429: true,
+        allow_background_probe: false,
+        allow_external_data_egress: true,
+        quota_scope_id: "grok-default".into(),
+        allowed_models: vec!["grok-4.7".into()],
+        denied_models: vec![],
+        max_reasoning_effort: Some(ReasoningEffort::High),
+    });
+    h.start().await?;
+
+    let models_resp = h
+        .client
+        .get(h.url("/v1/models"))
+        .bearer_auth("sk-agenthub-decl-dev.upstream-bearer-canary")
+        .send()
+        .await?
+        .error_for_status()?;
+    let models_json: Value = models_resp.json().await?;
+    assert!(models_json["data"].is_array());
+
+    let accts: Value = h
+        .admin(Method::GET, "/admin/api/accounts")
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let acct = accts["data"]
+        .as_array()
+        .and_then(|rows| {
+            rows.iter()
+                .find(|row| row["email_label"] == "grok-decl@example.test")
+        })
+        .ok_or("declarative grok account missing")?;
+    assert_eq!(acct["provider"], "grok");
+    assert_eq!(acct["status"], "PENDING_AUTH");
+    let acct_id: Uuid = serde_json::from_value(acct["id"].clone())?;
+
+    // Activate account and update declarative policy; restart must preserve ACTIVE status.
+    sqlx::query("UPDATE cli_accounts SET status='ACTIVE' WHERE id=$1")
+        .bind(acct_id)
+        .execute(&h.db.db)
+        .await?;
+    h.config.accounts[0].quota_scope_id = "grok-updated".into();
+    assert!(h.stop(Signal::SIGTERM).await?.success());
+    h.start().await?;
+
+    let accts_after: Value = h
+        .admin(Method::GET, "/admin/api/accounts")
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let acct_after = accts_after["data"]
+        .as_array()
+        .and_then(|rows| {
+            rows.iter()
+                .find(|row| row["email_label"] == "grok-decl@example.test")
+        })
+        .ok_or("declarative grok account missing after restart")?;
+    assert_eq!(acct_after["id"], json!(acct_id));
+    assert_eq!(acct_after["status"], "ACTIVE");
+    assert_eq!(acct_after["default_quota_scope_id"], "grok-updated");
+    h.close().await
+}
+
+#[tokio::test]
+#[ignore = "requires a PostgreSQL 17 integration fixture"]
+async fn post_job_cleanup_and_manual_maintenance_purge_work_and_keep_results() -> TestResult {
+    let mut h = Harness::setup().await?;
+    h.bundle(ProviderKind::Agy)?;
+    h.config.retention.cleanup_after_job_completion = true;
+    h.config.retention.orphan_runtime_max_age_secs = 0;
+    h.start().await?;
+    let _acct = h.active_account().await?;
+
+    let resp = h
+        .analyze("sync", "clean.txt", b"hello".to_vec(), &[], None)
+        .await?
+        .error_for_status()?;
+    let body: Value = resp.json().await?;
+    let job_id: Uuid = serde_json::from_value(body["job_id"].clone())?;
+
+    // Upload and snapshot dirs should be cleaned right after completion, while result remains.
+    assert!(
+        !h.config
+            .storage
+            .uploads_dir
+            .join(job_id.to_string())
+            .exists(),
+        "uploads_dir was not cleaned after job completion"
+    );
+    assert!(
+        !h.config
+            .storage
+            .snapshots_dir
+            .join(job_id.to_string())
+            .exists(),
+        "snapshots_dir was not cleaned after job completion"
+    );
+    let result_resp = h
+        .request(Method::GET, &format!("/v1/jobs/{job_id}/result"))
+        .send()
+        .await?
+        .error_for_status()?;
+    let result_json: Value = result_resp.json().await?;
+    assert_eq!(result_json["status"], "COMPLETED");
+
+    // Seed a stale UUID directory in runtime_dir and an expired uploaded file.
+    let stale_runtime = h
+        .config
+        .storage
+        .runtime_dir
+        .join(Uuid::new_v4().to_string());
+    std::fs::create_dir_all(&stale_runtime)?;
+    let expired_file_id = Uuid::new_v4();
+    let expired_bin = h
+        .config
+        .storage
+        .files_dir
+        .join(format!("{expired_file_id}.bin"));
+    std::fs::write(&expired_bin, b"stale")?;
+    sqlx::query(
+        "INSERT INTO uploaded_files(id,tenant_id,node_id,purpose,original_filename,detected_format,storage_path,size_bytes,sha256,expires_at)
+        VALUES($1,$2,$3,'user_data','old.txt','text',$4,5,'abc',clock_timestamp()-interval '1 hour')",
+    )
+    .bind(expired_file_id)
+    .bind(h.tenant.0)
+    .bind(&h.config.server.node_id)
+    .bind(expired_bin.to_string_lossy().into_owned())
+    .execute(&h.db.db)
+    .await?;
+
+    let cleanup_resp: Value = h
+        .admin(Method::POST, "/admin/api/maintenance/cleanup")
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(cleanup_resp["expired_files_removed"], 1);
+    assert!(
+        cleanup_resp["orphan_runtime_dirs_removed"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 1
+    );
+    assert!(!stale_runtime.exists());
+    assert!(!expired_bin.exists());
     h.close().await
 }

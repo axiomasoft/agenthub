@@ -148,7 +148,11 @@ pub fn authenticated_identity(output: &str, expected: &str) -> Result<bool, Auth
         let line = output
             .lines()
             .map(str::trim)
-            .find(|l| l.starts_with("Logged in using ") || l.starts_with("Logged in as "))
+            .find(|l| {
+                l.starts_with("Logged in using ")
+                    || l.starts_with("Logged in as ")
+                    || l.starts_with("You are logged in with ")
+            })
             .ok_or(AuthError::AuthRequired)?;
         output
             .lines()

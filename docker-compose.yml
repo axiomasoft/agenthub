@@ -1,0 +1,78 @@
+# Локальный и self-hosted Docker Compose профиль AgentHub (без Nginx+mTLS).
+# Для production-периметра с Nginx + mTLS используйте `deploy/docker-compose.yml`.
+#
+# Быстрый старт:
+#   cp deploy/.env.example .env
+#   ./scripts/prepare-cli-bundles.sh
+#   docker compose up -d --build
+#   docker compose exec -it agenthub-server agenthub-server accounts list
+
+services:
+  postgres:
+    image: ${POSTGRES_IMAGE:-postgres:17}
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: agenthub
+      POSTGRES_USER: agenthub
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-agenthub-dev-postgres}
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U agenthub -d agenthub"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  agenthub-server:
+    build:
+      context: .
+      dockerfile: deploy/Dockerfile
+    restart: unless-stopped
+    stop_signal: SIGTERM
+    stop_grace_period: 45s
+    depends_on:
+      postgres:
+        condition: service_healthy
+    # Вложенные user/pid/ipc namespaces bubblewrap внутри контейнера требуют разрешения в политике рантайма.
+    security_opt:
+      - apparmor:unconfined
+      - seccomp:unconfined
+      - systempaths=unconfined
+    ports:
+      - "127.0.0.1:${AGENTHUB_PORT:-8080}:8080"
+    environment:
+      DATABASE_URL: ${AGENTHUB_DATABASE_URL:-postgres://agenthub:${POSTGRES_PASSWORD:-agenthub-dev-postgres}@postgres:5432/agenthub}
+      AGENTHUB_ADMIN_TOKEN: ${AGENTHUB_ADMIN_TOKEN:-agenthub-dev-admin-token}
+      AGENTHUB_CLIENT_KEY_PEPPER: ${AGENTHUB_CLIENT_KEY_PEPPER:-agenthub-dev-pepper}
+      AGENTHUB_DEFAULT_CLIENT_SECRET: ${AGENTHUB_DEFAULT_CLIENT_SECRET:-agenthub-dev-client-secret}
+      AGENTHUB_SERVER_BIND_ADDR: "0.0.0.0:8080"
+      AGENTHUB_ADMIN_ALLOW_LOOPBACK: "true"
+      AGENTHUB_SANDBOX_CGROUP_MODE: "fallback_pgroup"
+      AGENTHUB_DOCLING_OCR_BASE_URL: "http://docling-ocr:8091"
+      AGENTHUB_DOCLING_OCR_ENABLED: ${AGENTHUB_DOCLING_OCR_ENABLED:-false}
+      AGENTHUB_FALLBACK_DEEPSEEK_KEY: ${AGENTHUB_FALLBACK_DEEPSEEK_KEY:-}
+      AGENTHUB_FALLBACK_OPENROUTER_KEY: ${AGENTHUB_FALLBACK_OPENROUTER_KEY:-}
+      RUST_LOG: ${RUST_LOG:-info,agenthub=info,embacle::http_api=warn,embacle::vendor_log=error}
+    volumes:
+      - agenthub_data:/var/lib/agenthub
+      - ${AGENTHUB_CONFIG_FILE:-./config/agenthub.docker.toml}:/etc/agenthub/agenthub.toml:ro
+      - ${CLI_BUNDLES_DIR:-./cli-bundles}:/opt/cli-bundles:ro
+
+  docling-ocr:
+    profiles: ["ocr"]
+    build:
+      context: ./deploy/docling-ocr
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:size=512M
+    deploy:
+      resources:
+        limits:
+          memory: 4G
+          cpus: "2.0"
+
+volumes:
+  pg_data:
+  agenthub_data:

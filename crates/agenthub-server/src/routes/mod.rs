@@ -58,6 +58,7 @@ pub fn router(app: App) -> Router {
             post(admin::publish_preset),
         )
         .route("/admin/api/jobs", get(admin::list_jobs))
+        .route("/admin/api/maintenance/cleanup", post(admin::cleanup))
         .route(
             "/admin/api/auth/{id}",
             get(admin::session).delete(admin::cancel_auth),
@@ -106,10 +107,12 @@ async fn draining(State(app): State<App>, request: Request, next: Next) -> Resul
             .get::<ConnectInfo<SocketAddr>>()
             .is_some_and(|peer| {
                 let ip = peer.0.ip().to_canonical();
-                app.cfg
-                    .server
-                    .admin_proxy_ip
-                    .map_or_else(|| ip.is_loopback(), |proxy| ip == proxy.to_canonical())
+                (app.cfg.server.admin_allow_loopback && ip.is_loopback())
+                    || app
+                        .cfg
+                        .server
+                        .admin_proxy_ip
+                        .map_or_else(|| ip.is_loopback(), |proxy| ip == proxy.to_canonical())
             })
     {
         return Err(auth_mw::unauthorized());

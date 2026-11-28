@@ -34,6 +34,11 @@ emit_success_payload() {
     gemini)
       printf '{"session_id":"gem_mock_1","response":%s,"stats":{"models":{"gemini-2.5-pro":{"tokens":{"prompt":450,"cached":150,"candidates":75}}}}}\n' "$(printf '%s' "$payload" | python3 -c 'import json,sys; print(json.dumps(sys.stdin.read()))')"
       ;;
+    grok)
+      printf '{"text":%s,"structuredOutput":%s,"stopReason":"end_turn","usage":{"input_tokens":510,"cache_read_input_tokens":120,"output_tokens":65,"reasoning_tokens":15},"modelUsage":{"grok-4.7":{"inputTokens":510,"outputTokens":65}}}\n' \
+        "$(printf '%s' "$payload" | python3 -c 'import json,sys; print(json.dumps(sys.stdin.read()))')" \
+        "$payload"
+      ;;
     agy|*)
       printf '{"conversation_id":"conv_mock","status":"SUCCESS","model":"gemini-4-hydrogen","response":%s,"structured_output":%s,"usage":{"input_tokens":600,"cache_read_tokens":300,"output_tokens":90,"thinking_tokens":40}}\n' \
         "$(printf '%s' "$payload" | python3 -c 'import json,sys; print(json.dumps(sys.stdin.read()))')" \

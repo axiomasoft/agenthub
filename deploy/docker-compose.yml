@@ -37,6 +37,10 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+    security_opt:
+      - apparmor:unconfined
+      - seccomp:unconfined
+      - systempaths=unconfined
     environment:
       DATABASE_URL: ${AGENTHUB_DATABASE_URL:-postgres://agenthub:${POSTGRES_PASSWORD}@postgres:5432/agenthub}
       AGENTHUB_ADMIN_TOKEN: ${AGENTHUB_ADMIN_TOKEN:?set AGENTHUB_ADMIN_TOKEN}
@@ -45,6 +49,7 @@ services:
       # Compose-специфичные переопределения поверх /etc/agenthub/agenthub.toml:
       AGENTHUB_SERVER_BIND_ADDR: "${AGENTHUB_APP_IP:-172.29.246.2}:8080"
       AGENTHUB_ADMIN_PROXY_IP: "${AGENTHUB_NGINX_IP:-172.29.246.3}"
+      AGENTHUB_ADMIN_ALLOW_LOOPBACK: "${AGENTHUB_ADMIN_ALLOW_LOOPBACK:-true}"
       AGENTHUB_SANDBOX_CGROUP_MODE: "fallback_pgroup"
       AGENTHUB_DOCLING_OCR_BASE_URL: "http://docling-ocr:8091"
       AGENTHUB_DOCLING_OCR_ENABLED: ${AGENTHUB_DOCLING_OCR_ENABLED:-false}

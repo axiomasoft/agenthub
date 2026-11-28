@@ -1,12 +1,13 @@
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     io,
     net::SocketAddr,
     path::Path,
     sync::{Arc, atomic::Ordering},
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
+use agenthub_auth::secrets::{RedactedString, resolve_secret_ref};
 use agenthub_core::{
     config::{AgentHubConfig, CgroupMode},
     models::{
@@ -16,15 +17,22 @@ use agenthub_core::{
     preset_compiler::{PresetCompiler, TenantContext},
     validation::validate_json_schema,
 };
-use agenthub_db::{DbError, lease, retention};
+use agenthub_db::{
+    DbError,
+    clients::{self, Client},
+    lease, retention,
+};
 use agenthub_sandbox::{
     CgroupManager, CliBundleMount, CredentialsMount, PreflightReport, ProcessIdentity,
     RoutePreflightStatus,
     preflight::{CliProbeExecutor, ProbeRoute, StartupPreflight},
 };
+use hmac::{Hmac, Mac};
 use nix::sys::signal::Signal;
+use serde::Serialize;
 use serde_json::json;
-use sqlx::{PgConnection, PgPool};
+use sha2::{Digest, Sha256};
+use sqlx::{PgConnection, PgPool, types::Json as PgJson};
 use tokio::{fs, net::TcpListener};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -70,6 +78,116 @@ pub async fn seed(cfg: &AgentHubConfig, db: &PgPool) -> ServerResult<()> {
     Ok(())
 }
 
+pub fn deterministic_tenant_id(key_id: &str) -> Uuid {
+    let hash = Sha256::digest(format!("agenthub-tenant:{key_id}").as_bytes());
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&hash[..16]);
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    Uuid::from_bytes(bytes)
+}
+
+pub async fn sync_declarative_config(
+    cfg: &AgentHubConfig,
+    db: &PgPool,
+    pepper: &RedactedString,
+) -> ServerResult<()> {
+    let mut tenants_by_key = HashMap::new();
+    for client_cfg in &cfg.api_clients {
+        if client_cfg.key_id.trim().is_empty() || client_cfg.label.trim().is_empty() {
+            return Err(
+                io::Error::other("declarative api_client requires key_id and label").into(),
+            );
+        }
+        let secret = resolve_secret_ref(&client_cfg.secret_ref)?;
+        let mut mac = Hmac::<Sha256>::new_from_slice(pepper.expose().as_bytes())?;
+        mac.update(secret.expose().as_bytes());
+        let secret_hmac = hex::encode(mac.finalize().into_bytes());
+        let tenant_id = client_cfg
+            .tenant_id
+            .unwrap_or_else(|| deterministic_tenant_id(&client_cfg.key_id));
+        clients::upsert_declarative(
+            db,
+            &Client {
+                tenant_id,
+                key_id: client_cfg.key_id.clone(),
+                secret_hmac,
+                label: client_cfg.label.clone(),
+                scopes: PgJson(client_cfg.scopes.clone()),
+                max_concurrent_jobs: client_cfg.max_concurrent_jobs,
+                max_cost_usd_per_job: client_cfg.max_cost_usd_per_job,
+                allow_external_egress: client_cfg.allow_external_egress,
+            },
+        )
+        .await?;
+        tenants_by_key.insert(client_cfg.key_id.clone(), tenant_id);
+    }
+
+    for acct_cfg in &cfg.accounts {
+        if acct_cfg.provider == ProviderKind::OpenAiCompatible
+            || acct_cfg.email_label.trim().is_empty()
+            || acct_cfg.quota_scope_id.trim().is_empty()
+        {
+            return Err(io::Error::other(
+                "declarative account requires a CLI provider, email_label and quota_scope_id",
+            )
+            .into());
+        }
+        let owner_tenant_id = match (acct_cfg.owner_tenant_id, &acct_cfg.owner_client_key_id) {
+            (Some(id), _) => Some(id),
+            (None, Some(key_id)) => Some(*tenants_by_key.get(key_id).ok_or_else(|| {
+                io::Error::other(format!(
+                    "declarative account '{}' references unknown owner_client_key_id '{key_id}'",
+                    acct_cfg.email_label
+                ))
+            })?),
+            (None, None) => None,
+        };
+        if acct_cfg.contract_tier == ContractTier::PersonalSubscription
+            && (acct_cfg.allow_shared_tenants || owner_tenant_id.is_none())
+        {
+            return Err(io::Error::other(format!(
+                "declarative personal_subscription account '{}' requires owner_tenant_id or owner_client_key_id and allow_shared_tenants = false",
+                acct_cfg.email_label
+            ))
+            .into());
+        }
+        let fresh_id = Uuid::new_v4();
+        let policy = AccountPolicy {
+            account_id: fresh_id.into(),
+            provider: acct_cfg.provider,
+            contract_tier: acct_cfg.contract_tier,
+            node_id: cfg.server.node_id.clone(),
+            profile_dir: cfg.storage.profiles_dir.join(fresh_id.to_string()),
+            secret_ref: None,
+            status: AccountStatus::PendingAuth,
+            owner_tenant_id: owner_tenant_id.map(Into::into),
+            allowed_tenants: acct_cfg
+                .allowed_tenants
+                .iter()
+                .copied()
+                .map(Into::into)
+                .collect(),
+            allow_shared_tenants: acct_cfg.allow_shared_tenants,
+            allow_auto_failover_on_429: acct_cfg.allow_auto_failover_on_429,
+            allow_background_probe: acct_cfg.allow_background_probe,
+            allow_external_data_egress: acct_cfg.allow_external_data_egress,
+            quota_scope_id: acct_cfg.quota_scope_id.clone(),
+            allowed_models: acct_cfg.allowed_models.clone(),
+            denied_models: acct_cfg.denied_models.clone(),
+            max_reasoning_effort: acct_cfg.max_reasoning_effort,
+            max_concurrency: 1,
+            lease_generation: 0,
+            auth_generation: 0,
+            cooldown_until: None,
+        };
+        let account_id =
+            agenthub_db::accounts::upsert_declarative(db, &policy, &acct_cfg.email_label).await?;
+        storage::private_dir(&cfg.storage.profiles_dir.join(account_id.to_string())).await?;
+    }
+    Ok(())
+}
+
 pub async fn load_preset_schema(
     cfg: &AgentHubConfig,
     preset: &mut AgentPreset,
@@ -102,6 +220,7 @@ pub fn provider_name(provider: ProviderKind) -> &'static str {
         ProviderKind::Codex => "codex",
         ProviderKind::Claude => "claude",
         ProviderKind::Gemini => "gemini",
+        ProviderKind::Grok => "grok",
         ProviderKind::OpenAiCompatible => "openai_compatible",
     }
 }
@@ -120,6 +239,7 @@ pub fn credential_target(provider: ProviderKind) -> &'static str {
     match provider {
         ProviderKind::Codex => "/home/runner/.codex",
         ProviderKind::Claude => "/home/runner/.claude",
+        ProviderKind::Grok => "/home/runner/.grok",
         _ => "/home/runner/.gemini",
     }
 }
@@ -500,14 +620,98 @@ async fn remove_unregistered_files(
     Ok(())
 }
 
-async fn clean_retention(app: &App) -> ServerResult<()> {
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct CleanupReport {
+    pub expired_files_removed: usize,
+    pub job_artifacts_cleaned: usize,
+    pub orphan_runtime_dirs_removed: usize,
+}
+
+#[derive(sqlx::FromRow)]
+struct JobArtifactRow {
+    upload_dir: Option<String>,
+    snapshot_dir: Option<String>,
+    finished_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+pub async fn cleanup_finished_job_artifacts(app: &App, job_id: Uuid) -> ServerResult<bool> {
+    let row: Option<JobArtifactRow> = sqlx::query_as(
+        "SELECT upload_dir, snapshot_dir, finished_at FROM execution_jobs WHERE id=$1 AND node_id=$2",
+    )
+    .bind(job_id)
+    .bind(&app.cfg.server.node_id)
+    .fetch_optional(&app.db)
+    .await?;
+    let Some(row) = row else {
+        return Ok(false);
+    };
+    let (upload_dir, snapshot_dir, finished_at) =
+        (row.upload_dir, row.snapshot_dir, row.finished_at);
+    if finished_at.is_none() || (upload_dir.is_none() && snapshot_dir.is_none()) {
+        return Ok(false);
+    }
+    let job = job_id.to_string();
+    if upload_dir.is_some() {
+        storage::remove_dir(&app.cfg.storage.uploads_dir.join(&job)).await?;
+    }
+    if snapshot_dir.is_some() {
+        remove_snapshot(&app.cfg.storage.snapshots_dir.join(&job)).await?;
+    }
+    sqlx::query(
+        "UPDATE execution_jobs SET
+            upload_dir = CASE WHEN upload_dir=$3 THEN NULL ELSE upload_dir END,
+            snapshot_dir = CASE WHEN snapshot_dir=$4 THEN NULL ELSE snapshot_dir END
+        WHERE id=$1 AND node_id=$2 AND finished_at IS NOT NULL",
+    )
+    .bind(job_id)
+    .bind(&app.cfg.server.node_id)
+    .bind(&upload_dir)
+    .bind(&snapshot_dir)
+    .execute(&app.db)
+    .await?;
+    Ok(true)
+}
+
+async fn clean_stale_runtime_dirs(app: &App) -> ServerResult<usize> {
+    let max_age = Duration::from_secs(app.cfg.retention.orphan_runtime_max_age_secs);
+    let now = SystemTime::now();
+    let mut removed = 0usize;
+    let mut entries = fs::read_dir(&app.cfg.storage.runtime_dir).await?;
+    while let Some(entry) = entries.next_entry().await? {
+        let Some(id) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| Uuid::parse_str(name).ok())
+        else {
+            continue;
+        };
+        if app.active.contains_key(&id) {
+            continue;
+        }
+        let Ok(meta) = entry.metadata().await else {
+            continue;
+        };
+        let Ok(modified) = meta.modified() else {
+            continue;
+        };
+        if now.duration_since(modified).is_ok_and(|age| age >= max_age) {
+            storage::remove_dir(&entry.path()).await?;
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
+pub async fn clean_retention(app: &App) -> ServerResult<CleanupReport> {
     let cfg = &app.cfg;
     let node = &cfg.server.node_id;
+    let mut report = CleanupReport::default();
     clean_orphan_files(cfg, &app.db, false).await?;
     for entry in retention::expired_files(&app.db, node, 128).await? {
         storage::remove_file(&cfg.storage.files_dir.join(format!("{}.bin", entry.id))).await?;
         agenthub_db::uploaded_files::mark_deleted(&app.db, entry.tenant_id.into(), entry.id, node)
             .await?;
+        report.expired_files_removed += 1;
     }
     for entry in retention::expired_artifacts(&app.db, node, &cfg.retention, 128).await? {
         let job = entry.job_id.to_string();
@@ -521,16 +725,20 @@ async fn clean_retention(app: &App) -> ServerResult<()> {
             storage::remove_dir(&cfg.storage.results_dir.join(&job)).await?;
         }
         retention::acknowledge_artifacts(&app.db, node, &entry).await?;
+        report.job_artifacts_cleaned += 1;
     }
+    report.orphan_runtime_dirs_removed = clean_stale_runtime_dirs(app).await?;
     retention::purge(&app.db, &cfg.retention, 128).await?;
-    Ok(())
+    Ok(report)
 }
 
 async fn maintenance(app: App) {
     let mut reaper = tokio::time::interval(Duration::from_secs(
         app.cfg.leases.reaper_interval_secs.max(1),
     ));
-    let mut retention = tokio::time::interval(Duration::from_secs(30));
+    let mut retention = tokio::time::interval(Duration::from_secs(
+        app.cfg.retention.retention_poll_interval_secs.max(1),
+    ));
     let mut queue_expiry = tokio::time::interval(Duration::from_millis(200));
     loop {
         tokio::select! {

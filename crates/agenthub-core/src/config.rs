@@ -7,7 +7,7 @@ use std::{
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
-use crate::models::ProviderKind;
+use crate::models::{ContractTier, ProviderKind, ReasoningEffort};
 pub use crate::pamws::SchedulerConfig;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -27,6 +27,10 @@ pub struct AgentHubConfig {
     pub retention: RetentionConfig,
     pub http_pricing: HashMap<String, HttpPricing>,
     pub http_fallbacks: Vec<HttpFallbackConfig>,
+    #[serde(default)]
+    pub api_clients: Vec<DeclarativeClientConfig>,
+    #[serde(default)]
+    pub accounts: Vec<DeclarativeAccountConfig>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -36,6 +40,8 @@ pub struct ServerConfig {
     pub shutdown_grace_secs: u64,
     #[serde(default)]
     pub admin_proxy_ip: Option<IpAddr>,
+    #[serde(default)]
+    pub admin_allow_loopback: bool,
     #[serde(default)]
     pub mcp_allowed_origins: Vec<String>,
     pub admin_allowed_origins: Vec<String>,
@@ -202,6 +208,97 @@ pub struct RetentionConfig {
     pub webhook_delivered_ttl_days: u64,
     pub webhook_dead_letter_ttl_days: u64,
     pub job_metadata_ttl_days: u64,
+    #[serde(default = "default_true")]
+    pub cleanup_after_job_completion: bool,
+    #[serde(default = "default_retention_poll_secs")]
+    pub retention_poll_interval_secs: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeclarativeClientConfig {
+    pub key_id: String,
+    pub secret_ref: String,
+    #[serde(default)]
+    pub tenant_id: Option<uuid::Uuid>,
+    pub label: String,
+    #[serde(default = "default_client_scopes")]
+    pub scopes: Vec<String>,
+    #[serde(default = "default_max_concurrent_jobs")]
+    pub max_concurrent_jobs: i32,
+    #[serde(default = "default_max_cost_usd", with = "rust_decimal::serde::str")]
+    pub max_cost_usd_per_job: Decimal,
+    #[serde(default = "default_true")]
+    pub allow_external_egress: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeclarativeAccountConfig {
+    pub email_label: String,
+    pub provider: ProviderKind,
+    #[serde(default = "default_contract_tier")]
+    pub contract_tier: ContractTier,
+    #[serde(default)]
+    pub owner_tenant_id: Option<uuid::Uuid>,
+    #[serde(default)]
+    pub owner_client_key_id: Option<String>,
+    #[serde(default)]
+    pub allowed_tenants: Vec<uuid::Uuid>,
+    #[serde(default)]
+    pub allow_shared_tenants: bool,
+    #[serde(default = "default_true")]
+    pub allow_auto_failover_on_429: bool,
+    #[serde(default)]
+    pub allow_background_probe: bool,
+    #[serde(default = "default_true")]
+    pub allow_external_data_egress: bool,
+    #[serde(default = "default_quota_scope")]
+    pub quota_scope_id: String,
+    #[serde(default)]
+    pub allowed_models: Vec<String>,
+    #[serde(default)]
+    pub denied_models: Vec<String>,
+    #[serde(default)]
+    pub max_reasoning_effort: Option<ReasoningEffort>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_retention_poll_secs() -> u64 {
+    30
+}
+
+fn default_client_scopes() -> Vec<String> {
+    [
+        "chat:write",
+        "documents:analyze",
+        "files:read",
+        "files:write",
+        "jobs:read",
+        "jobs:cancel",
+        "webhooks:manage",
+        "mcp:invoke",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect()
+}
+
+fn default_max_concurrent_jobs() -> i32 {
+    8
+}
+
+fn default_max_cost_usd() -> Decimal {
+    Decimal::new(500, 2)
+}
+
+fn default_contract_tier() -> ContractTier {
+    ContractTier::PersonalSubscription
+}
+
+fn default_quota_scope() -> String {
+    "default".into()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

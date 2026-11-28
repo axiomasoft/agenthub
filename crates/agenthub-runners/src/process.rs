@@ -1,4 +1,4 @@
-use crate::{agy, claude, codex, gemini, types::*};
+use crate::{agy, claude, codex, gemini, grok, types::*};
 use agenthub_core::{
     errors::TimeoutStage,
     models::{ProviderKind, SandboxPolicy},
@@ -46,6 +46,7 @@ impl CliSandbox {
             ProviderKind::Codex => "/home/runner/.codex",
             ProviderKind::Claude => "/home/runner/.claude",
             ProviderKind::Gemini | ProviderKind::Agy => "/home/runner/.gemini",
+            ProviderKind::Grok => "/home/runner/.grok",
             ProviderKind::OpenAiCompatible => return Err(fault("expected a CLI account")),
         };
         let credentials = CredentialsMount {
@@ -206,6 +207,7 @@ pub(crate) async fn invoke_cold_with_fence(
             ProviderKind::Agy => agy::parse(req, &json(&out)?),
             ProviderKind::Claude => claude::parse(req, &json(&out)?),
             ProviderKind::Gemini => gemini::parse(req, &json(&out)?),
+            ProviderKind::Grok => grok::parse(req, &json(&out)?),
             ProviderKind::Codex => codex::parse(
                 req,
                 &out,

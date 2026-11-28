@@ -234,6 +234,7 @@ pub fn default_preset() -> AgentPreset {
             (ProviderKind::Codex, "gpt-6.1-sol".into()),
             (ProviderKind::Claude, "sonnet".into()),
             (ProviderKind::Gemini, "gemini-2.5-pro".into()),
+            (ProviderKind::Grok, "grok-4.7".into()),
         ]),
         reasoning_effort: ReasoningEffort::High,
         max_reasoning_effort: ReasoningEffort::XHigh,
@@ -431,7 +432,17 @@ async fn process(app: &App, job: jobs::QueueEntry, cancel: &CancellationToken) -
             },
         )
         .await?;
+        if app.cfg.retention.cleanup_after_job_completion
+            && let Err(cleanup_err) = lifecycle::cleanup_finished_job_artifacts(app, id.0).await
+        {
+            tracing::warn!(job_id=%id, error=%cleanup_err, "post-job artifact cleanup deferred");
+        }
         return Err(error);
+    }
+    if app.cfg.retention.cleanup_after_job_completion
+        && let Err(cleanup_err) = lifecycle::cleanup_finished_job_artifacts(app, id.0).await
+    {
+        tracing::warn!(job_id=%id, error=%cleanup_err, "post-job artifact cleanup deferred");
     }
     Ok(())
 }
@@ -928,6 +939,7 @@ fn model_group(provider: ProviderKind, model: &str) -> String {
         ProviderKind::Codex => "codex".into(),
         ProviderKind::Claude => "claude".into(),
         ProviderKind::Gemini => "gemini".into(),
+        ProviderKind::Grok => "grok".into(),
         ProviderKind::OpenAiCompatible => model.into(),
     }
 }

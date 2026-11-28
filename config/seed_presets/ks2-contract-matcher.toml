@@ -21,6 +21,7 @@ system_prompt = """
 agy = "gemini-4-hydrogen"
 codex = "gpt-6.1-sol"
 claude = "sonnet"
+grok = "grok-4.7"
 
 [methodology_config]
 version = "421pr-2024"

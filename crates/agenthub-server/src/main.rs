@@ -26,6 +26,66 @@ enum Command {
         #[arg(long)]
         out: PathBuf,
     },
+    Healthcheck {
+        #[arg(long)]
+        url: Option<String>,
+    },
+    Accounts {
+        #[command(subcommand)]
+        action: AccountsCommand,
+    },
+    Auth {
+        #[command(subcommand)]
+        action: AuthCommand,
+    },
+    Cleanup {
+        #[command(subcommand)]
+        action: CleanupCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum AccountsCommand {
+    List {
+        #[arg(long, default_value = "/etc/agenthub/agenthub.toml")]
+        config: PathBuf,
+        #[arg(long)]
+        api_url: Option<String>,
+    },
+    Probe {
+        #[arg(long, default_value = "/etc/agenthub/agenthub.toml")]
+        config: PathBuf,
+        #[arg(long)]
+        api_url: Option<String>,
+        #[arg(long)]
+        account: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum AuthCommand {
+    Login {
+        #[arg(long, default_value = "/etc/agenthub/agenthub.toml")]
+        config: PathBuf,
+        #[arg(long)]
+        api_url: Option<String>,
+        #[arg(long)]
+        account: String,
+        #[arg(long)]
+        flow: Option<String>,
+        #[arg(long)]
+        refresh: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum CleanupCommand {
+    Run {
+        #[arg(long, default_value = "/etc/agenthub/agenthub.toml")]
+        config: PathBuf,
+        #[arg(long)]
+        api_url: Option<String>,
+    },
 }
 
 fn main() -> agenthub_server::ServerResult<()> {
@@ -71,5 +131,44 @@ async fn run(command: Command) -> agenthub_server::ServerResult<()> {
                 })?;
             Ok(())
         }
+        Command::Healthcheck { url } => {
+            agenthub_server::cli_admin::healthcheck(url.as_deref()).await
+        }
+        Command::Accounts { action } => match action {
+            AccountsCommand::List { config, api_url } => {
+                agenthub_server::cli_admin::accounts_list(&config, api_url.as_deref()).await
+            }
+            AccountsCommand::Probe {
+                config,
+                api_url,
+                account,
+            } => {
+                agenthub_server::cli_admin::accounts_probe(&config, api_url.as_deref(), &account)
+                    .await
+            }
+        },
+        Command::Auth { action } => match action {
+            AuthCommand::Login {
+                config,
+                api_url,
+                account,
+                flow,
+                refresh,
+            } => {
+                agenthub_server::cli_admin::auth_login(
+                    &config,
+                    api_url.as_deref(),
+                    &account,
+                    flow,
+                    refresh,
+                )
+                .await
+            }
+        },
+        Command::Cleanup { action } => match action {
+            CleanupCommand::Run { config, api_url } => {
+                agenthub_server::cli_admin::cleanup_run(&config, api_url.as_deref()).await
+            }
+        },
     }
 }

@@ -41,5 +41,8 @@ COPY config/skills /etc/agenthub/skills
 USER agenthub
 EXPOSE 8080
 
+HEALTHCHECK --interval=15s --timeout=5s --start-period=20s --retries=3 \
+  CMD ["/usr/local/bin/agenthub-server", "healthcheck"]
+
 ENTRYPOINT ["/usr/local/bin/agenthub-server"]
 CMD ["serve", "--config", "/etc/agenthub/agenthub.toml"]

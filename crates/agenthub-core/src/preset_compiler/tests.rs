@@ -1,11 +1,12 @@
 use super::*;
 use crate::test_support::{account, routing_policy};
 
-const PROVIDERS: [ProviderKind; 4] = [
+const PROVIDERS: [ProviderKind; 5] = [
     ProviderKind::Agy,
     ProviderKind::Codex,
     ProviderKind::Claude,
     ProviderKind::Gemini,
+    ProviderKind::Grok,
 ];
 const SMETA_PRESET: &str =
     include_str!("../../../../plan/examples/config/seed_presets/smeta-auditor-421pr.toml");

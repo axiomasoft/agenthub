@@ -183,6 +183,36 @@ fn doc_read_artifacts_and_exact_argv_for_all_four_clis() -> TestResult {
                     }),
                 );
             }
+            ProviderKind::Grok => {
+                assert_eq!(file(&compiled, "system_prompt.md"), system);
+                assert_eq!(
+                    compiled.cli_args,
+                    [
+                        "-p",
+                        BOOTSTRAP_PROMPT,
+                        "--output-format",
+                        "json",
+                        "-m",
+                        model,
+                        "--reasoning-effort",
+                        "xhigh",
+                        "--system-prompt-file",
+                        "/workspace/system_prompt.md",
+                        "--no-memory",
+                        "--no-subagents",
+                        "--disable-web-search",
+                        "--permission-mode",
+                        "plan",
+                        "--cwd",
+                        "/workspace",
+                        "--tools",
+                        "Read,Grep",
+                        "--json-schema",
+                        schema_text.as_str(),
+                    ]
+                );
+                assert!(compiled.cli_env.is_empty());
+            }
             ProviderKind::OpenAiCompatible => unreachable!("only CLI providers in PROVIDERS"),
         }
 
@@ -393,6 +423,14 @@ fn workspace_compute_native_flags_and_tools_allow_explicit_compute() -> TestResu
                         .is_some_and(|tools| tools.contains(&json!("run_shell_command")))
                 );
                 assert!(settings["tools"].get("exclude").is_none());
+            }
+            ProviderKind::Grok => {
+                let tools = argument(&compiled, "--tools").unwrap_or_default();
+                assert!(tools.split(',').any(|tool| tool == "Bash"));
+                assert_eq!(argument(&compiled, "--permission-mode"), Some("auto"));
+                assert_eq!(argument(&compiled, "--cwd"), Some("/scratch"));
+                assert_eq!(argument(&compiled, "--add-dir"), Some("/workspace"));
+                assert!(compiled.cli_args.contains(&"--no-plan".into()));
             }
             ProviderKind::OpenAiCompatible => unreachable!("only CLI providers in PROVIDERS"),
         }

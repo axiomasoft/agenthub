@@ -1,3 +1,4 @@
+pub mod cli_admin;
 pub mod webhook_worker;
 
 mod auth_mw;
@@ -118,8 +119,14 @@ pub fn load_config(path: &Path) -> ServerResult<AgentHubConfig> {
     if let Ok(addr) = std::env::var("AGENTHUB_SERVER_BIND_ADDR") {
         cfg.server.bind_addr = addr.parse()?;
     }
+    if let Ok(node_id) = std::env::var("AGENTHUB_SERVER_NODE_ID") {
+        cfg.server.node_id = node_id;
+    }
     if let Ok(ip) = std::env::var("AGENTHUB_ADMIN_PROXY_IP") {
         cfg.server.admin_proxy_ip = Some(ip.parse()?);
+    }
+    if let Ok(allow) = std::env::var("AGENTHUB_ADMIN_ALLOW_LOOPBACK") {
+        cfg.server.admin_allow_loopback = allow.parse()?;
     }
     if let Ok(mode) = std::env::var("AGENTHUB_SANDBOX_CGROUP_MODE") {
         cfg.sandbox.cgroup_mode = match mode.as_str() {
@@ -213,6 +220,7 @@ async fn start(
         .await?;
     agenthub_db::MIGRATOR.run(&db).await?;
     lifecycle::seed(&cfg, &db).await?;
+    lifecycle::sync_declarative_config(&cfg, &db, &pepper).await?;
     let bin = std::env::current_exe()?;
     let cgroups =
         CgroupManager::with_mode(cfg.sandbox.cgroup_root.clone(), cfg.sandbox.cgroup_mode).ok();

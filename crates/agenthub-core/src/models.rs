@@ -13,6 +13,7 @@ pub enum ProviderKind {
     Codex,
     Claude,
     Gemini,
+    Grok,
     #[serde(rename = "openai_compatible", alias = "open_ai_compatible")]
     OpenAiCompatible,
 }

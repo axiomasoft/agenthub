@@ -43,6 +43,7 @@ impl Harness {
             ProviderKind::Codex => "codex",
             ProviderKind::Claude => "claude",
             ProviderKind::Gemini => "gemini",
+            ProviderKind::Grok => "grok",
             _ => return Err("expected CLI".into()),
         };
         let harness = Path::new(env!("CARGO_MANIFEST_DIR"))

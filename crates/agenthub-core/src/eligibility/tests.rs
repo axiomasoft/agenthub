@@ -6,11 +6,12 @@ use crate::{
     test_support::{account, job},
 };
 
-const PROVIDERS: [ProviderKind; 5] = [
+const PROVIDERS: [ProviderKind; 6] = [
     ProviderKind::Agy,
     ProviderKind::Codex,
     ProviderKind::Claude,
     ProviderKind::Gemini,
+    ProviderKind::Grok,
     ProviderKind::OpenAiCompatible,
 ];
 const TIERS: [ContractTier; 4] = [

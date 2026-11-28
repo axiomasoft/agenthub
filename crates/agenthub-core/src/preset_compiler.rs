@@ -104,7 +104,7 @@ impl CompiledPreset {
     ) -> Result<Vec<String>, DomainError> {
         let mut args = self.cli_args.clone();
         let index = match self.provider {
-            ProviderKind::Agy | ProviderKind::Gemini => Some(1),
+            ProviderKind::Agy | ProviderKind::Gemini | ProviderKind::Grok => Some(1),
             _ => args.iter().rposition(|s| s == BOOTSTRAP_PROMPT),
         };
         *index
@@ -326,6 +326,18 @@ impl PresetCompiler {
                     model,
                     "--approval-mode=plan",
                 ])
+            }
+            ProviderKind::Grok => {
+                let args = grok_args(
+                    doc_read,
+                    &allowed_tools,
+                    model,
+                    effort_arg,
+                    &system_prompt,
+                    schema_text.as_deref(),
+                )?;
+                files.insert("system_prompt.md".into(), system_prompt);
+                args
             }
             ProviderKind::OpenAiCompatible => {
                 return Err(DomainError::NoEligibleRoute(
@@ -645,6 +657,67 @@ fn gemini_settings(
         settings["tools"]["exclude"] = json!(["run_shell_command"]);
     }
     Ok(settings.to_string())
+}
+
+fn grok_args(
+    doc_read: bool,
+    tools: &[String],
+    model: &str,
+    effort: &str,
+    system_prompt: &str,
+    schema: Option<&str>,
+) -> Result<Vec<String>, DomainError> {
+    if system_prompt.contains('\0') {
+        return Err(DomainError::InvalidRequest(
+            "Grok system prompt contains a NUL byte".into(),
+        ));
+    }
+    let native_tools = tools
+        .iter()
+        .map(|tool| match tool.as_str() {
+            "view_file" => "Read",
+            "grep_search" => "Grep",
+            "replace_file_content" => "Edit",
+            "run_command" => "Bash",
+            name => name,
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let mut args = argv([
+        "-p",
+        BOOTSTRAP_PROMPT,
+        "--output-format",
+        "json",
+        "-m",
+        model,
+        "--reasoning-effort",
+        effort,
+        "--system-prompt-file",
+        "/workspace/system_prompt.md",
+        "--no-memory",
+        "--no-subagents",
+        "--disable-web-search",
+    ]);
+    if doc_read {
+        args.extend(argv(["--permission-mode", "plan", "--cwd", "/workspace"]));
+    } else {
+        args.extend(argv([
+            "--permission-mode",
+            "auto",
+            "--no-plan",
+            "--cwd",
+            "/scratch",
+            "--add-dir",
+            "/workspace",
+        ]));
+    }
+    if !native_tools.is_empty() {
+        args.extend(argv(["--tools", &native_tools]));
+    }
+    if let Some(schema) = schema.filter(|schema| schema.len() <= CLAUDE_INLINE_SCHEMA_LIMIT) {
+        args.extend(argv(["--json-schema", schema]));
+    }
+    Ok(args)
 }
 
 fn argv<const N: usize>(args: [&str; N]) -> Vec<String> {

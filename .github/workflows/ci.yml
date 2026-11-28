@@ -1,0 +1,112 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  lint:
+    name: Format & Clippy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.99.1
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+
+  unit-tests:
+    name: Unit & Contract Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install bubblewrap
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends bubblewrap
+      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --workspace --locked --exclude agenthub-db
+      - run: cargo test -p agenthub-db --lib --locked
+
+  integration-tests:
+    name: PostgreSQL 17 & E2E Tests
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_DB: agenthub_test
+          POSTGRES_USER: agenthub
+          POSTGRES_PASSWORD: agenthub_test_password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      TEST_DATABASE_URL: postgres://agenthub:agenthub_test_password@127.0.0.1:5432/agenthub_test
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install bubblewrap
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends bubblewrap
+      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: Swatinem/rust-cache@v2
+      - name: Run PostgreSQL integration & runner tests
+        run: |
+          cargo test -p agenthub-db --test postgres_integration --locked
+          cargo test -p agenthub-auth --test auth_security_tests --locked
+          cargo test -p agenthub-runners --test routing_scenarios --locked
+          cargo test -p agenthub-server --test ingest_worker --locked -- --include-ignored
+      - name: Run agenthub-server Phase 6 API E2E matrix
+        run: |
+          cargo test -p agenthub-server --test phase6 --locked -- --include-ignored --test-threads=1 \
+            --skip nginx \
+            --skip redirect \
+            --skip systemd \
+            --skip strict_v2 \
+            --skip docker_compose
+
+  docker-smoke:
+    name: Docker Build & Live API Smoke
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build & start Docker Compose stack
+        run: |
+          mkdir -p cli-bundles
+          docker compose up -d --build
+      - name: Wait for healthy & verify API endpoints
+        run: |
+          set -euo pipefail
+          for i in $(seq 1 40); do
+            if curl -fsS http://127.0.0.1:8080/healthz >/dev/null; then
+              break
+            fi
+            sleep 2
+          done
+          curl -fsS http://127.0.0.1:8080/healthz | grep -q '"status":"ok"'
+          curl -fsS http://127.0.0.1:8080/readyz | grep -q '"ready":true'
+          curl -fsS http://127.0.0.1:8080/readyz | grep -q '"ingest_sandbox_ok":true'
+          curl -fsS -H "Authorization: Bearer sk-agenthub-local-dev.agenthub-dev-client-secret" \
+            http://127.0.0.1:8080/v1/models | grep -q 'pool/auto'
+          docker compose exec -T agenthub-server agenthub-server accounts list --config /etc/agenthub/agenthub.toml
+          docker compose exec -T agenthub-server agenthub-server cleanup run --config /etc/agenthub/agenthub.toml | grep -q 'expired_files_removed'
+          docker compose exec -T agenthub-server agenthub-server healthcheck
+      - name: Dump logs on failure
+        if: failure()
+        run: docker compose logs --tail=200
+      - name: Tear down Compose stack
+        if: always()
+        run: docker compose down -v
