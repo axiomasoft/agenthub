@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::{
+    config::IngestLimits,
     errors::DomainError,
     models::{
         AccountPolicy, AgentPreset, ProviderKind, ReasoningEffort, RoutingPolicy, SandboxPolicy,
@@ -187,6 +188,13 @@ impl PresetCompiler {
             .reasoning_effort
             .unwrap_or(preset.reasoning_effort.min(effort_ceiling));
 
+        if overrides.json_schema.as_ref().is_some_and(|schema| {
+            schema.to_string().len() as u64 > IngestLimits::default().max_schema_bytes
+        }) {
+            return Err(DomainError::InvalidRequest(
+                "JSON Schema exceeds max_schema_bytes".into(),
+            ));
+        }
         let schema = overrides
             .json_schema
             .or_else(|| preset.default_json_schema.clone());

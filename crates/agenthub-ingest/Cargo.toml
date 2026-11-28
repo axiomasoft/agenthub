@@ -10,11 +10,12 @@ workspace = true
 
 [dependencies]
 agenthub-core.workspace = true
+agenthub-sandbox.workspace = true
 embacle.workspace = true
 calamine.workspace = true
 zip.workspace = true
 quick-xml.workspace = true
-jsonschema = { workspace = true, features = ["resolve-file", "resolve-http"] }
+jsonschema.workspace = true
 rust_decimal.workspace = true
 reqwest.workspace = true
 serde.workspace = true
@@ -24,4 +25,6 @@ hex.workspace = true
 uuid.workspace = true
 chrono.workspace = true
 thiserror.workspace = true
-tracing.workspace = true
+tokio.workspace = true
+encoding_rs = "0.8"
+tempfile = "3"

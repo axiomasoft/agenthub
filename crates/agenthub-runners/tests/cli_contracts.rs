@@ -483,3 +483,93 @@ async fn gemini_rejects_json_error_at_exit_zero() -> TestResult {
     ));
     Ok(())
 }
+
+async fn run_smeta_contract(
+    h: &Harness,
+    reported: &str,
+    grand_total: &str,
+) -> TestResult<Vec<agenthub_runners::repair::PhysicalCallRecord>> {
+    use agenthub_ingest::{EstimateSourceIndex, MethodologyConfig, SmetaValidator};
+    use agenthub_runners::repair::SmetaRepairExecutor;
+    use embacle::types::{ChatMessage, ChatRequest};
+    use rust_decimal::Decimal;
+    use std::sync::Arc;
+
+    let source: EstimateSourceIndex = serde_json::from_value(json!({
+        "expected_sections": {
+            "ЛСР!A10": {"section_id":"1", "limited_charges_total":"0.00", "document_reported_section_total":reported}
+        },
+        "expected_lines": {
+            "ЛСР!H15": {"section_id":"1", "position_no":"1", "qty":"10", "unit_price":"1200.00",
+                "combined_coeff":"1", "price_index":"1", "document_reported_total":reported}
+        },
+        "expected_document_grand_total": grand_total
+    }))?;
+    let validator = Arc::new(SmetaValidator::new(
+        source,
+        MethodologyConfig {
+            version: "421pr-2024".into(),
+            rounding_scale: 2,
+            line_tolerance: Decimal::new(1, 2),
+            section_tolerance: Decimal::new(1, 2),
+            vat_rate: Decimal::new(20, 2),
+        },
+    )?);
+    let repair = SmetaRepairExecutor::new(
+        h.req.job_ctx.clone(),
+        Some(validator.clone()),
+        Default::default(),
+    );
+    let result = repair
+        .run(
+            "agy",
+            Arc::new(HarnessTransport {
+                req: h.req.clone(),
+                sandbox: h.sandbox.clone(),
+                registry: None,
+            }),
+            false,
+            &ChatRequest::new(vec![ChatMessage::user(&h.req.prompt_turn_text)]),
+        )
+        .await?;
+    assert!(validator.validate(&result.content).is_ok());
+    assert!(repair.abort.take().is_none());
+    Ok(repair.ledger.records())
+}
+
+#[tokio::test]
+async fn smeta_validator_repairs_mock_arithmetic_on_the_same_route() -> TestResult {
+    let h = Harness::new(Agy, "repair_once")?;
+    let records = run_smeta_contract(&h, "12000.00", "14400.00").await?;
+    assert_eq!(
+        records
+            .iter()
+            .map(|call| (call.call_index, call.route_name))
+            .collect::<Vec<_>>(),
+        [(0, "agy"), (1, "agy")]
+    );
+    assert_eq!(records[0].model, records[1].model);
+    assert_eq!(fs::read_to_string(h.root.path().join("state"))?, "2");
+    let argv = fs::read_to_string(h.root.path().join("argv"))?;
+    assert!(argv.contains("[line_recalculation_error] /sections/0/lines/0/recalculated_total (ЛСР!H15): expected=12000.00, actual=99999.00"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn reported_source_discrepancy_completes_without_a_repair_turn() -> TestResult {
+    let h = Harness::new(Agy, "success")?;
+    fs::write(
+        h.root.path().join("bundle/cli"),
+        format!("cat <<'WIRE'\n{}\nWIRE\n", fixture!("agy_success.json")),
+    )?;
+    let records = run_smeta_contract(&h, "15000.00", "18000.00").await?;
+    assert_eq!(records.len(), 1);
+    assert_eq!((records[0].call_index, records[0].route_name), (0, "agy"));
+    assert_eq!(
+        fs::read_to_string(h.root.path().join("pids"))?
+            .lines()
+            .count(),
+        1
+    );
+    Ok(())
+}

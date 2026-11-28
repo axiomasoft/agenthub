@@ -8,7 +8,7 @@ pub trait ResponseValidator: Send + Sync {
     fn validate(&self, raw_json: &str) -> Result<(), Vec<ValidationDiagnostic>>;
 }
 
-pub(crate) fn validate_json_schema(schema: &Value) -> Result<(), DomainError> {
+pub fn validate_json_schema(schema: &Value) -> Result<(), DomainError> {
     if schema.get("type").and_then(Value::as_str) != Some("object") {
         return Err(DomainError::InvalidRequest(
             "JSON Schema root must have type 'object'".into(),

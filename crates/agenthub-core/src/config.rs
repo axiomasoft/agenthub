@@ -135,6 +135,38 @@ pub struct IngestLimits {
     pub max_ocr_output_bytes: u64,
 }
 
+impl Default for IngestLimits {
+    fn default() -> Self {
+        const MIB: u64 = 1024 * 1024;
+        Self {
+            max_total_upload_bytes: 100 * MIB,
+            max_part_bytes: 50 * MIB,
+            max_files: 32,
+            max_parts: 48,
+            max_concurrent_uploads_per_tenant: 4,
+            max_zip_entries: 2_000,
+            max_zip_entry_uncompressed_bytes: 32 * MIB,
+            max_zip_total_uncompressed_bytes: 128 * MIB,
+            max_zip_compression_ratio: 100,
+            max_sheets: 64,
+            max_rows_per_sheet: 50_000,
+            max_cols_per_sheet: 256,
+            max_cells_per_workbook: 500_000,
+            max_shared_strings_bytes: 32 * MIB,
+            max_ole_file_bytes: 32 * MIB,
+            max_ole_streams: 256,
+            max_xml_depth: 64,
+            max_xml_nodes: 500_000,
+            max_xml_attrs_per_node: 128,
+            max_xml_text_bytes: 64 * MIB,
+            max_schema_bytes: 256 * 1024,
+            max_pdf_pages: 200,
+            max_ocr_pixels_per_page: 25_000_000,
+            max_ocr_output_bytes: 32 * MIB,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DoclingOcrConfig {
     pub enabled: bool,

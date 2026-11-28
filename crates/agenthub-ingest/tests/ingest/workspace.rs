@@ -1,0 +1,338 @@
+use std::{
+    collections::BTreeMap,
+    fs,
+    os::unix::fs::{PermissionsExt, symlink},
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+use agenthub_core::{
+    config::{CgroupMode, DoclingOcrConfig, SandboxConfig},
+    validation::ResponseValidator,
+};
+use agenthub_ingest::{
+    DetectedFormat, IngestError, IngestLimits,
+    worker::{
+        ArtifactKind, IngestFile, IngestSpec, IngestSupervisor, run_worker, validate_manifest,
+        validator_from_snapshot,
+    },
+};
+use agenthub_sandbox::{SnapshotPublisher, UploadRecord, UploadRegistry};
+use chrono::Utc;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use uuid::Uuid;
+
+use super::support::{GGE, TestResult, WORKSHEET, methodology, output, xlsx};
+
+pub fn setup(
+    root: &Path,
+    files: &[(&str, &[u8])],
+    limits: IngestLimits,
+) -> TestResult<(IngestSpec, UploadRegistry)> {
+    let upload = root.join("uploads");
+    fs::create_dir(&upload)?;
+    fs::create_dir(root.join("staging"))?;
+    fs::create_dir(root.join("snapshots"))?;
+    let mut spec = IngestSpec {
+        job_id: Uuid::new_v4(),
+        created_at: Utc::now(),
+        limits,
+        files: Vec::new(),
+    };
+    let mut registry = UploadRegistry::new();
+    for (filename, bytes) in files {
+        let file_id = Uuid::new_v4();
+        fs::write(upload.join(format!("{file_id}.bin")), bytes)?;
+        spec.files.push(IngestFile {
+            file_id,
+            original_filename: (*filename).into(),
+        });
+        registry.insert(
+            file_id,
+            UploadRecord {
+                size_bytes: bytes.len() as u64,
+                sha256: hex::encode(Sha256::digest(bytes)),
+            },
+        );
+    }
+    fs::write(upload.join("ingest_spec.json"), serde_json::to_vec(&spec)?)?;
+    Ok((spec, registry))
+}
+
+#[tokio::test]
+async fn worker_stages_manifest_and_publisher_checks_hashes_and_source_index() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let path = temp.path();
+    let workbook = xlsx(WORKSHEET)?;
+    let (spec, registry) = setup(
+        path,
+        &[
+            ("estimate.xml", GGE.as_bytes()),
+            ("notes.xml", b"name;count\ncement;2"),
+            ("invoice.pdf", &workbook),
+        ],
+        IngestLimits::default(),
+    )?;
+    let staging = path.join("staging");
+    let manifest = run_worker(&path.join("uploads/ingest_spec.json"), &staging).await?;
+    assert_eq!(
+        manifest
+            .files
+            .iter()
+            .map(|file| file.detected_format)
+            .collect::<Vec<_>>(),
+        [
+            DetectedFormat::XmlGge,
+            DetectedFormat::Csv,
+            DetectedFormat::Xlsx
+        ]
+    );
+    let bytes = fs::read(staging.join("manifest.json"))?;
+    let mut forged: Value = serde_json::from_slice(&bytes)?;
+    for candidate in [
+        "/workspace/raw/../../AGENTS.md",
+        "/workspace/raw/../valid.txt",
+        "/workspace/raw/.hidden.txt",
+    ] {
+        forged["files"][0]["raw_path"] = json!(candidate);
+        assert!(validate_manifest(&serde_json::to_vec(&forged)?).is_err());
+    }
+    forged = serde_json::from_slice(&bytes)?;
+    forged["normalized_artifacts"][0]["path"] = json!("/workspace/normalized/../manifest.json");
+    assert!(validate_manifest(&serde_json::to_vec(&forged)?).is_err());
+    let raw_path = staging.join(format!("raw/{}.xml", spec.files[0].file_id));
+    let publish = || {
+        SnapshotPublisher::publish(
+            &staging,
+            &path.join("snapshots"),
+            spec.job_id,
+            &registry,
+            &BTreeMap::new(),
+        )
+    };
+    fs::write(&raw_path, vec![b'x'; GGE.len()])?;
+    assert!(publish().is_err());
+    fs::write(&raw_path, GGE)?;
+    let art = manifest
+        .normalized_artifacts
+        .iter()
+        .find(|a| a.kind == ArtifactKind::SourceIndex)
+        .ok_or("missing source index")?;
+    let art = staging.join(
+        art.path
+            .strip_prefix("/workspace/")
+            .ok_or("invalid artifact path")?,
+    );
+    let index = fs::read(&art)?;
+    fs::remove_file(&art)?;
+    symlink(&raw_path, &art)?;
+    assert!(publish().is_err());
+    fs::remove_file(&art)?;
+    fs::write(&art, index)?;
+    fs::write(staging.join("normalized/AGENTS.md"), "unregistered")?;
+    assert!(publish().is_err());
+    fs::remove_file(staging.join("normalized/AGENTS.md"))?;
+    let snapshot = publish()?;
+    let validator =
+        validator_from_snapshot(&snapshot, spec.files[0].file_id, methodology(), 1 << 20)?;
+    assert!(validator.validate(&output().to_string()).is_ok());
+    assert!(
+        fs::metadata(snapshot.manifest_path)?
+            .permissions()
+            .readonly()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn worker_rejects_path_traversal_before_staging_any_upload() -> TestResult {
+    for filename in [
+        "../../AGENTS.md",
+        "..\\..\\AGENTS.md",
+        "/AGENTS.md",
+        "C:AGENTS.md",
+    ] {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        setup(
+            root,
+            &[("safe.txt", b"safe"), (filename, GGE.as_bytes())],
+            IngestLimits::default(),
+        )?;
+        let staging = root.join("staging");
+        assert!(matches!(
+            run_worker(&root.join("uploads/ingest_spec.json"), &staging).await,
+            Err(IngestError::Invalid(message)) if message == "unsafe original filename"
+        ));
+        assert!(fs::read_dir(staging)?.next().is_none());
+        assert!(fs::read_dir(root.join("snapshots"))?.next().is_none());
+    }
+    Ok(())
+}
+
+fn sandbox(root: PathBuf, mode: CgroupMode, bwrap_bin: PathBuf) -> SandboxConfig {
+    SandboxConfig {
+        bwrap_bin,
+        cgroup_mode: mode,
+        cgroup_root: root,
+        ingest_memory_max_bytes: 64 << 20,
+        ingest_pids_max: 8,
+        attempt_memory_max_bytes: 64 << 20,
+        attempt_pids_max: 8,
+        scratch_tmpfs_bytes: 1 << 20,
+        max_result_artifact_bytes: 1 << 20,
+    }
+}
+
+const OCR_DISABLED: DoclingOcrConfig = DoclingOcrConfig {
+    enabled: false,
+    base_url: String::new(),
+    timeout_secs: 1,
+};
+
+#[tokio::test]
+async fn only_fallback_mode_runs_worker_without_a_delegated_cgroup() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let path = temp.path();
+    let (spec, registry) = setup(path, &[("safe.txt", b"safe")], IngestLimits::default())?;
+    for mode in [CgroupMode::StrictV2, CgroupMode::FallbackProcessGroup] {
+        let config = sandbox(path.into(), mode, "/bin/false".into());
+        let supervisor = IngestSupervisor {
+            sandbox: &config,
+            server_bin: &std::env::current_exe()?,
+            worker_timeout: Duration::from_secs(10),
+            ocr: &OCR_DISABLED,
+        };
+        let error = supervisor
+            .run(
+                &path.join("uploads"),
+                &path.join("staging"),
+                &path.join("snapshots"),
+                spec.job_id,
+                &registry,
+                &BTreeMap::new(),
+            )
+            .await
+            .err()
+            .ok_or("unexpected snapshot from the test worker")?;
+        let expected = match mode {
+            CgroupMode::StrictV2 => "expected delegated cgroup v2",
+            CgroupMode::FallbackProcessGroup => "ingest worker failed (exit status: 1)",
+        };
+        assert_eq!(error.to_string(), expected, "{mode:?}");
+    }
+    assert!(fs::read_dir(path.join("staging"))?.next().is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancelling_supervisor_terminates_worker_tree_and_removes_leaf() -> TestResult {
+    let Some(cgroup_root) = std::env::var_os("AGENTHUB_TEST_CGROUP_ROOT").map(PathBuf::from) else {
+        eprintln!("cgroup test skipped: AGENTHUB_TEST_CGROUP_ROOT needs a delegated cgroup v2");
+        return Ok(());
+    };
+    let temp = tempfile::tempdir()?;
+    let path = temp.path();
+    let (spec, registry) = setup(path, &[("safe.txt", b"safe")], IngestLimits::default())?;
+    let bwrap = path.join("test-bwrap");
+    let ready = path.join("ready");
+    fs::write(
+        &bwrap,
+        format!(
+            "#!/bin/sh\nsleep 30 &\nprintf '%s\\n' \"$!\" > '{}'\nwait\n",
+            ready.display()
+        ),
+    )?;
+    fs::set_permissions(&bwrap, fs::Permissions::from_mode(0o700))?;
+    let config = sandbox(cgroup_root.clone(), CgroupMode::StrictV2, bwrap);
+    let own_paths = path.to_owned();
+    let supervisor = tokio::spawn(async move {
+        IngestSupervisor {
+            sandbox: &config,
+            server_bin: &std::env::current_exe()?,
+            worker_timeout: Duration::from_secs(20),
+            ocr: &OCR_DISABLED,
+        }
+        .run(
+            &own_paths.join("uploads"),
+            &own_paths.join("staging"),
+            &own_paths.join("snapshots"),
+            spec.job_id,
+            &registry,
+            &BTreeMap::new(),
+        )
+        .await
+    });
+    let pid = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(value) = fs::read_to_string(&ready)
+                && let Ok(pid) = value.trim().parse::<u32>()
+            {
+                break pid;
+            }
+            if supervisor.is_finished() {
+                return 0;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    assert_ne!(pid, 0, "supervisor exited before spawning the worker tree");
+    let leaf_name = fs::read_to_string(format!("/proc/{pid}/cgroup"))?;
+    let leaf_name = leaf_name
+        .trim()
+        .rsplit('/')
+        .next()
+        .ok_or("missing worker leaf")?;
+    assert!(leaf_name.starts_with("ingest-"));
+    let leaf = cgroup_root.join(leaf_name);
+    assert_eq!(fs::read_to_string(leaf.join("pids.max"))?.trim(), "8");
+    assert_eq!(
+        fs::read_to_string(leaf.join("cpu.max"))?.trim(),
+        "200000 100000"
+    );
+    assert_eq!(
+        fs::read_to_string(leaf.join("memory.max"))?.trim(),
+        "67108864"
+    );
+    supervisor.abort();
+    assert!(matches!(supervisor.await, Err(error) if error.is_cancelled()));
+    tokio::time::timeout(Duration::from_secs(6), async {
+        while leaf.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    assert!(fs::read_dir(path.join("snapshots"))?.next().is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn worker_refuses_symlink_inputs_and_over_limit_uploads() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let path = temp.path();
+    let (spec, _) = setup(
+        path,
+        &[("real", b"abc")],
+        IngestLimits {
+            max_total_upload_bytes: 2,
+            ..Default::default()
+        },
+    )?;
+    let staging = path.join("staging");
+    let spec_path = path.join("uploads/ingest_spec.json");
+    assert!(run_worker(&spec_path, &staging).await.is_err());
+    assert!(!staging.join("manifest.json").exists());
+    let raw = path.join(format!("uploads/{}.bin", spec.files[0].file_id));
+    fs::rename(&raw, path.join("elsewhere"))?;
+    symlink(path.join("elsewhere"), raw)?;
+    let second = path.join("second");
+    fs::create_dir(&second)?;
+    assert!(run_worker(&spec_path, &second).await.is_err());
+    assert!(!second.join("manifest.json").exists());
+    let symlink_spec = path.join("uploads/spec-link.json");
+    symlink(&spec_path, &symlink_spec)?;
+    assert!(run_worker(&symlink_spec, &second).await.is_err());
+    Ok(())
+}

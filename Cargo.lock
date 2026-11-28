@@ -82,9 +82,11 @@ name = "agenthub-ingest"
 version = "0.1.0"
 dependencies = [
  "agenthub-core",
+ "agenthub-sandbox",
  "calamine",
  "chrono",
  "embacle",
+ "encoding_rs",
  "hex",
  "jsonschema",
  "quick-xml 0.37.5",
@@ -93,8 +95,9 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "tempfile",
  "thiserror 2.0.21",
- "tracing",
+ "tokio",
  "uuid",
  "zip",
 ]
@@ -171,6 +174,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "subtle",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tokio-stream",
@@ -1479,7 +1483,6 @@ dependencies = [
  "percent-encoding",
  "referencing",
  "regex-syntax",
- "reqwest",
  "serde",
  "serde_json",
  "uuid-simd",
@@ -2197,7 +2200,6 @@ checksum = "eddd3ca559203180a307f12d114c268abf583f59b03cb906fd0b3ff8646c1147"
 dependencies = [
  "base64 0.22.1",
  "bytes",
- "futures-channel",
  "futures-core",
  "futures-util",
  "http",

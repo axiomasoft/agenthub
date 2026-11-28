@@ -12,7 +12,6 @@ workspace = true
 agenthub-core.workspace = true
 agenthub-db.workspace = true
 agenthub-sandbox.workspace = true
-agenthub-ingest.workspace = true
 embacle.workspace = true
 tokio.workspace = true
 tokio-stream.workspace = true
@@ -30,5 +29,6 @@ tracing.workspace = true
 sqlx.workspace = true
 
 [dev-dependencies]
+agenthub-ingest.workspace = true
 jsonschema.workspace = true
 tempfile = "3"

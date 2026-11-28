@@ -298,6 +298,31 @@ fn declared_schema_must_be_loaded_or_supplied_before_compilation() -> TestResult
 }
 
 #[test]
+fn requested_schema_size_is_checked_before_schema_compilation() -> TestResult {
+    let preset = smeta_preset()?;
+    let account = account(ProviderKind::Agy);
+    let tenant = tenant();
+    let limit = IngestLimits::default().max_schema_bytes as usize;
+    let empty = json!({"type": "object", "description": ""})
+        .to_string()
+        .len();
+    let overrides = |bytes| {
+        json!({
+            "json_schema": {"type": "object", "description": "x".repeat(bytes - empty)}
+        })
+    };
+    let compiled = PresetCompiler::compile(&account, &preset, &tenant, &overrides(limit), 31)?;
+    assert_eq!(file(&compiled, "schema.json").len(), limit);
+    let mut oversized = overrides(limit + 1);
+    oversized["json_schema"]["type"] = json!("boolean");
+    assert!(matches!(
+        PresetCompiler::compile(&account, &preset, &tenant, &oversized, 31),
+        Err(DomainError::InvalidRequest(message)) if message.contains("max_schema_bytes")
+    ));
+    Ok(())
+}
+
+#[test]
 fn schema_override_must_be_an_object_schema_with_only_local_references() -> TestResult {
     let mut preset = smeta_preset()?;
     preset.default_json_schema = Some(json!({"type": "object", "title": "Default"}));
