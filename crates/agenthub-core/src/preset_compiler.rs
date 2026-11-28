@@ -87,9 +87,39 @@ pub struct CompiledPreset {
     /// Paths are relative to the workspace snapshot root.
     pub files_to_stage: BTreeMap<PathBuf, String>,
     pub cli_args: Vec<String>,
+    pub warm_args: Option<Vec<String>>,
+    pub codex_warm_thread_params: Option<Value>,
     pub cli_env: BTreeMap<String, String>,
     pub effective_preset_hash: String,
     pub tool_policy_hash: String,
+}
+
+impl CompiledPreset {
+    /// Materialize per-turn values without changing the compiled tool or permission policy.
+    pub fn cold_turn_args(
+        &self,
+        prompt: &str,
+        remaining_secs: u64,
+    ) -> Result<Vec<String>, DomainError> {
+        let mut args = self.cli_args.clone();
+        let index = match self.provider {
+            ProviderKind::Agy | ProviderKind::Gemini => Some(1),
+            _ => args.iter().rposition(|s| s == BOOTSTRAP_PROMPT),
+        };
+        *index
+            .and_then(|i| args.get_mut(i))
+            .ok_or_else(|| DomainError::Internal("missing compiled prompt".into()))? =
+            prompt.into();
+        if self.provider == ProviderKind::Agy {
+            let pos = args
+                .iter()
+                .position(|s| s == "--print-timeout")
+                .and_then(|i| args.get_mut(i + 1))
+                .ok_or_else(|| DomainError::Internal("missing print timeout".into()))?;
+            *pos = format!("{}s", remaining_secs.max(1));
+        }
+        Ok(args)
+    }
 }
 
 pub struct PresetCompiler;
@@ -277,6 +307,8 @@ impl PresetCompiler {
                     "GEMINI_SYSTEM_MD".into(),
                     "/workspace/.gemini/system.md".into(),
                 );
+                cli_env.insert("GEMINI_CLI_HOME".into(), "/home/runner".into());
+                cli_env.insert("GEMINI_FORCE_FILE_STORAGE".into(), "true".into());
                 argv([
                     "-p",
                     BOOTSTRAP_PROMPT,
@@ -292,6 +324,44 @@ impl PresetCompiler {
                     "preset compilation requires a CLI provider".into(),
                 ));
             }
+        };
+
+        let (warm_args, codex_warm_thread_params) = match provider {
+            ProviderKind::Agy => {
+                let mut args = cli_args.clone();
+                args.drain(..2); // stream input replaces the cold -p prompt
+                if let Some(pos) = args.iter().position(|arg| arg == "--output-format") {
+                    args[pos + 1] = "stream-json".into();
+                }
+                args.extend(argv(["--input-format", "stream-json"]));
+                (Some(args), None)
+            }
+            ProviderKind::Codex => {
+                let mut config = serde_json::Map::new();
+                let mut sandbox_mode = "read-only";
+                for pair in cli_args.windows(2) {
+                    if pair[0] == "--sandbox" {
+                        sandbox_mode = &pair[1];
+                    } else if pair[0] == "-c"
+                        && let Some((key, value)) = pair[1].split_once('=')
+                    {
+                        config.insert(
+                            key.into(),
+                            serde_json::from_str(value)
+                                .map_err(|e| DomainError::Internal(e.to_string()))?,
+                        );
+                    }
+                }
+                (
+                    Some(argv(["app-server", "--listen", "stdio://"])),
+                    Some(json!({
+                        "cwd": if doc_read { "/workspace" } else { "/scratch" },
+                        "sandbox": sandbox_mode, "approvalPolicy": "never", "ephemeral": true,
+                        "model": model, "config": config,
+                    })),
+                )
+            }
+            _ => (None, None),
         };
 
         let tool_policy_hash = sha256(&(provider, sandbox, &allowed_tools, skills, &mcp_servers))?;
@@ -323,6 +393,8 @@ impl PresetCompiler {
             json_schema: schema,
             files_to_stage: files,
             cli_args,
+            warm_args,
+            codex_warm_thread_params,
             cli_env,
             effective_preset_hash,
             tool_policy_hash,
@@ -455,15 +527,15 @@ fn codex_args(
         args.extend(argv(["-c", "features.shell_tool=false"]));
     }
     if !doc_read {
-        args.extend(argv(["-C", "/scratch"]));
-    }
-    if can_write {
         args.extend(argv([
+            "-C",
+            "/scratch",
             "-c",
             "sandbox_workspace_write.network_access=false",
-            "--add-dir",
-            "/workspace",
         ]));
+    }
+    if can_write {
+        args.extend(argv(["--add-dir", "/workspace"]));
     }
     args.extend(argv(["--json", "-o", "/out/result.json", BOOTSTRAP_PROMPT]));
     if has_schema {

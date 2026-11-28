@@ -1,0 +1,327 @@
+//! Fenced storage for one job. The dispatcher supplies the generation it claimed.
+use crate::repair::PhysicalCallRecord;
+use agenthub_core::{
+    AttemptId, eligibility::FailoverContext, errors::DomainError, models::JobContext,
+    pamws::SchedulerConfig,
+};
+use agenthub_db::{
+    DbError,
+    jobs::{self, Attempt},
+    lease::{
+        self, AcquireLeaseParams, AcquiredLease, AttemptResult, FinalizeOutcome, FinalizeParams,
+        LeaseFence, ProfileOwner,
+    },
+    quotas::Usage,
+};
+use embacle::types::ChatResponse;
+use sqlx::PgPool;
+use std::{path::PathBuf, sync::Arc};
+use tokio::sync::Mutex;
+
+pub(crate) fn db_error(e: DbError) -> DomainError {
+    match e {
+        DbError::Cancelled => DomainError::Cancelled,
+        DbError::LeaseLost => DomainError::LeaseLost,
+        DbError::DeadlineExceeded => DomainError::Timeout {
+            stage: agenthub_core::errors::TimeoutStage::JobDeadline,
+        },
+        DbError::LeaseConflict => DomainError::PoolBusy {
+            retry_after_secs: 1,
+        },
+        e => DomainError::StorageFault(e.to_string()),
+    }
+}
+struct Current {
+    turn: u8,
+    id: AttemptId,
+    fence: Option<LeaseFence>,
+    group: String,
+}
+struct State {
+    between_routes: bool,
+    generation: i64,
+    number: i32,
+    current: Option<Current>,
+}
+pub struct JobDatabase {
+    pub pool: PgPool,
+    pub(crate) job: Arc<JobContext>,
+    pub node: String,
+    pub owner: String,
+    results_dir: PathBuf,
+    state: Mutex<State>,
+}
+impl JobDatabase {
+    pub fn new(
+        pool: PgPool,
+        job: Arc<JobContext>,
+        node: String,
+        owner: String,
+        generation: i64,
+        next_attempt: i32,
+        results_dir: PathBuf,
+    ) -> Self {
+        Self {
+            pool,
+            job,
+            node,
+            owner,
+            results_dir,
+            state: Mutex::new(State {
+                between_routes: false,
+                generation,
+                number: next_attempt,
+                current: None,
+            }),
+        }
+    }
+    pub(crate) async fn acquire(
+        &self,
+        profile: &ProfileOwner,
+        model: &str,
+        route: &str,
+        group: &str,
+        scheduler: &SchedulerConfig,
+        failover: Option<&FailoverContext>,
+    ) -> Result<AcquiredLease, DbError> {
+        let mut s = self.state.lock().await;
+        let attempt = Attempt {
+            id: AttemptId::new_v4(),
+            number: s.number,
+            route_name: route.into(),
+            resolved_model: model.into(),
+        };
+        let lease = lease::acquire_job_and_account_lease(
+            &self.pool,
+            &AcquireLeaseParams {
+                job: &self.job,
+                profile,
+                expected_job_generation: s.generation,
+                attempt: &attempt,
+                model_group: group,
+                scheduler,
+                failover,
+            },
+        )
+        .await?;
+        s.generation = lease.job_generation;
+        s.number += 1;
+        s.between_routes = false;
+        s.current = Some(Current {
+            turn: 0,
+            id: attempt.id,
+            fence: Some(lease.fence()),
+            group: group.into(),
+        });
+        Ok(lease)
+    }
+    pub(crate) async fn begin_http(&self, route: &str, model: &str) -> Result<(), DomainError> {
+        let mut s = self.state.lock().await;
+        let attempt = Attempt {
+            id: AttemptId::new_v4(),
+            number: s.number,
+            route_name: route.into(),
+            resolved_model: model.into(),
+        };
+        s.generation = jobs::claim_job_for_http_fallback(
+            &self.pool,
+            self.job.job_id,
+            &self.node,
+            &self.owner,
+            s.generation,
+            &attempt,
+        )
+        .await
+        .map_err(db_error)?;
+        s.number += 1;
+        s.between_routes = false;
+        s.current = Some(Current {
+            turn: 0,
+            id: attempt.id,
+            fence: None,
+            group: model.into(),
+        });
+        Ok(())
+    }
+    pub(crate) async fn dispatch(&self) -> Result<(), DomainError> {
+        let s = self.state.lock().await;
+        let c = s.current.as_ref().ok_or(DomainError::LeaseLost)?;
+        match &c.fence {
+            Some(f) => lease::mark_attempt_dispatched(&self.pool, f, c.id).await,
+            None => {
+                jobs::mark_http_attempt_dispatched(
+                    &self.pool,
+                    self.job.job_id,
+                    &self.owner,
+                    s.generation,
+                    c.id,
+                )
+                .await
+            }
+        }
+        .map_err(db_error)
+    }
+    pub(crate) async fn finish(
+        &self,
+        rec: &PhysicalCallRecord,
+        result: AttemptResult,
+        next: Next,
+        response: Option<&ChatResponse>,
+    ) -> Result<(), DomainError> {
+        let mut s = self.state.lock().await;
+        let c = s.current.as_ref().ok_or(DomainError::LeaseLost)?;
+        let t = rec.usage.clone().unwrap_or_default();
+        let usage = Usage {
+            input_tokens: t.prompt_tokens.into(),
+            output_tokens: t.completion_tokens.into(),
+            cached_read_tokens: t.cached_read_tokens.unwrap_or(0).into(),
+            reasoning_tokens: t.reasoning_tokens.unwrap_or(0).into(),
+            cost_usd: rec.cost_usd,
+            ..Usage::default()
+        };
+        let path = if let Some(response) = response {
+            let dir = self.results_dir.join(self.job.job_id.to_string());
+            tokio::fs::create_dir_all(&dir)
+                .await
+                .map_err(|e| DomainError::StorageFault(e.to_string()))?;
+            let path = dir.join(format!("{}.json", c.id));
+            tokio::fs::write(&path, &response.content)
+                .await
+                .map_err(|e| DomainError::StorageFault(e.to_string()))?;
+            Some(path)
+        } else {
+            None
+        };
+        let params = FinalizeParams {
+            job_id: self.job.job_id,
+            attempt_id: c.id,
+            owner_instance: &self.owner,
+            job_generation: s.generation,
+            result,
+            model_group: &c.group,
+            usage: &usage,
+            duration_ms: Some(rec.duration_ms.try_into().unwrap_or(i32::MAX)),
+            result_artifact_path: path.as_deref().and_then(|p| p.to_str()),
+            error_code: None,
+            error_message: None,
+        };
+        let next_id = AttemptId::new_v4();
+        let outcome = match next {
+            Next::Repair => {
+                lease::advance_repair(&self.pool, c.fence.as_ref(), &params, next_id).await
+            }
+            Next::Route => {
+                lease::finish_provider_refusal(&self.pool, c.fence.as_ref(), &params).await
+            }
+            Next::Terminal => match &c.fence {
+                Some(f) => lease::finalize_attempt_and_publish(&self.pool, f, &params).await,
+                None => lease::finalize_http_attempt_and_publish(&self.pool, &params).await,
+            },
+        }
+        .map_err(db_error)?;
+        match outcome {
+            FinalizeOutcome::LeaseLost => Err(DomainError::LeaseLost),
+            FinalizeOutcome::Published {
+                job_transitioned_to_terminal: false,
+            } if matches!(next, Next::Repair) => {
+                let current = s.current.as_mut().ok_or(DomainError::LeaseLost)?;
+                current.id = next_id;
+                current.turn += 1;
+                s.number += 1;
+                Ok(())
+            }
+            FinalizeOutcome::Published {
+                job_transitioned_to_terminal: true,
+            } if !matches!(next, Next::Terminal) => Err(DomainError::Cancelled),
+            _ => {
+                s.current = None;
+                s.between_routes = matches!(next, Next::Route);
+                if result == AttemptResult::Completed {
+                    let job = jobs::get(&self.pool, self.job.tenant_id, self.job.job_id)
+                        .await
+                        .map_err(db_error)?
+                        .ok_or(DomainError::LeaseLost)?;
+                    if job.status == "CANCELLED" {
+                        return Err(DomainError::Cancelled);
+                    }
+                    if job.status != "COMPLETED" {
+                        return Err(DomainError::LeaseLost);
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+}
+#[derive(Clone, Copy)]
+pub(crate) enum Next {
+    Repair,
+    Route,
+    Terminal,
+}
+
+impl JobDatabase {
+    pub(crate) async fn finish_between_routes(
+        &self,
+        error: &DomainError,
+    ) -> Result<(), DomainError> {
+        let mut state = self.state.lock().await;
+        if state.between_routes {
+            lease::finish_between_routes(
+                &self.pool,
+                self.job.job_id,
+                &self.owner,
+                state.generation,
+                error.error_code(),
+            )
+            .await
+            .map_err(db_error)?;
+            state.between_routes = false;
+        }
+        Ok(())
+    }
+    pub(crate) async fn finish_route(
+        &self,
+        ledger: &[PhysicalCallRecord],
+        outcome: &Result<ChatResponse, embacle::types::RunnerError>,
+        retry: bool,
+        domain: Option<&DomainError>,
+    ) -> Result<(), DomainError> {
+        use embacle::types::ErrorKind;
+        let Some(turn) = self.state.lock().await.current.as_ref().map(|c| c.turn) else {
+            return Ok(());
+        };
+        let empty = PhysicalCallRecord {
+            call_index: 0,
+            route_name: "",
+            model: String::new(),
+            usage: None,
+            metrics: None,
+            cost_usd: Default::default(),
+            succeeded: false,
+            duration_ms: 0,
+        };
+        let status = match (outcome, domain) {
+            (_, Some(DomainError::UnknownOutcome(_))) => AttemptResult::UnknownOutcome,
+            (_, Some(DomainError::Cancelled)) => AttemptResult::Cancelled,
+            (_, Some(DomainError::Timeout { .. })) => AttemptResult::Timeout,
+            (_, Some(DomainError::ValidationFailed { .. })) => AttemptResult::ValidationFailed,
+            (Ok(_), _) => AttemptResult::Completed,
+            (Err(e), _) => match e.kind {
+                ErrorKind::AuthFailure => AttemptResult::AuthExpired,
+                ErrorKind::RateLimit => AttemptResult::RateLimited,
+                _ => AttemptResult::Failed,
+            },
+        };
+        self.finish(
+            ledger
+                .last()
+                .filter(|r| r.call_index == turn)
+                .unwrap_or(&empty),
+            status,
+            if retry { Next::Route } else { Next::Terminal },
+            outcome.as_ref().ok(),
+        )
+        .await
+    }
+}

@@ -23,7 +23,7 @@ pub struct ValidationDiagnostic {
     pub message: String,
 }
 
-#[derive(Debug, Error)]
+#[derive(Clone, Debug, Error)]
 pub enum DomainError {
     #[error("invalid request: {0}")]
     InvalidRequest(String),
@@ -65,6 +65,8 @@ pub enum DomainError {
     LeaseLost,
     #[error("unknown outcome after request dispatch: {0}")]
     UnknownOutcome(String),
+    #[error("pinned repair route failed: {0}")]
+    RepairRouteFault(String),
     #[error("sandbox fault: {0}")]
     SandboxFault(String),
     #[error("validation failed ({} diagnostics)", .diagnostics.len())]
@@ -91,7 +93,7 @@ impl DomainError {
             Self::Cancelled => 499,
             Self::Internal(_) => 500,
             Self::UnimplementedParameter(_) => 501,
-            Self::UnknownOutcome(_) | Self::SandboxFault(_) => 502,
+            Self::UnknownOutcome(_) | Self::SandboxFault(_) | Self::RepairRouteFault(_) => 502,
             Self::NoEligibleRoute(_)
             | Self::PoolBusy { .. }
             | Self::AuthRequired
@@ -123,6 +125,7 @@ impl DomainError {
             Self::LeaseLost => "lease_lost",
             Self::UnknownOutcome(_) => "unknown_outcome",
             Self::SandboxFault(_) => "sandbox_fault",
+            Self::RepairRouteFault(_) => "repair_route_fault",
             Self::ValidationFailed { .. } => "validation_failed",
             Self::StorageFault(_) => "storage_fault",
             Self::Internal(_) => "internal",

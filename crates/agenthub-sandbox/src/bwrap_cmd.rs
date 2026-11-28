@@ -284,6 +284,14 @@ pub fn build_bwrap_args(profile: &BwrapProfile) -> std::io::Result<Vec<OsString>
             argv.push("0700".into());
             argv.push("--tmpfs".into());
             argv.push("/scratch".into());
+            // Gemini loads project settings relative to cwd even with GEMINI_CLI_HOME set.
+            if credentials
+                .extra_env
+                .iter()
+                .any(|(key, _)| key == "GEMINI_SYSTEM_MD")
+            {
+                push_ro_bind(&mut argv, &snapshot_dir.join(".gemini"), "/scratch/.gemini");
+            }
             argv.extend(["--chdir", "/scratch"].map(OsString::from));
             argv.push("--".into());
             argv.push(entry);

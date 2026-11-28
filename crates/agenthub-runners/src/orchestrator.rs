@@ -1,0 +1,448 @@
+use crate::journal::Next;
+use crate::{
+    http_context::{HttpFallbackContextBuilder, allowed},
+    repair::{PhysicalCallRecord, SmetaRepairExecutor, cost},
+};
+use agenthub_core::{
+    config::{HttpFallbackConfig, HttpPricing},
+    errors::DomainError,
+};
+use agenthub_db::lease::AttemptResult;
+use async_trait::async_trait;
+use embacle::{
+    fallback::{FallbackProvider, QuotaCooldowns, ResponsePolicy},
+    http_api::{OpenAiCompatibleConfig, OpenAiCompatibleProvider},
+    types::*,
+};
+use futures::Stream;
+use rust_decimal::Decimal;
+use std::{
+    collections::HashSet,
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll},
+    time::Instant,
+};
+
+/// Construct configured routes once at startup. embacle requires static cooldown keys.
+pub struct HttpRoute {
+    name: &'static str,
+    provider: Arc<dyn LlmProvider>,
+    max_context_tokens: u64,
+    allow_egress: bool,
+}
+impl HttpRoute {
+    pub fn configured(
+        configs: &[HttpFallbackConfig],
+        secret: impl Fn(&str) -> Result<String, RunnerError>,
+    ) -> Result<Vec<Self>, RunnerError> {
+        Self::validate_names(configs.iter().map(|cfg| cfg.route_name.as_str()))?;
+        configs
+            .iter()
+            .map(|cfg| {
+                let mut config = OpenAiCompatibleConfig::vllm(&cfg.default_model);
+                config.base_url = cfg.base_url.clone();
+                config.provider_name = cfg.route_name.clone();
+                config.display_name = cfg.display_name.clone();
+                config.timeout = std::time::Duration::from_secs(cfg.timeout_secs);
+                config.api_key = Some(secret(&cfg.secret_ref)?);
+                config.capabilities |=
+                    LlmCapabilities::RESPONSE_FORMAT | LlmCapabilities::MAX_TOKENS;
+                let provider = Arc::new(OpenAiCompatibleProvider::new(config)?);
+                Ok(Self {
+                    name: Box::leak(cfg.route_name.clone().into_boxed_str()),
+                    provider,
+                    max_context_tokens: cfg.max_context_tokens,
+                    allow_egress: cfg.allow_external_data_egress,
+                })
+            })
+            .collect()
+    }
+    fn validate_names<'a>(names: impl Iterator<Item = &'a str>) -> Result<(), RunnerError> {
+        let mut seen = HashSet::from(["", "local", "cli_pool"]);
+        for name in names {
+            if !seen.insert(name) {
+                return Err(RunnerError::config("duplicate or invalid route_name"));
+            }
+        }
+        Ok(())
+    }
+    pub fn new(
+        name: &'static str,
+        provider: Arc<dyn LlmProvider>,
+        max_context_tokens: u64,
+        allow_egress: bool,
+    ) -> Self {
+        Self {
+            name,
+            provider,
+            max_context_tokens,
+            allow_egress,
+        }
+    }
+}
+
+/// embacle's HTTP transport reports "local" for custom names. The inner metering
+/// layer needs the same route identity as the outer cooldown layer.
+struct HttpPhysicalProvider {
+    route: Arc<HttpRoute>,
+    repair: Arc<SmetaRepairExecutor>,
+}
+#[async_trait]
+impl LlmProvider for HttpPhysicalProvider {
+    fn name(&self) -> &'static str {
+        self.route.name
+    }
+    fn display_name(&self) -> &str {
+        self.route.provider.display_name()
+    }
+    fn default_model(&self) -> &str {
+        self.route.provider.default_model()
+    }
+    fn available_models(&self) -> &[String] {
+        self.route.provider.available_models()
+    }
+    fn capabilities(&self) -> LlmCapabilities {
+        self.route.provider.capabilities()
+    }
+    async fn health_check(&self) -> Result<bool, RunnerError> {
+        self.route.provider.health_check().await
+    }
+    async fn complete(&self, req: &ChatRequest) -> Result<ChatResponse, RunnerError> {
+        self.repair
+            .with_deadline(self.route.provider.complete(req))
+            .await
+    }
+    async fn complete_stream(&self, req: &ChatRequest) -> Result<ChatStream, RunnerError> {
+        self.repair
+            .with_deadline(self.route.provider.complete_stream(req))
+            .await
+    }
+}
+
+pub struct HttpFallbackTier {
+    has_successor: bool,
+    route: Arc<HttpRoute>,
+    context: Arc<HttpFallbackContextBuilder>,
+    repair: Arc<SmetaRepairExecutor>,
+}
+#[async_trait]
+impl LlmProvider for HttpFallbackTier {
+    fn name(&self) -> &'static str {
+        self.route.name
+    }
+    fn display_name(&self) -> &str {
+        self.route.provider.display_name()
+    }
+    fn capabilities(&self) -> LlmCapabilities {
+        self.route.provider.capabilities()
+    }
+    fn default_model(&self) -> &str {
+        self.route.provider.default_model()
+    }
+    fn available_models(&self) -> &[String] {
+        self.route.provider.available_models()
+    }
+    async fn health_check(&self) -> Result<bool, RunnerError> {
+        self.route.provider.health_check().await
+    }
+    async fn complete(&self, request: &ChatRequest) -> Result<ChatResponse, RunnerError> {
+        self.repair.check_request(request)?;
+        let req = self.context.build(
+            &self.repair.job,
+            request,
+            self.default_model(),
+            self.route.max_context_tokens,
+        )?;
+        let first = self.repair.ledger.records().len();
+        let result = self
+            .repair
+            .run(
+                self.name(),
+                Arc::new(HttpPhysicalProvider {
+                    route: self.route.clone(),
+                    repair: self.repair.clone(),
+                }),
+                true,
+                &req,
+            )
+            .await;
+        if let Some(db) = &self.repair.database {
+            let retry = self.has_successor
+                && result.as_ref().is_err_and(|e| e.kind.is_provider_fault())
+                && self.repair.abort.check().is_ok();
+            db.finish_route(
+                &self.repair.ledger.records()[first..],
+                &result,
+                retry,
+                self.repair.abort.status().as_ref(),
+            )
+            .await
+            .map_err(|e| self.repair.abort.record(e))?;
+        }
+        result
+    }
+    async fn complete_stream(&self, request: &ChatRequest) -> Result<ChatStream, RunnerError> {
+        self.repair.check_request(request)?;
+        if self.repair.validator.is_some() {
+            return Err(self.repair.abort.record(DomainError::PolicyDenied(
+                "validated jobs cannot stream".into(),
+            )));
+        }
+        let mut req = self.context.build(
+            &self.repair.job,
+            request,
+            self.default_model(),
+            self.route.max_context_tokens,
+        )?;
+        let (price, prompt, _) = self.repair.paid_bound(&mut req, self.default_model())?;
+        let start = Instant::now();
+        let rec = PhysicalCallRecord {
+            call_index: 0,
+            route_name: self.name(),
+            model: self.default_model().into(),
+            usage: None,
+            metrics: None,
+            cost_usd: Decimal::ZERO,
+            succeeded: false,
+            duration_ms: 0,
+        };
+        if let Some(db) = &self.repair.database {
+            db.begin_http(self.name(), self.default_model())
+                .await
+                .map_err(|e| self.repair.abort.record(e))?;
+            db.dispatch()
+                .await
+                .map_err(|e| self.repair.abort.record(e))?;
+        }
+        match self
+            .repair
+            .with_deadline(self.route.provider.complete_stream(&req))
+            .await
+        {
+            Ok(stream) => Ok(Box::pin(MeteredChatStream {
+                stream,
+                pending: None,
+                terminal: None,
+                repair: self.repair.clone(),
+                rec: Some(rec),
+                price,
+                prompt,
+                deadline: Box::pin(tokio::time::sleep(self.repair.remaining())),
+                runtime: tokio::runtime::Handle::current(),
+                bytes: 0,
+                start,
+            })),
+            Err(e) => {
+                let rec = PhysicalCallRecord {
+                    duration_ms: start.elapsed().as_millis() as u64,
+                    ..rec
+                };
+                self.repair.ledger.push(rec.clone());
+                let result = Err(e);
+                if let Some(db) = &self.repair.database {
+                    let retry = self.has_successor
+                        && result
+                            .as_ref()
+                            .is_err_and(|e: &RunnerError| e.kind.is_provider_fault())
+                        && self.repair.abort.check().is_ok();
+                    db.finish_route(&[rec], &result, retry, self.repair.abort.status().as_ref())
+                        .await
+                        .map_err(|e| self.repair.abort.record(e))?;
+                }
+                result.map(|_| Box::pin(futures::stream::empty()) as ChatStream)
+            }
+        }
+    }
+}
+struct MeteredChatStream {
+    deadline: Pin<Box<tokio::time::Sleep>>,
+    runtime: tokio::runtime::Handle,
+    pending: Option<futures::future::BoxFuture<'static, Result<(), RunnerError>>>,
+    terminal: Option<Result<StreamChunk, RunnerError>>,
+    stream: ChatStream,
+    repair: Arc<SmetaRepairExecutor>,
+    rec: Option<PhysicalCallRecord>,
+    price: HttpPricing,
+    prompt: u32,
+    bytes: u32,
+    start: Instant,
+}
+impl MeteredChatStream {
+    fn finish(&mut self, succeeded: bool) {
+        if let Some(mut rec) = self.rec.take() {
+            let out = self.bytes.div_ceil(2);
+            let usage = TokenUsage::new(self.prompt, out, self.prompt.saturating_add(out));
+            rec.cost_usd = cost(&usage, &self.price);
+            rec.usage = Some(usage);
+            rec.succeeded = succeeded;
+            rec.duration_ms = self.start.elapsed().as_millis() as u64;
+            self.repair.ledger.push(rec.clone());
+            if let Some(db) = self.repair.database.clone() {
+                let repair = self.repair.clone();
+                self.pending = Some(Box::pin(async move {
+                    db.finish(
+                        &rec,
+                        if succeeded {
+                            AttemptResult::Completed
+                        } else {
+                            AttemptResult::UnknownOutcome
+                        },
+                        Next::Terminal,
+                        None,
+                    )
+                    .await
+                    .map_err(|e| repair.abort.record(e))
+                }));
+            }
+        }
+    }
+}
+impl Stream for MeteredChatStream {
+    type Item = Result<StreamChunk, RunnerError>;
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        if self.rec.is_some() {
+            let polled = if self.deadline.as_mut().poll(cx).is_ready() {
+                Poll::Ready(Some(Err(self.repair.deadline_error())))
+            } else {
+                self.stream.as_mut().poll_next(cx)
+            };
+            match polled {
+                Poll::Ready(Some(Ok(c))) => {
+                    self.bytes = self
+                        .bytes
+                        .saturating_add(c.delta.len().try_into().unwrap_or(u32::MAX));
+                    if !c.is_final {
+                        return Poll::Ready(Some(Ok(c)));
+                    }
+                    self.terminal = Some(Ok(c));
+                    self.finish(true);
+                }
+                Poll::Ready(Some(Err(e))) => {
+                    self.terminal = Some(Err(e));
+                    self.finish(false);
+                }
+                Poll::Ready(None) => self.finish(false),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+        if let Some(pending) = self.pending.as_mut() {
+            let result = std::task::ready!(pending.as_mut().poll(cx));
+            self.pending = None;
+            if let Err(e) = result {
+                self.terminal = None;
+                return Poll::Ready(Some(Err(e)));
+            }
+        }
+        Poll::Ready(self.terminal.take())
+    }
+}
+impl Drop for MeteredChatStream {
+    fn drop(&mut self) {
+        self.finish(false);
+        if let Some(write) = self.pending.take() {
+            self.runtime.spawn(write);
+        }
+    }
+}
+
+pub struct Orchestrator {
+    operation: Arc<tokio::sync::Mutex<()>>,
+    chain: FallbackProvider,
+    repair: Arc<SmetaRepairExecutor>,
+}
+impl Orchestrator {
+    pub fn new(
+        repair: Arc<SmetaRepairExecutor>,
+        cli: Option<crate::pool_tier::PoolTierProvider>,
+        routes: &[Arc<HttpRoute>],
+        context: Arc<HttpFallbackContextBuilder>,
+    ) -> Result<Self, RunnerError> {
+        let mut tiers: Vec<Box<dyn LlmProvider>> = Vec::new();
+        HttpRoute::validate_names(routes.iter().map(|r| r.name))?;
+        let allowed_routes: Vec<_> = routes
+            .iter()
+            .filter(|r| {
+                allowed(&repair.job)
+                    && r.allow_egress
+                    && repair
+                        .job
+                        .routing_policy
+                        .explicit_model
+                        .as_deref()
+                        .is_none_or(|m| m == r.provider.default_model())
+            })
+            .collect();
+        if let Some(mut cli) = cli {
+            cli.has_http = !allowed_routes.is_empty();
+            if !Arc::ptr_eq(&repair, &cli.repair) {
+                return Err(RunnerError::config(
+                    "CLI tier belongs to another job executor",
+                ));
+            }
+            tiers.push(Box::new(cli));
+        }
+        for (idx, route) in allowed_routes.iter().copied().enumerate() {
+            tiers.push(Box::new(HttpFallbackTier {
+                has_successor: idx + 1 < allowed_routes.len(),
+                route: route.clone(),
+                context: context.clone(),
+                repair: repair.clone(),
+            }));
+        }
+
+        Ok(Self {
+            operation: Arc::default(),
+            chain: FallbackProvider::new(tiers)?
+                .with_fallthrough(ResponsePolicy::strict())
+                .with_cooldowns(QuotaCooldowns::default()),
+            repair,
+        })
+    }
+    pub fn cooldowns(&self) -> &QuotaCooldowns {
+        self.chain.cooldowns()
+    }
+    pub async fn execute(&self, request: &ChatRequest) -> Result<ChatResponse, DomainError> {
+        let _operation = self.operation.lock().await;
+        match self.chain.complete(request).await {
+            Ok(response) => Ok(response),
+            Err(error) => Err(self.domain(error).await),
+        }
+    }
+    pub async fn stream(&self, request: &ChatRequest) -> Result<ChatStream, DomainError> {
+        // Hold the job budget and journal exclusively until consumption or drop.
+        let operation = self.operation.clone().lock_owned().await;
+        let stream = match self.chain.complete_stream(request).await {
+            Ok(stream) => stream,
+            Err(error) => return Err(self.domain(error).await),
+        };
+        Ok(Box::pin(futures::stream::unfold(
+            (stream, operation),
+            |(mut stream, guard)| async move {
+                use futures::StreamExt;
+                let item = stream.next().await?;
+                Some((item, (stream, guard)))
+            },
+        )))
+    }
+    async fn domain(&self, e: RunnerError) -> DomainError {
+        let error = self.repair.abort.take().unwrap_or_else(|| match e.kind {
+            ErrorKind::RateLimit => DomainError::QuotaExhausted {
+                scope_id: e.message,
+                retry_after_secs: None,
+            },
+            ErrorKind::AuthFailure => DomainError::AuthRequired,
+            ErrorKind::ContextLength | ErrorKind::InvalidRequest => {
+                DomainError::InvalidRequest(e.message)
+            }
+            ErrorKind::ModelUnavailable => DomainError::NoEligibleRoute(e.message),
+            _ => DomainError::Internal(e.to_string()),
+        });
+        if let Some(db) = &self.repair.database
+            && let Err(storage) = db.finish_between_routes(&error).await
+        {
+            return storage;
+        }
+        error
+    }
+}

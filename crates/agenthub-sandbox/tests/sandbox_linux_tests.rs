@@ -346,6 +346,8 @@ else:
             json_schema: None,
             files_to_stage: Default::default(),
             cli_args: vec![mode.into(), BOOTSTRAP_PROMPT.into()],
+            warm_args: None,
+            codex_warm_thread_params: None,
             cli_env: Default::default(),
             effective_preset_hash: String::new(),
             tool_policy_hash: String::new(),

@@ -151,19 +151,55 @@ pub struct ProbeSnapshot<'a> {
 }
 
 pub async fn apply_probe_snapshot(pool: &PgPool, p: &ProbeSnapshot<'_>) -> Result<bool, DbError> {
+    let mut tx = begin(pool).await?;
+    let changed = apply_snapshot(&mut tx, p, Some(p.quota_scope_id), Some(p.is_allowed)).await?;
+    tx.commit().await?;
+    Ok(changed)
+}
+
+/// Store a native probe atomically under its live profile fence. Keep a known scope
+/// and allowance when the provider has not supplied a replacement.
+pub async fn apply_leased_probe(
+    pool: &PgPool,
+    lease: &crate::lease::ProfileLease,
+    snapshots: &[ProbeSnapshot<'_>],
+    allowed: Option<bool>,
+) -> Result<(), DbError> {
+    let mut tx = begin(pool).await?;
+    let live=sqlx::query_scalar::<_,bool>("SELECT lease_purpose='probe' AND clock_timestamp()<expires_at FROM account_leases
+        WHERE id=$1 AND owner_instance=$2 AND generation=$3 AND state='ACTIVE' AND account_id=$4 FOR UPDATE")
+        .bind(lease.fence.lease_id.0).bind(&lease.fence.owner_instance).bind(lease.fence.generation).bind(lease.account_id.0)
+        .fetch_optional(&mut *tx).await?;
+    if live != Some(true) {
+        return Err(DbError::LeaseLost);
+    }
+    for p in snapshots {
+        if p.account_id != lease.account_id {
+            return Err(DbError::LeaseLost);
+        }
+        apply_snapshot(&mut tx, p, None, allowed).await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+async fn apply_snapshot(
+    tx: &mut Tx<'_>,
+    p: &ProbeSnapshot<'_>,
+    scope: Option<&str>,
+    allowed: Option<bool>,
+) -> Result<bool, DbError> {
     if !matches!(p.window_seconds, FIVE_HOURS | SEVEN_DAYS) {
         return Err(DbError::Invalid("window_seconds"));
     }
-    let mut tx = begin(pool).await?;
     // Take the FK lock before inserting a missing window. Dispatchers take
     // the account lock before waiting for the same unique index entry.
     sqlx::query("SELECT id FROM cli_accounts WHERE id=$1 FOR KEY SHARE")
         .bind(p.account_id.0)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut **tx)
         .await?
         .ok_or(DbError::NotFound)?;
     ensure_window(
-        &mut tx,
+        tx,
         p.account_id.0,
         p.model_group,
         p.window_seconds,
@@ -172,11 +208,11 @@ pub async fn apply_probe_snapshot(pool: &PgPool, p: &ProbeSnapshot<'_>) -> Resul
     )
     .await?;
     sqlx::query("SELECT 1 FROM account_quota_windows WHERE account_id=$1 AND model_group=$2 AND window_seconds=$3 FOR UPDATE")
-        .bind(p.account_id.0).bind(p.model_group).bind(p.window_seconds).execute(&mut *tx).await?;
-    let sql = "UPDATE account_quota_windows SET quota_scope_id=$4, window_state=$5,
+        .bind(p.account_id.0).bind(p.model_group).bind(p.window_seconds).execute(&mut **tx).await?;
+    let sql = "UPDATE account_quota_windows SET quota_scope_id=COALESCE($4,quota_scope_id), window_state=$5,
         provider_reported_used=$6, last_probed_at=$7, window_generation=window_generation+
         CASE WHEN $8::timestamptz IS NOT NULL AND (resets_at IS NULL OR $8>resets_at) THEN 1 ELSE 0 END,
-        resets_at=$8,is_allowed=$9,updated_at=clock_timestamp(),estimated_delta=(SELECT COALESCE(SUM(
+        resets_at=$8,is_allowed=COALESCE($9,is_allowed),updated_at=clock_timestamp(),estimated_delta=(SELECT COALESCE(SUM(
         CASE WHEN $3=18000 THEN estimated_5h_delta ELSE estimated_7d_delta END),0) FROM attempt_usage_log
         WHERE account_id=$1 AND model_group=$2 AND created_at>$7)
         WHERE account_id=$1 AND model_group=$2 AND window_seconds=$3 AND (last_probed_at IS NULL OR $7>last_probed_at)";
@@ -184,16 +220,15 @@ pub async fn apply_probe_snapshot(pool: &PgPool, p: &ProbeSnapshot<'_>) -> Resul
         .bind(p.account_id.0)
         .bind(p.model_group)
         .bind(p.window_seconds)
-        .bind(p.quota_scope_id)
+        .bind(scope)
         .bind(p.window_state)
         .bind(p.reported_used)
         .bind(p.probed_at)
         .bind(p.resets_at)
-        .bind(p.is_allowed)
-        .execute(&mut *tx)
+        .bind(allowed)
+        .execute(&mut **tx)
         .await?
         .rows_affected();
-    tx.commit().await?;
     Ok(changed == 1)
 }
 

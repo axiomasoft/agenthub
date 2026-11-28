@@ -1,0 +1,485 @@
+mod support;
+use agenthub_core::{
+    config::HttpPricing,
+    errors::{DomainError, TimeoutStage},
+    models::ProviderKind,
+    pamws::{AccountCandidate, QuotaWindowState},
+};
+use agenthub_runners::{
+    http_context::HttpFallbackContextBuilder,
+    orchestrator::{HttpRoute, Orchestrator},
+    repair::SmetaRepairExecutor,
+};
+use agenthub_runners::{
+    journal::JobDatabase,
+    pool_tier::{CliRoute, PoolTierProvider},
+};
+use async_trait::async_trait;
+use embacle::types::*;
+use futures::StreamExt;
+use rust_decimal::Decimal;
+use std::{
+    collections::VecDeque,
+    sync::{Arc, Mutex},
+};
+use support::{Harness, StubResponseValidator, TestResult};
+use tokio_util::sync::CancellationToken;
+
+#[derive(Clone, Copy)]
+enum Reply {
+    Text(&'static str),
+    Quota,
+    MissingUsage,
+    UnpricedModel,
+    PendingStream,
+}
+struct Transport {
+    model: &'static str,
+    replies: Mutex<VecDeque<Reply>>,
+    requests: Mutex<Vec<ChatRequest>>,
+}
+impl Transport {
+    fn new(model: &'static str, replies: impl IntoIterator<Item = Reply>) -> Arc<Self> {
+        Arc::new(Self {
+            model,
+            replies: Mutex::new(replies.into_iter().collect()),
+            requests: Mutex::default(),
+        })
+    }
+    fn calls(&self) -> Vec<ChatRequest> {
+        self.requests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+    fn route(self: &Arc<Self>, name: &'static str) -> Arc<HttpRoute> {
+        Arc::new(HttpRoute::new(name, self.clone(), 65536, true))
+    }
+}
+#[async_trait]
+impl LlmProvider for Transport {
+    fn name(&self) -> &'static str {
+        "local"
+    }
+    fn display_name(&self) -> &str {
+        "test transport"
+    }
+    fn default_model(&self) -> &str {
+        self.model
+    }
+    fn available_models(&self) -> &[String] {
+        &[]
+    }
+    fn capabilities(&self) -> LlmCapabilities {
+        LlmCapabilities::STREAMING
+            | LlmCapabilities::SYSTEM_MESSAGES
+            | LlmCapabilities::RESPONSE_FORMAT
+    }
+    async fn health_check(&self) -> Result<bool, RunnerError> {
+        Ok(true)
+    }
+    async fn complete(&self, req: &ChatRequest) -> Result<ChatResponse, RunnerError> {
+        self.requests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(req.clone());
+        let reply = self
+            .replies
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop_front()
+            .ok_or_else(|| RunnerError::internal("unexpected call"))?;
+        if matches!(reply, Reply::Quota) {
+            return Err(RunnerError::rate_limit(self.model, "429"));
+        }
+        let text = if let Reply::Text(s) = reply {
+            s
+        } else {
+            "valid"
+        };
+        Ok(ChatResponse {
+            content: text.into(),
+            model: if matches!(reply, Reply::UnpricedModel) {
+                "unknown"
+            } else {
+                self.model
+            }
+            .into(),
+            usage: (!matches!(reply, Reply::MissingUsage)).then(|| TokenUsage::new(50, 10, 60)),
+            finish_reason: Some("stop".into()),
+            warnings: None,
+            tool_calls: None,
+            replay_blocks: None,
+        })
+    }
+    async fn complete_stream(&self, req: &ChatRequest) -> Result<ChatStream, RunnerError> {
+        self.requests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(req.clone());
+        if matches!(
+            self.replies
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pop_front(),
+            Some(Reply::PendingStream)
+        ) {
+            return std::future::pending().await;
+        }
+        Ok(Box::pin(futures::stream::iter([false, true].map(
+            |is_final| {
+                Ok(StreamChunk {
+                    delta: "data".into(),
+                    is_final,
+                    finish_reason: None,
+                })
+            },
+        ))))
+    }
+}
+fn executor(h: &Harness, models: &[&str], validated: bool) -> Arc<SmetaRepairExecutor> {
+    let mut job = (*h.req.job_ctx).clone();
+    if !validated {
+        job.enable_smeta_validator = false;
+        job.schema_path = None;
+    }
+    Arc::new(SmetaRepairExecutor::new(
+        Arc::new(job),
+        validated.then(|| Arc::new(StubResponseValidator) as Arc<_>),
+        models
+            .iter()
+            .map(|m| {
+                (
+                    m.to_string(),
+                    HttpPricing {
+                        input_per_million_usd: Decimal::ONE,
+                        cached_input_per_million_usd: Decimal::ONE,
+                        output_per_million_usd: Decimal::ONE,
+                    },
+                )
+            })
+            .collect(),
+    ))
+}
+fn chain(exec: &Arc<SmetaRepairExecutor>, routes: &[Arc<HttpRoute>]) -> TestResult<Orchestrator> {
+    Ok(Orchestrator::new(
+        exec.clone(),
+        None,
+        routes,
+        Arc::new(HttpFallbackContextBuilder {
+            compiled_system_prompt: "stable system prefix".into(),
+        }),
+    )?)
+}
+fn request() -> ChatRequest {
+    ChatRequest::new(vec![ChatMessage::user("audit")])
+}
+
+#[tokio::test]
+async fn independent_http_cooldowns_and_repair() -> TestResult {
+    for first_quota in [false, true] {
+        let h = Harness::new(ProviderKind::Codex, "success")?;
+        let exec = executor(&h, &["deepseek", "openrouter"], true);
+        let sequence = if first_quota {
+            vec![Reply::Quota]
+        } else {
+            vec![Reply::Text("broken"), Reply::Text("valid")]
+        };
+        let a = Transport::new("deepseek", sequence);
+        let b = Transport::new("openrouter", [Reply::Text("broken"), Reply::Text("valid")]);
+        let run = chain(
+            &exec,
+            &[a.route("fallback_deepseek"), b.route("fallback_openrouter")],
+        )?;
+        assert_eq!(run.execute(&request()).await?.content, "valid");
+        assert_eq!(run.cooldowns().is_cooling("fallback_deepseek"), first_quota);
+        assert!(!run.cooldowns().is_cooling("fallback_openrouter"));
+        let records = exec.ledger.records();
+        assert_eq!(records.len(), if first_quota { 3 } else { 2 });
+        assert!(
+            records
+                .iter()
+                .all(|r| r.metrics.as_ref().is_some_and(|m| m.call_count == 1))
+        );
+        if first_quota {
+            assert_eq!(records[0].metrics.as_ref().map(|m| m.errors_count), Some(1));
+        }
+        let calls = if first_quota { b.calls() } else { a.calls() };
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].messages[0].content, "stable system prefix");
+        assert!(
+            calls[0]
+                .messages
+                .iter()
+                .any(|m| m.content.contains("ЛСР!H15"))
+        );
+        assert!(matches!(
+            calls[0].response_format,
+            Some(ResponseFormat::JsonSchema { .. })
+        ));
+        assert!(calls[0].max_tokens.is_some());
+        assert!(
+            calls[1]
+                .messages
+                .last()
+                .is_some_and(|m| m.content.contains("/summary/recalculated_subtotal"))
+        );
+        assert!(exec.ledger.spent() > Decimal::ZERO);
+    }
+    Ok(())
+}
+#[tokio::test]
+async fn any_repair_failure_stays_on_its_route() -> TestResult {
+    let h = Harness::new(ProviderKind::Agy, "success")?;
+    for reply in [
+        Reply::Quota,
+        Reply::Text("still broken"),
+        Reply::UnpricedModel,
+        Reply::MissingUsage,
+    ] {
+        let exec = executor(&h, &["a", "b"], true);
+        let a = Transport::new("a", [Reply::Text("broken"), reply]);
+        let b = Transport::new("b", [Reply::Text("valid")]);
+        let run = chain(
+            &exec,
+            &[a.route("fallback_deepseek"), b.route("fallback_openrouter")],
+        )?;
+        let error = run
+            .execute(&request())
+            .await
+            .err()
+            .ok_or("expected failure")?;
+        match reply {
+            Reply::Quota => assert!(matches!(error, DomainError::RepairRouteFault(_))),
+            Reply::Text(_) => assert!(matches!(error, DomainError::ValidationFailed { .. })),
+            _ => assert!(matches!(error, DomainError::PolicyDenied(_))),
+        }
+        let records = exec.ledger.records();
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[1].call_index, 1);
+        assert!(b.calls().is_empty());
+        assert!(!run.cooldowns().is_cooling("fallback_deepseek"));
+    }
+    Ok(())
+}
+#[tokio::test]
+async fn price_and_context_rejected_before_dispatch() -> TestResult {
+    let h = Harness::new(ProviderKind::Agy, "success")?;
+    let exec = executor(&h, &[], true);
+    let a = Transport::new("unpriced", []);
+    assert!(matches!(
+        chain(&exec, &[a.route("paid")])?.execute(&request()).await,
+        Err(DomainError::PolicyDenied(_))
+    ));
+    let route = Arc::new(HttpRoute::new("small_context", a.clone(), 10, true));
+    assert!(matches!(
+        chain(&exec, &[route])?.execute(&request()).await,
+        Err(DomainError::InvalidRequest(_))
+    ));
+    assert!(exec.ledger.records().is_empty());
+    assert!(a.calls().is_empty());
+    Ok(())
+}
+#[tokio::test]
+async fn stream_accounts_for_consumption_drop_and_policy() -> TestResult {
+    let h = Harness::new(ProviderKind::Agy, "success")?;
+    let a = Transport::new("paid", []);
+    let validated = executor(&h, &["paid"], true);
+    assert!(matches!(
+        chain(&validated, &[a.route("paid")])?
+            .stream(&request())
+            .await,
+        Err(DomainError::PolicyDenied(_))
+    ));
+    for consume in [false, true] {
+        let exec = executor(&h, &["paid"], false);
+        let run = chain(&exec, &[a.route("paid")])?;
+        let mut stream = run.stream(&request()).await?;
+        assert!(stream.next().await.transpose()?.is_some());
+        if consume {
+            assert!(stream.next().await.transpose()?.is_some_and(|c| c.is_final));
+            assert!(stream.next().await.is_none());
+        }
+        drop(stream);
+        let records = exec.ledger.records();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].succeeded, consume);
+        assert!(records[0].cost_usd > Decimal::ZERO);
+    }
+    Ok(())
+}
+
+fn cli_route(h: &Harness) -> Arc<CliRoute> {
+    Arc::new(CliRoute {
+        name: "agy",
+        account: h.req.account.clone(),
+        candidate: AccountCandidate {
+            account_id: h.req.account.account_id,
+            is_active: true,
+            is_allowed: true,
+            cooldown_until: None,
+            has_free_slot: true,
+            owns_warm_lease_for_job: false,
+            window_5h: QuotaWindowState::Unknown,
+            window_7d: QuotaWindowState::Unknown,
+            last_dispatched_at: None,
+        },
+        model_group: "gemini".into(),
+        quota_scope_id: h.req.quota_scope_id.clone(),
+        preset: h.req.compiled_preset.clone(),
+        sandbox: h.sandbox.clone(),
+        warm: false,
+    })
+}
+
+#[tokio::test]
+async fn storage_and_lease_loss_never_dispatch_paid_http() -> TestResult {
+    let h = Harness::new(ProviderKind::Agy, "success")?;
+    let transport = Transport::new("paid", []);
+    let base = executor(&h, &["paid"], true);
+    let pool =
+        sqlx::postgres::PgPoolOptions::new().connect_lazy("postgres://localhost/nonexistent")?;
+    pool.close().await;
+    let db = Arc::new(JobDatabase::new(
+        pool,
+        base.job.clone(),
+        "node".into(),
+        "owner".into(),
+        0,
+        1,
+        h.root.path().into(),
+    ));
+    let exec = Arc::new(
+        SmetaRepairExecutor::new(
+            base.job.clone(),
+            base.validator.clone(),
+            base.pricing.clone(),
+        )
+        .with_database(db)?,
+    );
+    let cli = cli_route(&h);
+    let pool = PoolTierProvider::new(
+        exec.clone(),
+        vec![cli],
+        Default::default(),
+        30,
+        CancellationToken::new(),
+    )?;
+    let run = Orchestrator::new(
+        exec.clone(),
+        Some(pool),
+        &[transport.route("paid")],
+        Arc::new(HttpFallbackContextBuilder {
+            compiled_system_prompt: "audit".into(),
+        }),
+    )?;
+    assert!(matches!(
+        run.execute(&request()).await,
+        Err(DomainError::StorageFault(_))
+    ));
+    let _ = exec.abort.record(DomainError::LeaseLost);
+    assert!(matches!(
+        run.execute(&request()).await,
+        Err(DomainError::LeaseLost)
+    ));
+    assert!(transport.calls().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn gated_http_is_never_constructed_for_ineligible_jobs() -> TestResult {
+    let h = Harness::new(ProviderKind::Agy, "success")?;
+    let a = Transport::new("paid", []);
+    for reason in 0..6 {
+        let mut exec = executor(&h, &["paid"], true);
+        let e = Arc::get_mut(&mut exec).ok_or("executor shared")?;
+        let job = Arc::make_mut(&mut e.job);
+        match reason {
+            0 => job.allow_external_egress = false,
+            1 => job.routing_policy.allow_paid_fallback = false,
+            2 => job.routing_policy.requires_raw_pdf_vision = true,
+            3 => job.routing_policy.requires_local_tools = true,
+            4 => job.routing_policy.allowed_providers = vec![ProviderKind::Agy],
+            _ => job.routing_policy.explicit_model = Some("different".into()),
+        };
+        assert!(chain(&exec, &[a.route("paid")]).is_err());
+    }
+    assert!(a.calls().is_empty());
+    Ok(())
+}
+
+#[test]
+fn local_http_route_is_reserved_at_both_entry_points() -> TestResult {
+    let config = agenthub_core::config::HttpFallbackConfig {
+        route_name: "local".into(),
+        display_name: "custom".into(),
+        base_url: "http://localhost".into(),
+        default_model: "paid".into(),
+        secret_ref: "test".into(),
+        timeout_secs: 1,
+        max_context_tokens: 65536,
+        allow_external_data_egress: true,
+    };
+    assert!(
+        matches!(HttpRoute::configured(&[config], |_| panic!("route validation must precede secret lookup")), Err(e) if e.kind == ErrorKind::Config)
+    );
+    let h = Harness::new(ProviderKind::Agy, "success")?;
+    let exec = executor(&h, &["paid"], false);
+    let transport = Transport::new("paid", []);
+    assert!(chain(&exec, &[transport.route("local")]).is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn invalid_returned_model_price_uses_requested_price_and_stops_fallback() -> TestResult {
+    let h = Harness::new(ProviderKind::Agy, "success")?;
+    for component in 0..3 {
+        let mut exec = executor(&h, &["requested", "unknown"], false);
+        let price = Arc::get_mut(&mut exec)
+            .ok_or("executor shared")?
+            .pricing
+            .get_mut("unknown")
+            .ok_or("missing test model")?;
+        match component {
+            0 => price.input_per_million_usd = Decimal::NEGATIVE_ONE,
+            1 => price.cached_input_per_million_usd = Decimal::NEGATIVE_ONE,
+            _ => price.output_per_million_usd = Decimal::NEGATIVE_ONE,
+        }
+        let first = Transport::new("requested", [Reply::UnpricedModel]);
+        let next = Transport::new("requested", [Reply::Text("valid")]);
+        assert!(
+            matches!(chain(&exec, &[first.route("first"), next.route("next")])?.execute(&request()).await,
+            Err(DomainError::PolicyDenied(message)) if message.contains("unknown"))
+        );
+        assert!(next.calls().is_empty());
+        let records = exec.ledger.records();
+        assert_eq!(records.len(), 1);
+        assert!(!records[0].succeeded);
+        assert_eq!(records[0].cost_usd, Decimal::new(60, 6));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn stream_open_deadline_stops_before_successor() -> TestResult {
+    let h = Harness::new(ProviderKind::Agy, "success")?;
+    let mut exec = executor(&h, &["paid"], false);
+    Arc::make_mut(&mut Arc::get_mut(&mut exec).ok_or("executor shared")?.job).deadline_at =
+        chrono::Utc::now() + chrono::Duration::milliseconds(200);
+    let first = Transport::new("paid", [Reply::PendingStream]);
+    let next = Transport::new("paid", []);
+    let run = chain(&exec, &[first.route("first"), next.route("next")])?;
+    assert!(matches!(
+        run.stream(&request()).await,
+        Err(DomainError::Timeout {
+            stage: TimeoutStage::JobDeadline
+        })
+    ));
+    assert_eq!(first.calls().len(), 1);
+    assert!(next.calls().is_empty());
+    assert_eq!(exec.ledger.records().len(), 1);
+    Ok(())
+}
+
+#[path = "support/postgres.rs"]
+mod postgres;

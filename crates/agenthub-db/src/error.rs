@@ -11,6 +11,10 @@ pub enum DbError {
     LeaseConflict,
     #[error("ownership lost or job unavailable")]
     LeaseLost,
+    #[error("background quota probe is not due")]
+    ProbeNotDue,
+    #[error("job cancelled")]
+    Cancelled,
     #[error("job deadline exceeded")]
     DeadlineExceeded,
     #[error("account policy denied the route: {0:?}")]

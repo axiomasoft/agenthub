@@ -1,0 +1,357 @@
+use agenthub_core::{
+    config::HttpPricing,
+    errors::{DomainError, TimeoutStage, ValidationDiagnostic},
+    models::JobContext,
+    validation::ResponseValidator,
+};
+use chrono::Utc;
+use embacle::{
+    metrics::{MetricsProvider, MetricsReport},
+    types::{
+        ChatMessage, ChatRequest, ChatResponse, LlmProvider, ResponseFormat, RunnerError,
+        TokenUsage,
+    },
+};
+use rust_decimal::Decimal;
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+    time::Instant,
+};
+
+#[derive(Default)]
+pub struct JobAbortLatch(Mutex<Option<DomainError>>);
+impl JobAbortLatch {
+    pub fn record(&self, error: DomainError) -> RunnerError {
+        let mut lock = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        RunnerError::invalid_request(lock.get_or_insert(error).to_string())
+    }
+    pub fn check(&self) -> Result<(), RunnerError> {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map_or(Ok(()), |e| Err(RunnerError::invalid_request(e.to_string())))
+    }
+    pub(crate) fn status(&self) -> Option<DomainError> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+    pub fn take(&self) -> Option<DomainError> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+}
+#[derive(Debug, Clone)]
+pub struct PhysicalCallRecord {
+    pub call_index: u8,
+    pub route_name: &'static str,
+    pub model: String,
+    pub usage: Option<TokenUsage>,
+    pub metrics: Option<MetricsReport>,
+    pub cost_usd: Decimal,
+    pub succeeded: bool,
+    pub duration_ms: u64,
+}
+#[derive(Default)]
+pub struct JobLedger(Mutex<Vec<PhysicalCallRecord>>);
+impl JobLedger {
+    pub fn records(&self) -> Vec<PhysicalCallRecord> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+    pub fn spent(&self) -> Decimal {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|rec| rec.cost_usd)
+            .sum()
+    }
+    pub(crate) fn push(&self, r: PhysicalCallRecord) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).push(r);
+    }
+}
+pub(crate) fn cost(usage: &TokenUsage, price: &HttpPricing) -> Decimal {
+    let cached = usage.cached_read_tokens.unwrap_or(0);
+    (Decimal::from(usage.prompt_tokens.saturating_sub(cached)) * price.input_per_million_usd
+        + Decimal::from(cached) * price.cached_input_per_million_usd
+        + (Decimal::from(usage.completion_tokens)
+            + Decimal::from(usage.reasoning_tokens.unwrap_or(0)))
+            * price.output_per_million_usd)
+        / Decimal::from(1_000_000)
+}
+
+pub struct SmetaRepairExecutor {
+    pub job: Arc<JobContext>,
+    pub(crate) database: Option<Arc<crate::journal::JobDatabase>>,
+    pub validator: Option<Arc<dyn ResponseValidator>>,
+    pub pricing: HashMap<String, HttpPricing>,
+    pub abort: JobAbortLatch,
+    pub ledger: Arc<JobLedger>,
+}
+
+impl SmetaRepairExecutor {
+    pub fn new(
+        job: Arc<JobContext>,
+        validator: Option<Arc<dyn ResponseValidator>>,
+        pricing: HashMap<String, HttpPricing>,
+    ) -> Self {
+        Self {
+            job,
+            validator,
+            pricing,
+            database: None,
+            abort: JobAbortLatch::default(),
+            ledger: Arc::default(),
+        }
+    }
+    pub fn with_database(
+        mut self,
+        db: Arc<crate::journal::JobDatabase>,
+    ) -> Result<Self, DomainError> {
+        if !Arc::ptr_eq(&db.job, &self.job) {
+            return Err(DomainError::InvalidRequest(
+                "job database context mismatch".into(),
+            ));
+        }
+        self.database = Some(db);
+        Ok(self)
+    }
+    pub(crate) fn remaining(&self) -> std::time::Duration {
+        (self.job.deadline_at - Utc::now())
+            .to_std()
+            .unwrap_or_default()
+    }
+    pub(crate) fn deadline_error(&self) -> RunnerError {
+        self.abort.record(DomainError::Timeout {
+            stage: TimeoutStage::JobDeadline,
+        })
+    }
+    pub(crate) async fn with_deadline<T>(
+        &self,
+        f: impl Future<Output = Result<T, RunnerError>>,
+    ) -> Result<T, RunnerError> {
+        tokio::time::timeout(self.remaining(), f)
+            .await
+            .map_err(|_| self.deadline_error())?
+    }
+    pub(crate) fn check(&self) -> Result<(), RunnerError> {
+        self.abort.check()?;
+        if Utc::now() >= self.job.deadline_at {
+            return Err(self.abort.record(DomainError::Timeout {
+                stage: TimeoutStage::JobDeadline,
+            }));
+        }
+        if (self.job.enable_smeta_validator || self.job.schema_path.is_some())
+            && self.validator.is_none()
+        {
+            return Err(self.abort.record(DomainError::PolicyDenied(
+                "validated job requires a ResponseValidator".into(),
+            )));
+        }
+        Ok(())
+    }
+    pub(crate) fn check_request(&self, request: &ChatRequest) -> Result<(), RunnerError> {
+        self.check()?;
+        if matches!(
+            request.response_format,
+            Some(ResponseFormat::JsonSchema { .. })
+        ) && self.validator.is_none()
+        {
+            return Err(self.abort.record(DomainError::PolicyDenied(
+                "JSON Schema requires a ResponseValidator".into(),
+            )));
+        }
+        Ok(())
+    }
+    fn valid_price(&self, model: &str) -> Option<&HttpPricing> {
+        self.pricing.get(model).filter(|price| {
+            [
+                price.input_per_million_usd,
+                price.cached_input_per_million_usd,
+                price.output_per_million_usd,
+            ]
+            .iter()
+            .all(|v| !v.is_sign_negative())
+        })
+    }
+    pub(crate) fn paid_bound(
+        &self,
+        req: &mut ChatRequest,
+        default_model: &str,
+    ) -> Result<(HttpPricing, u32, Decimal), RunnerError> {
+        let model = req.model.as_deref().unwrap_or(default_model);
+        let price = self.valid_price(model).ok_or_else(|| {
+            self.abort.record(DomainError::PolicyDenied(format!(
+                "missing or invalid http_pricing for {model}"
+            )))
+        })?;
+        let max = *req.max_tokens.get_or_insert(4096);
+        let bytes = serde_json::to_vec(req)
+            .map_err(|e| {
+                self.abort
+                    .record(DomainError::InvalidRequest(e.to_string()))
+            })?
+            .len();
+        let prompt = u32::try_from(
+            bytes
+                .saturating_add(req.messages.len().saturating_mul(16))
+                .saturating_add(256),
+        )
+        .map_err(|_| {
+            self.abort
+                .record(DomainError::PolicyDenied("oversized HTTP request".into()))
+        })?;
+        let upper = (Decimal::from(prompt)
+            * price
+                .input_per_million_usd
+                .max(price.cached_input_per_million_usd)
+            + Decimal::from(max) * price.output_per_million_usd)
+            / Decimal::from(1_000_000);
+        let budget = self
+            .job
+            .max_cost_usd
+            .min(self.job.routing_policy.max_cost_usd);
+        if budget <= Decimal::ZERO || self.ledger.spent() + upper > budget {
+            return Err(self.abort.record(DomainError::QuotaBudgetExceeded(
+                "projected HTTP cost exceeds job budget".into(),
+            )));
+        }
+        Ok((price.clone(), prompt, upper))
+    }
+
+    pub async fn run(
+        &self,
+        route: &'static str,
+        provider: Arc<dyn LlmProvider>,
+        paid: bool,
+        request: &ChatRequest,
+    ) -> Result<ChatResponse, RunnerError> {
+        let mut current = request.clone();
+        for turn in 0..=self.job.max_repair_turns {
+            self.check_request(&current)?;
+            let bound = if paid {
+                Some(self.paid_bound(&mut current, provider.default_model())?)
+            } else {
+                None
+            };
+            if let Some(db) = &self.database {
+                if paid && turn == 0 {
+                    db.begin_http(route, provider.default_model())
+                        .await
+                        .map_err(|e| self.abort.record(e))?;
+                }
+                db.dispatch().await.map_err(|e| self.abort.record(e))?;
+            }
+            let metered = MetricsProvider::new(Box::new(provider.clone()));
+            let start = Instant::now();
+            let response = metered.complete(&current).await;
+            let report = metered.report();
+            let mut call_cost = Decimal::ZERO;
+            let mut policy_error = None;
+            if let (Ok(resp), Some((requested, _, upper))) = (&response, &bound) {
+                match (&resp.usage, self.valid_price(&resp.model)) {
+                    (Some(u), Some(p)) => call_cost = cost(u, p),
+                    (usage, price) => {
+                        call_cost = usage.as_ref().map_or(*upper, |u| cost(u, requested));
+                        policy_error = Some(DomainError::PolicyDenied(if price.is_none() {
+                            format!(
+                                "missing or invalid http_pricing for returned model {}",
+                                resp.model
+                            )
+                        } else {
+                            "paid route omitted usage".into()
+                        }));
+                    }
+                }
+            }
+            let record = PhysicalCallRecord {
+                call_index: turn,
+                route_name: route,
+                model: response
+                    .as_ref()
+                    .map_or_else(|_| provider.default_model().into(), |r| r.model.clone()),
+                usage: response.as_ref().ok().and_then(|r| r.usage.clone()),
+                metrics: report.as_ref().ok().cloned(),
+                cost_usd: call_cost,
+                succeeded: response.is_ok() && policy_error.is_none() && report.is_ok(),
+                duration_ms: start.elapsed().as_millis() as u64,
+            };
+            self.ledger.push(record.clone());
+            report.map_err(|e| self.abort.record(DomainError::StorageFault(e.to_string())))?;
+            if let Some(error) = policy_error {
+                return Err(self.abort.record(error));
+            }
+            let resp = response.map_err(|e| {
+                if turn > 0 {
+                    self.abort
+                        .record(DomainError::RepairRouteFault(format!("{route}: {e}")))
+                } else {
+                    e
+                }
+            })?;
+            self.check()?;
+            if paid
+                && self.ledger.spent()
+                    > self
+                        .job
+                        .max_cost_usd
+                        .min(self.job.routing_policy.max_cost_usd)
+            {
+                return Err(self.abort.record(DomainError::QuotaBudgetExceeded(
+                    "actual cost exceeds job budget".into(),
+                )));
+            }
+            if embacle::fallback::is_empty_completion(&resp) {
+                return Err(self.abort.record(DomainError::UnknownOutcome(
+                    "empty provider response".into(),
+                )));
+            }
+            let Some(val) = &self.validator else {
+                return Ok(resp);
+            };
+            let Err(diagnostics) = val.validate(&resp.content) else {
+                return Ok(resp);
+            };
+            if turn == self.job.max_repair_turns {
+                return Err(self
+                    .abort
+                    .record(DomainError::ValidationFailed { diagnostics }));
+            }
+            if let Some(db) = &self.database {
+                db.finish(
+                    &record,
+                    agenthub_db::lease::AttemptResult::ValidationFailed,
+                    crate::journal::Next::Repair,
+                    None,
+                )
+                .await
+                .map_err(|e| self.abort.record(e))?;
+            }
+            current.messages.push(ChatMessage::assistant(resp.content));
+            current
+                .messages
+                .push(ChatMessage::user(repair_prompt(&diagnostics)));
+        }
+        Err(self
+            .abort
+            .record(DomainError::Internal("invalid repair turn limit".into())))
+    }
+}
+fn repair_prompt(diagnostics: &[ValidationDiagnostic]) -> String {
+    let mut prompt = String::from(
+        "Исправь перечисленные ошибки по исходным данным. Сохрани расхождения источника через source_discrepancy.\n",
+    );
+    for d in diagnostics {
+        use std::fmt::Write;
+        let _ = writeln!(
+            prompt,
+            "[{}] {} ({}): expected={}, actual={} — {}",
+            d.rule,
+            d.json_pointer,
+            d.source_ref.as_deref().unwrap_or("n/a"),
+            d.expected,
+            d.actual,
+            d.message
+        );
+    }
+    prompt
+}

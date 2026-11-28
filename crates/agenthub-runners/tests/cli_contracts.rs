@@ -1,0 +1,485 @@
+mod support;
+use agenthub_core::{errors::TimeoutStage, models::ProviderKind::*, validation::ResponseValidator};
+use agenthub_runners::{
+    agy, claude, codex, invoke_cold, prober, types::CliInvokeError as E,
+    warm_registry::WarmWorkerRegistry,
+};
+use serde_json::{Value, json};
+use std::{fs, time::Duration};
+use support::{Harness, StubResponseValidator, TestResult};
+macro_rules! fixture {
+    ($name:literal) => {
+        include_str!(concat!("../../../plan/examples/fixtures/", $name))
+    };
+}
+
+#[tokio::test]
+async fn cold_cli_contracts() -> TestResult {
+    for provider in [Agy, Codex, Claude, Gemini] {
+        for mode in [
+            "success",
+            "rate_limit",
+            "auth_error",
+            "eof_after_send",
+            "slow_cancel",
+        ] {
+            let h = Harness::new(provider, mode)?;
+            if mode == "slow_cancel" {
+                let token = h.req.cancel_token.clone();
+                let ready = h.root.path().join("pids");
+                tokio::spawn(async move {
+                    while !ready.exists() {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    token.cancel();
+                });
+            }
+            let r = invoke_cold(&h.req, &h.sandbox).await;
+            match mode {
+                "success" => {
+                    let out = r?;
+                    assert!(StubResponseValidator.validate(&out.content).is_ok());
+                    assert!(out.usage.total_tokens > 0);
+                    let args = fs::read_to_string(h.root.path().join("argv"))?;
+                    assert!(
+                        args.contains("/workspace")
+                            && ![
+                                "--dangerously-skip-permissions",
+                                "--ignore-user-config",
+                                "--bare"
+                            ]
+                            .iter()
+                            .any(|v| args.lines().any(|line| line == *v))
+                    );
+                    if provider == Gemini {
+                        assert!(
+                            args.contains("GEMINI_CLI_HOME")
+                                && args.contains("GEMINI_FORCE_FILE_STORAGE")
+                        );
+                    }
+                    assert_eq!(
+                        fs::read_to_string(h.root.path().join("stdin"))?.trim(),
+                        "/dev/null"
+                    );
+                }
+                "rate_limit" => assert!(
+                    matches!(r,Err(E::QuotaRefusal{ref quota_scope_id,..}) if quota_scope_id=="scope-group"),
+                    "{r:?}"
+                ),
+                "auth_error" => assert!(matches!(r, Err(E::AuthExpired(_))), "{r:?}"),
+                "eof_after_send" => assert!(matches!(r, Err(E::UnknownOutcome(_))), "{r:?}"),
+                "slow_cancel" => assert!(matches!(r, Err(E::Cancelled)), "{r:?}"),
+                _ => unreachable!(),
+            }
+        }
+    }
+    for (provider, mode) in [
+        (Agy, "print_timeout"),
+        (Codex, "turn_failed"),
+        (Claude, "permission_denial"),
+    ] {
+        let h = Harness::new(provider, mode)?;
+        let result = invoke_cold(&h.req, &h.sandbox).await;
+        assert!(matches!(
+            (provider, result),
+            (
+                Agy,
+                Err(E::Timeout {
+                    stage: TimeoutStage::IdleNoProgress
+                })
+            ) | (Codex, Err(E::ProcessFault(_)))
+                | (Claude, Err(E::PermissionDenied(_)))
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn recorded_wire_fixtures() -> TestResult {
+    let h = Harness::new(Agy, "success")?;
+    let response = agy::parse(&h.req, &serde_json::from_str(fixture!("agy_success.json"))?)?;
+    assert_eq!(response.usage.reasoning_tokens, Some(640));
+    assert!(matches!(
+        agy::parse(
+            &h.req,
+            &serde_json::from_str(fixture!("agy_print_timeout.json"))?
+        ),
+        Err(E::Timeout { .. })
+    ));
+    let event: Value = serde_json::from_str(
+        fixture!("agy_stream_json.ndjson")
+            .lines()
+            .last()
+            .ok_or("no result")?,
+    )?;
+    assert_eq!(
+        agy::parse(&h.req, &event)?.usage.cached_read_tokens,
+        Some(11200)
+    );
+    assert!(matches!(
+        claude::parse(
+            &h.req,
+            &serde_json::from_str(fixture!("claude_print_permission_denial.json"))?
+        ),
+        Err(E::PermissionDenied(_))
+    ));
+    let out = &h.sandbox.out_dir;
+    let transcript = fixture!("codex_exec_success.jsonl").as_bytes();
+    fs::write(out.join("result.json"), r#"{"ok":true}"#)?;
+    assert_eq!(
+        codex::parse(&h.req, transcript, out, 100)?
+            .usage
+            .cached_read_tokens,
+        Some(7900)
+    );
+    assert!(codex::parse(&h.req, transcript, out, 2).is_err());
+    fs::remove_file(out.join("result.json"))?;
+    std::os::unix::fs::symlink(h.root.path().join("mode"), out.join("result.json"))?;
+    assert!(codex::parse(&h.req, transcript, out, 100).is_err());
+    assert!(matches!(
+        codex::parse(
+            &h.req,
+            fixture!("codex_exec_turn_failed.jsonl").as_bytes(),
+            out,
+            100
+        ),
+        Err(E::QuotaRefusal { .. })
+    ));
+    Ok(())
+}
+#[tokio::test]
+async fn recorded_agy_quota_stderr() -> TestResult {
+    let h = Harness::new(Agy, "success")?;
+    fs::write(
+        h.root.path().join("bundle/cli"),
+        format!(
+            "cat >&2 <<'WIRE'\n{}WIRE\nexit 1\n",
+            fixture!("agy_rate_limit_stderr.txt")
+        ),
+    )?;
+    assert!(matches!(
+        invoke_cold(&h.req, &h.sandbox).await,
+        Err(E::QuotaRefusal {
+            retry_after_secs: Some(900),
+            ..
+        })
+    ));
+    Ok(())
+}
+
+#[test]
+fn codex_result_artifact_obeys_job_or_preset_schema() -> TestResult {
+    let mut h = Harness::new(Codex, "success")?;
+    let out = &h.sandbox.out_dir;
+    let transcript = fixture!("codex_exec_success.jsonl").as_bytes();
+    fs::write(out.join("result.json"), "plain text")?;
+    h.req.compiled_preset.json_schema = None;
+    assert!(codex::parse(&h.req, transcript, out, 100).is_err());
+    std::sync::Arc::make_mut(&mut h.req.job_ctx).schema_path = None;
+    assert_eq!(
+        codex::parse(&h.req, transcript, out, 100)?.content,
+        "plain text"
+    );
+    h.req.compiled_preset.json_schema = Some(json!({"type":"object"}));
+    assert!(codex::parse(&h.req, transcript, out, 100).is_err());
+    Ok(())
+}
+
+#[test]
+fn recorded_codex_app_server_messages_match_pinned_schemas() -> TestResult {
+    let messages = fixture!("codex_app_server_rpc.jsonl")
+        .lines()
+        .map(serde_json::from_str::<Value>)
+        .collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(messages.len(), 5);
+    let mut payloads = Vec::new();
+    for (message, id) in messages
+        .iter()
+        .zip([Some(1), Some(2), Some(3), None, Some(4)])
+    {
+        assert_eq!(message["jsonrpc"], "2.0");
+        payloads.push(if let Some(id) = id {
+            assert_eq!(message["id"], id);
+            message["result"].clone()
+        } else {
+            assert_eq!(message["method"], "turn/completed");
+            message["params"].clone()
+        });
+    }
+    let schema =
+        serde_json::from_str(include_str!("support/codex_app_server_0_172_0.schema.json"))?;
+    jsonschema::validator_for(&schema)?
+        .validate(&Value::Array(payloads))
+        .map_err(|e| e.to_string())?;
+    assert_eq!(
+        messages[1]["result"]["thread"]["id"],
+        messages[3]["params"]["threadId"]
+    );
+    assert_eq!(
+        messages[2]["result"]["turn"]["id"],
+        messages[3]["params"]["turn"]["id"]
+    );
+    Ok(())
+}
+struct HarnessTransport {
+    req: agenthub_runners::types::CliInvokeRequest,
+    sandbox: agenthub_runners::CliSandbox,
+    registry: Option<WarmWorkerRegistry>,
+}
+#[async_trait::async_trait]
+impl embacle::types::LlmProvider for HarnessTransport {
+    fn name(&self) -> &'static str {
+        "warm"
+    }
+    fn display_name(&self) -> &str {
+        self.name()
+    }
+    fn default_model(&self) -> &str {
+        &self.req.compiled_preset.model
+    }
+    fn available_models(&self) -> &[String] {
+        std::slice::from_ref(&self.req.compiled_preset.model)
+    }
+    fn capabilities(&self) -> embacle::types::LlmCapabilities {
+        embacle::types::LlmCapabilities::JSON_MODE
+    }
+    async fn health_check(&self) -> Result<bool, embacle::types::RunnerError> {
+        Ok(true)
+    }
+    async fn complete_stream(
+        &self,
+        _: &embacle::types::ChatRequest,
+    ) -> Result<embacle::types::ChatStream, embacle::types::RunnerError> {
+        Err(embacle::types::RunnerError::config("validated turn"))
+    }
+    async fn complete(
+        &self,
+        chat: &embacle::types::ChatRequest,
+    ) -> Result<embacle::types::ChatResponse, embacle::types::RunnerError> {
+        let mut req = self.req.clone();
+        req.prompt_turn_text = chat
+            .messages
+            .last()
+            .ok_or_else(|| embacle::types::RunnerError::invalid_request("missing prompt"))?
+            .content
+            .clone();
+        match &self.registry {
+            Some(registry) => registry.invoke(&req, &self.sandbox).await,
+            None => invoke_cold(&req, &self.sandbox).await,
+        }
+        .map(Into::into)
+        .map_err(|e| embacle::types::RunnerError::external_service("mock", e.to_string()))
+    }
+}
+#[tokio::test]
+async fn cold_and_warm_repair_contracts() -> TestResult {
+    use agenthub_runners::repair::SmetaRepairExecutor;
+    use embacle::types::{ChatMessage, ChatRequest};
+    use std::sync::Arc;
+    let cold = [Agy, Codex, Claude, Gemini]
+        .into_iter()
+        .flat_map(|p| [(p, "invalid_arithmetic"), (p, "repair_once")]);
+    for (provider, mode) in cold.chain([(Agy, "warm_agy_stream"), (Codex, "warm_codex_app_server")])
+    {
+        let h = Harness::new(provider, mode)?;
+        let registry = mode
+            .starts_with("warm_")
+            .then(|| WarmWorkerRegistry::new(Duration::from_secs(10)));
+        let repair = SmetaRepairExecutor::new(
+            h.req.job_ctx.clone(),
+            Some(Arc::new(StubResponseValidator)),
+            Default::default(),
+        );
+        let pinned = Arc::new(HarnessTransport {
+            req: h.req.clone(),
+            sandbox: h.sandbox.clone(),
+            registry: registry.clone(),
+        });
+        let result = repair
+            .run(
+                "warm",
+                pinned,
+                false,
+                &ChatRequest::new(vec![ChatMessage::user(&h.req.prompt_turn_text)]),
+            )
+            .await;
+        if mode == "invalid_arithmetic" {
+            assert!(result.is_err());
+            assert!(matches!(
+                repair.abort.take(),
+                Some(agenthub_core::errors::DomainError::ValidationFailed { .. })
+            ));
+        } else {
+            assert!(StubResponseValidator.validate(&result?.content).is_ok());
+        }
+        let records = repair.ledger.records();
+        assert_eq!(
+            records.iter().map(|r| r.call_index).collect::<Vec<_>>(),
+            [0, 1]
+        );
+        assert!(records.iter().all(|r| {
+            r.metrics
+                .as_ref()
+                .is_some_and(|report| report.call_count == 1)
+        }));
+        assert_eq!(
+            fs::read_to_string(h.root.path().join("pids"))?
+                .lines()
+                .count(),
+            if registry.is_some() { 1 } else { 2 }
+        );
+        if let Some(registry) = registry {
+            registry.evict_job(h.req.job_ctx.job_id).await?;
+        }
+    }
+    Ok(())
+}
+#[tokio::test]
+async fn codex_interrupt_waits_for_both_messages() -> TestResult {
+    let h = Harness::new(Codex, "warm_codex_app_server")?;
+    fs::write(h.root.path().join("interrupt"), "1")?;
+    // Tee requests to a separate file to observe dispatch without scheduling assumptions.
+    let proxy = h.root.path().join("bundle/cli");
+    fs::rename(&proxy, h.root.path().join("bundle/mock"))?;
+    fs::write(
+        proxy,
+        r#"dir="$(dirname "$0")"; tee "$dir/requests" | bash "$dir/mock" "$@""#,
+    )?;
+    let token = h.req.cancel_token.clone();
+    let path = h.root.path().join("bundle/requests");
+    tokio::spawn(async move {
+        while !fs::read_to_string(&path)
+            .unwrap_or_default()
+            .contains("turn/start")
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        token.cancel();
+    });
+    let result = WarmWorkerRegistry::new(Duration::from_secs(10))
+        .invoke(&h.req, &h.sandbox)
+        .await;
+    assert!(matches!(result, Err(E::Cancelled)), "{result:?}");
+    assert!(fs::read_to_string(h.root.path().join("bundle/requests"))?.contains("turn/interrupt"));
+    Ok(())
+}
+#[tokio::test]
+async fn truncated_warm_frame_retires_worker() -> TestResult {
+    let h = Harness::new(Agy, "warm_agy_stream")?;
+    fs::write(
+        h.root.path().join("bundle/cli"),
+        "read -r line; printf '{\"event\":'",
+    )?;
+    let registry = WarmWorkerRegistry::new(Duration::from_secs(10));
+    for _ in 0..2 {
+        assert!(matches!(
+            registry.invoke(&h.req, &h.sandbox).await,
+            Err(E::UnknownOutcome(_))
+        ));
+    }
+    assert_eq!(
+        fs::read_to_string(h.root.path().join("pids"))?
+            .lines()
+            .count(),
+        2
+    );
+    Ok(())
+}
+#[test]
+fn quota_windows_and_probe_policy() -> TestResult {
+    let transcript = fixture!("codex_app_server_rpc.jsonl");
+    let event: Value = serde_json::from_str(transcript.lines().last().ok_or("missing RPC")?)?;
+    let mut payload = event["result"].clone();
+    let report = prober::parse_codex(payload.clone())?;
+    assert_eq!(report.windows.len(), 2);
+    assert_eq!(report.windows[0].resets_at, Some(1795798800));
+    assert_eq!(report.windows[1].seconds, Some(604800));
+    payload["ordinaryUsageAllowed"] = Value::Null;
+    assert_eq!(prober::parse_codex(payload)?.ordinary_usage_allowed, None);
+    let mut buckets = vec![
+        json!({"remaining_fraction":0.25,"reset_time":100}),
+        json!({"remaining_fraction":0.5,"reset_time":300}),
+        json!({"remaining_fraction":0.25,"window_seconds":18000,"reset_time":200}),
+        json!({"remaining_fraction":0.75,"window_seconds":604800}),
+    ];
+    for _ in 0..2 {
+        let report = prober::parse_agy(
+            &json!({"command":{"data":{"groups":[{"name":"gemini","buckets":buckets}]}}}),
+        )?;
+        let windows: Vec<_> = report
+            .windows
+            .iter()
+            .map(|w| (w.group.as_str(), w.seconds, w.used_fraction, w.resets_at))
+            .collect();
+        assert_eq!(
+            windows,
+            [
+                ("gemini", Some(18_000), 0.75, Some(200)),
+                ("gemini", Some(604_800), 0.25, None),
+            ]
+        );
+        buckets.reverse();
+    }
+    let mut h = Harness::new(Agy, "success")?;
+    let now = chrono::Utc::now();
+    let trigger = prober::ProbeTrigger::Background {
+        last_probe: Some(now - chrono::Duration::minutes(45)),
+        estimated_delta: 0.1,
+    };
+    assert!(!trigger.eligible(&h.req.account, now));
+    assert!(prober::ProbeTrigger::Admin.eligible(&h.req.account, now));
+    h.req.account.allow_background_probe = true;
+    assert!(trigger.eligible(&h.req.account, now));
+    assert!(!trigger.eligible(&h.req.account, now - chrono::Duration::seconds(1)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn registry_isolates_jobs_and_evicts_changed_policy_and_idle_workers() -> TestResult {
+    let mut h = Harness::new(Agy, "warm_agy_stream")?;
+    let registry = WarmWorkerRegistry::new(Duration::from_secs(10));
+    let first_job = h.req.job_ctx.job_id;
+    registry.invoke(&h.req, &h.sandbox).await?;
+    let (a, b) = tokio::join!(
+        registry.invoke(&h.req, &h.sandbox),
+        registry.invoke(&h.req, &h.sandbox)
+    );
+    assert!(StubResponseValidator.validate(&a?.content).is_ok());
+    assert!(StubResponseValidator.validate(&b?.content).is_ok());
+    let pids = || -> TestResult<Vec<u32>> {
+        Ok(fs::read_to_string(h.root.path().join("pids"))?
+            .lines()
+            .map(str::parse)
+            .collect::<Result<_, _>>()?)
+    };
+    let first = pids()?;
+    assert_eq!(first.len(), 1);
+    h.req.compiled_preset.tool_policy_hash.push('2');
+    registry.invoke(&h.req, &h.sandbox).await?;
+    assert!(!std::path::Path::new(&format!("/proc/{}", first[0])).exists());
+    std::sync::Arc::make_mut(&mut h.req.job_ctx).job_id = agenthub_core::JobId::new_v4();
+    h.req.lease.lease_id = agenthub_core::LeaseId::new_v4();
+    registry.invoke(&h.req, &h.sandbox).await?;
+    let ids = pids()?;
+    assert_eq!(ids.len(), 3);
+    registry.evict_job(first_job).await?;
+    assert!(std::path::Path::new(&format!("/proc/{}", ids[2])).exists());
+    registry
+        .reap_idle_expired(tokio::time::Instant::now() + Duration::from_secs(11))
+        .await?;
+    assert!(!std::path::Path::new(&format!("/proc/{}", ids[2])).exists());
+    Ok(())
+}
+#[tokio::test]
+async fn gemini_rejects_json_error_at_exit_zero() -> TestResult {
+    let h = Harness::new(Gemini, "success")?;
+    fs::write(
+        h.root.path().join("bundle/cli"),
+        r#"echo '{"error":{"code":403,"message":"blocked by policy"}}'"#,
+    )?;
+    assert!(matches!(
+        invoke_cold(&h.req, &h.sandbox).await,
+        Err(E::ProcessFault(_))
+    ));
+    Ok(())
+}

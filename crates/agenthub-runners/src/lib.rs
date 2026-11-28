@@ -1,1 +1,17 @@
-//! agenthub-runners workspace crate.
+//! Sandboxed official CLI runners and job-scoped embacle routing.
+pub mod agy;
+pub mod claude;
+pub mod codex;
+pub mod gemini;
+pub mod http_context;
+pub mod orchestrator;
+pub mod pool_tier;
+pub mod prober;
+mod process;
+pub mod repair;
+mod rpc;
+pub mod types;
+pub mod warm_registry;
+
+pub use process::{CliSandbox, invoke_cold};
+pub mod journal;

@@ -34,7 +34,7 @@ pub struct ProfileLease {
     pub slot: i32,
     pub expires_at: DateTime<Utc>,
 }
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct AcquiredLease {
     pub lease_id: LeaseId,
     pub account_id: AccountId,
@@ -140,17 +140,24 @@ pub async fn acquire_job_and_account_lease(
     let profile = p.profile;
     let id = p.job.job_id;
     let job = jobs::lock(&mut tx, id, true).await?;
+    let after_auth: bool = if job.status == "RUNNING" {
+        sqlx::query_scalar("SELECT COALESCE((SELECT status='AUTH_EXPIRED' FROM execution_attempts WHERE job_id=$1 ORDER BY attempt_number DESC LIMIT 1),false)")
+            .bind(id.0).fetch_one(&mut *tx).await?
+    } else {
+        false
+    };
     job.check_claim(
         &profile.node_id,
         &profile.owner_instance,
         p.expected_job_generation,
-        p.failover.is_some(),
+        p.failover.is_some() || after_auth,
     )?;
     if job.tenant_id != p.job.tenant_id.0 {
         return Err(DbError::LeaseLost);
     }
     if let Some(ctx) = p.failover
-        && (job.status != "RUNNING" || job.pinned_account_id != Some(ctx.origin_account_id.0))
+        && (job.status != "RUNNING"
+            || (!after_auth && job.pinned_account_id != Some(ctx.origin_account_id.0)))
     {
         return Err(DbError::LeaseLost);
     }
@@ -249,6 +256,8 @@ pub enum Maintenance {
     Login(AuthSessionId),
     Refresh(AuthSessionId),
     Probe,
+    ManualProbe,
+    ScheduledProbe,
 }
 
 pub async fn acquire_account_lease(
@@ -268,6 +277,18 @@ pub async fn acquire_account_lease(
     let (purpose, session) = match purpose {
         Maintenance::Login(id) => ("login", Some(id)),
         Maintenance::Refresh(id) => ("refresh", Some(id)),
+        Maintenance::ScheduledProbe => {
+            let due:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM account_quota_windows WHERE account_id=$1 AND estimated_delta>0
+                    AND (last_probed_at IS NULL OR last_probed_at<=clock_timestamp()-interval '45 minutes'))
+                AND NOT EXISTS(SELECT FROM account_leases WHERE account_id=$1 AND lease_purpose='probe'
+                    AND acquired_at>clock_timestamp()-interval '45 minutes')")
+                .bind(account.account_id.0).fetch_one(&mut *tx).await?;
+            if !account.allow_background_probe || !due {
+                return Err(DbError::ProbeNotDue);
+            }
+            ("probe", None)
+        }
+        Maintenance::ManualProbe => ("probe", None),
         Maintenance::Probe if account.allow_background_probe => ("probe", None),
         Maintenance::Probe => return Err(DbError::Invalid("background probes disabled")),
     };
@@ -448,13 +469,13 @@ pub async fn finalize_attempt_and_publish(
     f: &LeaseFence,
     p: &FinalizeParams<'_>,
 ) -> Result<FinalizeOutcome, DbError> {
-    finalize(pool, Some(f), p, false).await
+    finalize(pool, Some(f), p, Continuation::Terminal).await
 }
 pub async fn finalize_http_attempt_and_publish(
     pool: &PgPool,
     p: &FinalizeParams<'_>,
 ) -> Result<FinalizeOutcome, DbError> {
-    finalize(pool, None, p, false).await
+    finalize(pool, None, p, Continuation::Terminal).await
 }
 /// Close a rate-limited CLI attempt before the owning dispatcher selects a new route.
 pub async fn finish_rate_limited_attempt(
@@ -465,7 +486,41 @@ pub async fn finish_rate_limited_attempt(
     if p.result != AttemptResult::RateLimited {
         return Err(DbError::Invalid("rate-limited attempt required"));
     }
-    finalize(pool, Some(f), p, true).await
+    finalize(pool, Some(f), p, Continuation::Route).await
+}
+
+enum Continuation {
+    Terminal,
+    Route,
+    Repair(AttemptId),
+}
+
+/// Record the rejected output and allocate the next physical call on the same route atomically.
+pub async fn advance_repair(
+    pool: &PgPool,
+    fence: Option<&LeaseFence>,
+    p: &FinalizeParams<'_>,
+    next: AttemptId,
+) -> Result<FinalizeOutcome, DbError> {
+    if p.result != AttemptResult::ValidationFailed {
+        return Err(DbError::Invalid("repair requires rejected output"));
+    }
+    finalize(pool, fence, p, Continuation::Repair(next)).await
+}
+
+pub async fn finish_provider_refusal(
+    pool: &PgPool,
+    fence: Option<&LeaseFence>,
+    p: &FinalizeParams<'_>,
+) -> Result<FinalizeOutcome, DbError> {
+    if !matches!(
+        p.result,
+        AttemptResult::RateLimited | AttemptResult::AuthExpired
+    ) && !(fence.is_none() && p.result == AttemptResult::Failed)
+    {
+        return Err(DbError::Invalid("ineligible route transition"));
+    }
+    finalize(pool, fence, p, Continuation::Route).await
 }
 
 #[derive(FromRow)]
@@ -479,7 +534,7 @@ async fn finalize(
     pool: &PgPool,
     fence: Option<&LeaseFence>,
     p: &FinalizeParams<'_>,
-    retry: bool,
+    continuation: Continuation,
 ) -> Result<FinalizeOutcome, DbError> {
     let mut tx = begin(pool).await?;
     let job = jobs::lock(&mut tx, p.job_id, false).await?;
@@ -493,10 +548,21 @@ async fn finalize(
     {
         return Ok(FinalizeOutcome::LeaseLost);
     }
-    if let Some(f) = fence
-        && (f.owner_instance != p.owner_instance || !release(&mut tx, f, Some(p.job_id)).await?)
-    {
-        return Ok(FinalizeOutcome::LeaseLost);
+    let repair = matches!(continuation, Continuation::Repair(_));
+    // The warm child can still be alive here. The caller stops it before terminal finalization.
+    if repair && job.cancel_requested_at.is_some() {
+        return Err(DbError::Cancelled);
+    }
+    if let Some(f) = fence {
+        let valid = if repair {
+            lock_active(&mut tx,f).await? && sqlx::query_scalar::<_,bool>("SELECT job_id=$2 AND clock_timestamp()<expires_at FROM account_leases WHERE id=$1")
+                .bind(f.lease_id.0).bind(p.job_id.0).fetch_one(&mut *tx).await?
+        } else {
+            release(&mut tx, f, Some(p.job_id)).await?
+        };
+        if f.owner_instance != p.owner_instance || !valid {
+            return Ok(FinalizeOutcome::LeaseLost);
+        }
     }
     let result = if job.cancel_requested_at.is_some() && p.result != AttemptResult::UnknownOutcome {
         AttemptResult::Cancelled
@@ -513,7 +579,7 @@ async fn finalize(
     let sql = "UPDATE execution_attempts SET status=$4,input_tokens=$5,cached_read_tokens=$6,
         output_tokens=$7,reasoning_tokens=$8,cost_usd=$9,duration_ms=$10,result_artifact_path=$11,error_code=$12,
         finished_at=clock_timestamp() WHERE id=$1 AND job_id=$2 AND lease_id IS NOT DISTINCT FROM $3
-        AND route_tier=$13 AND status='RUNNING' RETURNING account_id,route_name,resolved_model";
+        AND route_tier=$13 AND status='RUNNING' AND (NOT $14 OR NOT is_repair) RETURNING account_id,route_name,resolved_model";
     let attempt: Option<FinishedAttempt> = sqlx::query_as(sql)
         .bind(p.attempt_id.0)
         .bind(p.job_id.0)
@@ -532,6 +598,7 @@ async fn finalize(
         } else {
             "http_fallback"
         })
+        .bind(matches!(continuation, Continuation::Route))
         .fetch_optional(&mut *tx)
         .await?;
     let Some(attempt) = attempt else {
@@ -546,7 +613,19 @@ async fn finalize(
         usage,
     )
     .await?;
-    let terminal = !retry || result == AttemptResult::Cancelled;
+    if let Continuation::Repair(next) = continuation {
+        sqlx::query("INSERT INTO execution_attempts(id,job_id,lease_id,attempt_number,call_index,is_repair,route_tier,route_name,account_id,lease_generation,resolved_model)
+            SELECT $2,job_id,lease_id,attempt_number+1,call_index+1,true,route_tier,route_name,account_id,lease_generation,resolved_model FROM execution_attempts WHERE id=$1")
+            .bind(p.attempt_id.0).bind(next.0).execute(&mut *tx).await?;
+    }
+    if result == AttemptResult::AuthExpired
+        && let Some(id) = attempt.account_id
+    {
+        sqlx::query("UPDATE cli_accounts SET status='AUTH_EXPIRED',updated_at=clock_timestamp() WHERE id=$1 AND status='ACTIVE'")
+            .bind(id).execute(&mut *tx).await?;
+    }
+    let terminal =
+        matches!(continuation, Continuation::Terminal) || result == AttemptResult::Cancelled;
     let sql = "UPDATE execution_jobs SET status=$2,resolved_route=$3,resolved_model=$4,
         result_artifact_path=$5,winning_attempt_id=$6,error_code=$7,error_message=$8,total_input_tokens=total_input_tokens+$9,
         total_cached_tokens=total_cached_tokens+$10,total_output_tokens=total_output_tokens+$11,total_cost_usd=total_cost_usd+$12,
@@ -582,6 +661,36 @@ async fn finalize(
     Ok(FinalizeOutcome::Published {
         job_transitioned_to_terminal: terminal,
     })
+}
+
+/// A provider refusal closed the last attempt, but the next eligible route was
+/// rejected before dispatch (for example, its model has no configured price).
+pub async fn finish_between_routes(
+    pool: &PgPool,
+    job_id: JobId,
+    owner: &str,
+    generation: i64,
+    error: &str,
+) -> Result<(), DbError> {
+    let mut tx = begin(pool).await?;
+    let job = jobs::lock(&mut tx, job_id, false).await?;
+    if job.status != "RUNNING"
+        || job.owner_instance.as_deref() != Some(owner)
+        || job.job_generation != generation
+    {
+        return Err(DbError::LeaseLost);
+    }
+    jobs::ensure_no_inflight(&mut tx, job_id).await?;
+    let status = if job.cancel_requested_at.is_some() {
+        "CANCELLED"
+    } else {
+        "FAILED"
+    };
+    sqlx::query("UPDATE execution_jobs SET status=$2,error_code=$3,finished_at=clock_timestamp() WHERE id=$1")
+        .bind(job_id.0).bind(status).bind(error).execute(&mut *tx).await?;
+    outbox::enqueue(&mut tx, job.tenant_id, job_id.0, status).await?;
+    tx.commit().await?;
+    Ok(())
 }
 
 pub enum WithoutCliLease<'a> {
@@ -706,6 +815,23 @@ pub async fn record_process_group(
     start_ticks: i64,
 ) -> Result<bool, DbError> {
     write_process_group(pool, f, None, pgid, start_ticks).await
+}
+
+/// Called after stop_tree confirmed the previous cold turn's process tree is empty.
+pub async fn clear_stopped_process_group(
+    pool: &PgPool,
+    f: &LeaseFence,
+    pgid: i32,
+    start_ticks: i64,
+) -> Result<(), DbError> {
+    let changed=sqlx::query("UPDATE account_leases SET process_pgid=NULL,process_start_ticks=NULL
+        WHERE id=$1 AND owner_instance=$2 AND generation=$3 AND state='ACTIVE' AND clock_timestamp()<expires_at
+        AND process_pgid=$4 AND process_start_ticks=$5")
+        .bind(f.lease_id.0).bind(&f.owner_instance).bind(f.generation).bind(pgid).bind(start_ticks).execute(pool).await?.rows_affected();
+    if changed != 1 {
+        return Err(DbError::LeaseLost);
+    }
+    Ok(())
 }
 
 /// Login and verification run sequentially under the same auth lease. The

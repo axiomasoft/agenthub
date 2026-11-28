@@ -1,0 +1,485 @@
+use crate::{
+    CliSandbox,
+    journal::db_error,
+    process::invoke_cold_with_fence,
+    repair::{JobAbortLatch, SmetaRepairExecutor},
+    types::*,
+    warm_registry::{LeaseHeartbeatHandle, WarmWorkerRegistry},
+};
+use agenthub_core::{
+    eligibility::{EligibilityMatrix, FailoverContext},
+    errors::DomainError,
+    models::AccountPolicy,
+    pamws::{AccountCandidate, SchedulerConfig, rank_candidates, score_account},
+    preset_compiler::{BOOTSTRAP_PROMPT, CompiledPreset},
+};
+use agenthub_db::{DbError, lease::ProfileOwner, quotas};
+use async_trait::async_trait;
+use chrono::Utc;
+use embacle::types::*;
+use std::{
+    collections::HashSet,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio_util::sync::CancellationToken;
+
+pub struct CliRoute {
+    pub name: &'static str,
+    pub account: AccountPolicy,
+    pub candidate: AccountCandidate,
+    pub model_group: String,
+    pub quota_scope_id: String,
+    pub preset: CompiledPreset,
+    pub sandbox: CliSandbox,
+    pub warm: bool,
+}
+pub struct PoolTierProvider {
+    pub(crate) repair: Arc<SmetaRepairExecutor>,
+    pub routes: Vec<Arc<CliRoute>>,
+    pub scheduler: SchedulerConfig,
+    pub lease_ttl_secs: i32,
+    pub cancel: CancellationToken,
+    pub(crate) has_http: bool,
+}
+impl PoolTierProvider {
+    pub fn new(
+        repair: Arc<SmetaRepairExecutor>,
+        routes: Vec<Arc<CliRoute>>,
+        scheduler: SchedulerConfig,
+        ttl: i32,
+        cancel: CancellationToken,
+    ) -> Result<Self, DomainError> {
+        if repair.database.is_none() || ttl <= 0 {
+            return Err(DomainError::InvalidRequest(
+                "CLI pool requires a job database and lease TTL".into(),
+            ));
+        }
+        Ok(Self {
+            repair,
+            routes,
+            scheduler,
+            lease_ttl_secs: ttl,
+            cancel,
+            has_http: false,
+        })
+    }
+}
+struct CandidateRefusals {
+    busy: usize,
+    provider_error: Option<RunnerError>,
+}
+
+impl CandidateRefusals {
+    fn record_acquire(&mut self, error: DbError, scope: &str) -> Result<(), DomainError> {
+        match error {
+            DbError::LeaseConflict => self.busy += 1,
+            DbError::QuotaUnavailable => {
+                self.provider_error = Some(RunnerError::rate_limit("cli_pool", scope));
+            }
+            DbError::Ineligible(_) => {
+                self.provider_error
+                    .get_or_insert_with(|| RunnerError::model_unavailable(error.to_string()));
+            }
+            other => return Err(db_error(other)),
+        }
+        Ok(())
+    }
+
+    fn exhausted(self, candidates: usize, abort: &JobAbortLatch) -> RunnerError {
+        if let Some(error) = self.provider_error {
+            error
+        } else if self.busy > 0 && self.busy == candidates {
+            abort.record(DomainError::PoolBusy {
+                retry_after_secs: 1,
+            })
+        } else {
+            RunnerError::model_unavailable("no eligible CLI account")
+        }
+    }
+}
+
+struct PinnedCli {
+    route: Arc<CliRoute>,
+    req: CliInvokeRequest,
+    warm: Option<WarmWorkerRegistry>,
+    repair: Arc<SmetaRepairExecutor>,
+    error: Mutex<Option<DomainError>>,
+    lost: CancellationToken,
+    cleanup_pending: std::sync::atomic::AtomicBool,
+    started: std::sync::atomic::AtomicBool,
+}
+#[async_trait]
+impl LlmProvider for PinnedCli {
+    fn name(&self) -> &'static str {
+        self.route.name
+    }
+    fn display_name(&self) -> &str {
+        self.name()
+    }
+    fn capabilities(&self) -> LlmCapabilities {
+        LlmCapabilities::JSON_MODE | LlmCapabilities::SYSTEM_MESSAGES
+    }
+    fn default_model(&self) -> &str {
+        &self.req.compiled_preset.model
+    }
+    fn available_models(&self) -> &[String] {
+        std::slice::from_ref(&self.req.compiled_preset.model)
+    }
+    async fn health_check(&self) -> Result<bool, RunnerError> {
+        Ok(true)
+    }
+    async fn complete(&self, chat: &ChatRequest) -> Result<ChatResponse, RunnerError> {
+        let mut req = self.req.clone();
+        if self.started.swap(true, std::sync::atomic::Ordering::AcqRel)
+            && let Some((last, history)) = chat.messages.split_last()
+            && history
+                .last()
+                .is_some_and(|m| m.role == MessageRole::Assistant)
+        {
+            req.prompt_turn_text = if self.warm.is_some() {
+                last.content.clone()
+            } else {
+                format!(
+                    "{}\nPrevious answer:\n{}\n{}",
+                    BOOTSTRAP_PROMPT,
+                    history.last().map_or("", |m| &m.content),
+                    last.content
+                )
+            };
+        }
+        let cancel = req.cancel_token.child_token();
+        req.cancel_token = cancel.clone();
+        let db = self
+            .repair
+            .database
+            .as_ref()
+            .ok_or_else(|| RunnerError::config("missing database"))?;
+        let invoke = async {
+            match &self.warm {
+                Some(registry) => registry.invoke(&req, &self.route.sandbox).await,
+                None => invoke_cold_with_fence(&req, &self.route.sandbox, Some(&db.pool)).await,
+            }
+        };
+        tokio::pin!(invoke);
+        let outcome = tokio::select! {
+            biased;
+            _=self.lost.cancelled()=>{
+                cancel.cancel();
+                if matches!(invoke.await,Err(CliInvokeError::CleanupPending(_))){
+                    self.cleanup_pending.store(true,std::sync::atomic::Ordering::Release);
+                }
+                Err(DomainError::LeaseLost)
+            }
+            r=&mut invoke=>{
+                if matches!(r,Err(CliInvokeError::CleanupPending(_))){self.cleanup_pending.store(true,std::sync::atomic::Ordering::Release);}
+                match r {
+                    Err(CliInvokeError::QuotaRefusal{model_group,retry_after_secs,..})=>{
+                        let group=model_group.as_deref().unwrap_or(&self.route.model_group);
+                        let scopes:Vec<String>=sqlx::query_scalar("SELECT DISTINCT quota_scope_id FROM account_quota_windows WHERE account_id=$1 AND model_group=$2")
+                            .bind(req.account.account_id.0).bind(group).fetch_all(&db.pool).await
+                            .map_err(|e|self.repair.abort.record(DomainError::StorageFault(e.to_string())))?;
+                        match scopes.as_slice(){
+                            [scope]=>Err(DomainError::QuotaExhausted{scope_id:scope.clone(),retry_after_secs}),
+                            _=>Err(DomainError::PolicyDenied(format!("unconfirmed quota scope for model group {group}"))),
+                        }
+                    }
+                    other=>other.map_err(DomainError::from),
+                }
+            },
+        };
+        outcome.map(ChatResponse::from).map_err(|error| {
+            let e = match &error {
+                DomainError::QuotaExhausted { .. } => {
+                    RunnerError::rate_limit(self.name(), error.to_string())
+                }
+                DomainError::AuthRequired => RunnerError::auth_failure(error.to_string()),
+                _ => self.repair.abort.record(error.clone()),
+            };
+            *self.error.lock().unwrap_or_else(|e| e.into_inner()) = Some(error);
+            e
+        })
+    }
+    async fn complete_stream(&self, _: &ChatRequest) -> Result<ChatStream, RunnerError> {
+        Err(RunnerError::config("CLI uses turn events"))
+    }
+}
+
+#[async_trait]
+impl LlmProvider for PoolTierProvider {
+    fn name(&self) -> &'static str {
+        "cli_pool"
+    }
+    fn display_name(&self) -> &str {
+        "CLI account pool"
+    }
+    fn capabilities(&self) -> LlmCapabilities {
+        LlmCapabilities::JSON_MODE | LlmCapabilities::SYSTEM_MESSAGES
+    }
+    fn default_model(&self) -> &str {
+        self.routes.first().map_or("", |r| &r.preset.model)
+    }
+    fn available_models(&self) -> &[String] {
+        &[]
+    }
+    async fn health_check(&self) -> Result<bool, RunnerError> {
+        Ok(!self.routes.is_empty())
+    }
+    async fn complete_stream(&self, request: &ChatRequest) -> Result<ChatStream, RunnerError> {
+        self.repair.check_request(request)?;
+        if self.repair.validator.is_some()
+            || self.repair.job.enable_smeta_validator
+            || self.repair.job.schema_path.is_some()
+        {
+            return Err(self.repair.abort.record(DomainError::PolicyDenied(
+                "validated jobs cannot stream".into(),
+            )));
+        }
+        let resp = self.complete(request).await?;
+        Ok(Box::pin(futures::stream::once(async move {
+            Ok(StreamChunk {
+                delta: resp.content,
+                is_final: true,
+                finish_reason: resp.finish_reason,
+            })
+        })))
+    }
+    async fn complete(&self, request: &ChatRequest) -> Result<ChatResponse, RunnerError> {
+        self.repair.check_request(request)?;
+        let db = self
+            .repair
+            .database
+            .as_ref()
+            .ok_or_else(|| RunnerError::config("missing job database"))?;
+        let now = Utc::now();
+        let eligible = |r: &CliRoute, f: Option<&FailoverContext>| {
+            r.candidate.account_id == r.account.account_id
+                && EligibilityMatrix::evaluate_candidate(
+                    &r.account,
+                    &r.quota_scope_id,
+                    &self.repair.job,
+                    &r.preset.model,
+                    &db.node,
+                    f,
+                )
+                .is_ok()
+        };
+        let candidates: Vec<_> = self
+            .routes
+            .iter()
+            .filter(|r| eligible(r, None))
+            .map(|r| r.candidate.clone())
+            .collect();
+        let ranked = rank_candidates(&candidates, &self.scheduler, now);
+        let mut failover = None;
+        let mut exhausted = HashSet::new();
+        // Count snapshot contention only when a free slot would make this
+        // candidate rankable. Saturated windows and cooldowns allow HTTP fallback.
+        let busy = candidates
+            .iter()
+            .filter(|c| {
+                !c.has_free_slot
+                    && !c.owns_warm_lease_for_job
+                    && score_account(
+                        &AccountCandidate {
+                            has_free_slot: true,
+                            ..(*c).clone()
+                        },
+                        &self.scheduler,
+                        now,
+                    )
+                    .is_some()
+            })
+            .count();
+        let mut refusals = CandidateRefusals {
+            busy,
+            provider_error: None,
+        };
+        for (idx, (id, _)) in ranked.iter().enumerate() {
+            if self.cancel.is_cancelled() {
+                return Err(self.repair.abort.record(DomainError::Cancelled));
+            }
+            let Some(route) = self
+                .routes
+                .iter()
+                .find(|r| r.account.account_id == *id && eligible(r, failover.as_ref()))
+            else {
+                continue;
+            };
+            let profile = ProfileOwner {
+                account_id: *id,
+                node_id: db.node.clone(),
+                owner_instance: db.owner.clone(),
+                cgroup_path: route
+                    .sandbox
+                    .leaf
+                    .as_ref()
+                    .map(|h| h.path.to_string_lossy().into_owned()),
+                ttl_secs: self.lease_ttl_secs,
+            };
+            let lease = match db
+                .acquire(
+                    &profile,
+                    &route.preset.model,
+                    route.name,
+                    &route.model_group,
+                    &self.scheduler,
+                    failover.as_ref(),
+                )
+                .await
+            {
+                Ok(lease) => lease,
+                Err(error) => {
+                    refusals
+                        .record_acquire(error, &route.quota_scope_id)
+                        .map_err(|e| self.repair.abort.record(e))?;
+                    continue;
+                }
+            };
+            let heartbeat = Arc::new(LeaseHeartbeatHandle::start(
+                db.pool.clone(),
+                lease.fence(),
+                self.lease_ttl_secs,
+            ));
+            let warm = route.warm.then(|| {
+                WarmWorkerRegistry::with_leases(
+                    Duration::from_secs(self.scheduler.warm_worker_idle_ttl_secs),
+                    db.pool.clone(),
+                    self.lease_ttl_secs,
+                )
+                .with_heartbeat(heartbeat.clone())
+            });
+            let pinned = Arc::new(PinnedCli {
+                req: CliInvokeRequest {
+                    account: route.account.clone(),
+                    lease,
+                    job_ctx: self.repair.job.clone(),
+                    compiled_preset: route.preset.clone(),
+                    prompt_turn_text: BOOTSTRAP_PROMPT.into(),
+                    remaining_deadline: (self.repair.job.deadline_at - now)
+                        .to_std()
+                        .unwrap_or_default(),
+                    cancel_token: self.cancel.clone(),
+                    quota_scope_id: route.quota_scope_id.clone(),
+                },
+                route: route.clone(),
+                repair: self.repair.clone(),
+                warm,
+                error: Mutex::new(None),
+                lost: heartbeat.lost.clone(),
+                cleanup_pending: Default::default(),
+                started: Default::default(),
+            });
+            let first = self.repair.ledger.records().len();
+            let result = self
+                .repair
+                .run(route.name, pinned.clone(), false, request)
+                .await;
+            if pinned
+                .cleanup_pending
+                .load(std::sync::atomic::Ordering::Acquire)
+            {
+                return result;
+            }
+            if let Some(registry) = &pinned.warm {
+                registry
+                    .evict_job(self.repair.job.job_id)
+                    .await
+                    .map_err(|e| self.repair.abort.record(e.into()))?;
+            }
+            let error = pinned
+                .error
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            if let Some(DomainError::QuotaExhausted {
+                scope_id,
+                retry_after_secs,
+            }) = &error
+            {
+                let secs = retry_after_secs.unwrap_or(300).clamp(1, 31536000) as i64;
+                quotas::apply_quota_cooldown(
+                    &db.pool,
+                    scope_id,
+                    Utc::now() + chrono::Duration::seconds(secs),
+                    "CLI quota refusal",
+                )
+                .await
+                .map_err(|e| self.repair.abort.record(db_error(e)))?;
+                exhausted.insert(scope_id.clone());
+                failover = Some(FailoverContext {
+                    origin_account_id: *id,
+                    origin_allow_auto_failover_on_429: route.account.allow_auto_failover_on_429,
+                    exhausted_quota_scopes: exhausted.clone(),
+                });
+            }
+            let retry = error
+                .as_ref()
+                .is_some_and(DomainError::may_failover_within_cli_pool)
+                && self.repair.abort.check().is_ok();
+            let another = ranked[idx + 1..].iter().any(|(id, _)| {
+                self.routes
+                    .iter()
+                    .any(|r| r.account.account_id == *id && eligible(r, failover.as_ref()))
+            });
+            db.finish_route(
+                &self.repair.ledger.records()[first..],
+                &result,
+                retry && (another || self.has_http),
+                self.repair.abort.status().as_ref(),
+            )
+            .await
+            .map_err(|e| self.repair.abort.record(e))?;
+            if !retry || !another {
+                return result;
+            }
+            refusals.provider_error = result.err();
+        }
+        Err(refusals.exhausted(candidates.len(), &self.repair.abort))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agenthub_core::eligibility::PolicyDenyReason;
+
+    #[test]
+    fn acquire_classification_controls_fallback_after_the_last_candidate() {
+        let ineligible = || DbError::Ineligible(PolicyDenyReason::AccountNotActive);
+        for (errors, expected) in [
+            (
+                vec![DbError::LeaseConflict, DbError::LeaseConflict],
+                ErrorKind::InvalidRequest,
+            ),
+            (
+                vec![ineligible(), DbError::LeaseConflict],
+                ErrorKind::ModelUnavailable,
+            ),
+            (
+                vec![DbError::QuotaUnavailable, ineligible()],
+                ErrorKind::RateLimit,
+            ),
+            (
+                vec![DbError::LeaseConflict, DbError::QuotaUnavailable],
+                ErrorKind::RateLimit,
+            ),
+            (vec![], ErrorKind::ModelUnavailable),
+        ] {
+            let abort = JobAbortLatch::default();
+            let mut refusals = CandidateRefusals {
+                busy: 0,
+                provider_error: None,
+            };
+            let count = errors.len();
+            for error in errors {
+                assert!(refusals.record_acquire(error, "scope").is_ok());
+            }
+            assert_eq!(refusals.exhausted(count, &abort).kind, expected);
+            assert_eq!(
+                matches!(abort.take(), Some(DomainError::PoolBusy { .. })),
+                expected == ErrorKind::InvalidRequest
+            );
+        }
+    }
+}
