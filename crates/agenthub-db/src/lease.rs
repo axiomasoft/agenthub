@@ -633,7 +633,13 @@ async fn finalize(
         AND status NOT IN ('COMPLETED','FAILED','VALIDATION_FAILED','CANCELLED','UNKNOWN_OUTCOME')";
     let changed = sqlx::query(sql)
         .bind(p.job_id.0)
-        .bind(if terminal { job_status } else { "RUNNING" })
+        .bind(if terminal {
+            job_status
+        } else if repair {
+            "REPAIRING"
+        } else {
+            "RUNNING"
+        })
         .bind(attempt.route_name)
         .bind(attempt.resolved_model)
         .bind(path)
@@ -699,6 +705,13 @@ pub enum WithoutCliLease<'a> {
 }
 
 pub enum TerminalNoAttempt<'a> {
+    QueuedDeadline {
+        job_id: JobId,
+    },
+    QueuedTimeout {
+        job_id: JobId,
+        queue_wait_secs: i64,
+    },
     QueuedCancellation {
         job_id: JobId,
     },
@@ -724,7 +737,19 @@ pub async fn finalize_job_terminal_no_attempt(
     pool: &PgPool,
     reason: TerminalNoAttempt<'_>,
 ) -> Result<FinalizeOutcome, DbError> {
+    let deadline = matches!(
+        reason,
+        TerminalNoAttempt::QueuedDeadline { .. } | TerminalNoAttempt::QueuedTimeout { .. }
+    );
+    let queue_wait_secs = match reason {
+        TerminalNoAttempt::QueuedTimeout {
+            queue_wait_secs, ..
+        } => Some(queue_wait_secs),
+        _ => None,
+    };
     let (id, owner, generation, error) = match reason {
+        TerminalNoAttempt::QueuedDeadline { job_id }
+        | TerminalNoAttempt::QueuedTimeout { job_id, .. } => (job_id, None, 0, Some("timeout")),
         TerminalNoAttempt::QueuedCancellation { job_id } => (job_id, None, 0, None),
         TerminalNoAttempt::IngestFailure {
             job_id,
@@ -740,14 +765,15 @@ pub async fn finalize_job_terminal_no_attempt(
     };
     let mut tx = begin(pool).await?;
     let job = jobs::lock(&mut tx, id, false).await?;
-    let status = if owner.is_none() || job.cancel_requested_at.is_some() {
+    let status = if (owner.is_none() && !deadline) || job.cancel_requested_at.is_some() {
         "CANCELLED"
     } else {
         "FAILED"
     };
     let changed = sqlx::query(
         "UPDATE execution_jobs SET status=$2,error_code=$3,finished_at=clock_timestamp()
-        WHERE id=$1 AND ((status='QUEUED' AND $4::text IS NULL) OR
+        WHERE id=$1 AND ((status='QUEUED' AND $4::text IS NULL AND (NOT $6 OR clock_timestamp()>=deadline_at
+        OR clock_timestamp()>=created_at+make_interval(secs=>($7::bigint)::double precision))) OR
         (status='INGESTING' AND owner_instance=$4 AND job_generation=$5))",
     )
     .bind(id.0)
@@ -755,6 +781,8 @@ pub async fn finalize_job_terminal_no_attempt(
     .bind(error)
     .bind(owner)
     .bind(generation)
+    .bind(deadline)
+    .bind(queue_wait_secs)
     .execute(&mut *tx)
     .await?
     .rows_affected();
@@ -897,9 +925,13 @@ pub async fn complete_lease_reclaim(
         return Ok(false);
     };
     let path = lease.cgroup_path.as_ref().ok_or(DbError::CleanupPending)?;
-    let procs = tokio::fs::read_to_string(std::path::Path::new(path).join("cgroup.procs")).await?;
-    if !procs.trim().is_empty() {
-        return Err(DbError::CleanupPending);
+    match tokio::fs::read_to_string(std::path::Path::new(path).join("cgroup.procs")).await {
+        Ok(procs) if procs.trim().is_empty() => {}
+        Ok(_) => return Err(DbError::CleanupPending),
+        Err(error)
+            if error.kind() == std::io::ErrorKind::NotFound
+                && !tokio::fs::try_exists(path).await? => {}
+        Err(error) => return Err(error.into()),
     }
     finish_reclaim(pool, &lease).await
 }
@@ -941,6 +973,13 @@ async fn finish_reclaim(pool: &PgPool, l: &ReclaimingLease) -> Result<bool, DbEr
     if changed == 0 {
         return Ok(false);
     }
+    sqlx::query(
+        "INSERT INTO execution_node_events (node_id,event,total) VALUES ($1,'lease_reclaimed',1)
+        ON CONFLICT (node_id,event) DO UPDATE SET total=execution_node_events.total+1",
+    )
+    .bind(&l.node_id)
+    .execute(&mut *tx)
+    .await?;
     if let (Some(id), Some(job)) = (l.job_id, job) {
         let statuses: Vec<String> = sqlx::query_scalar(
             "UPDATE execution_attempts SET status=CASE WHEN dispatched_at IS NULL

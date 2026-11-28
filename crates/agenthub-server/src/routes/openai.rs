@@ -1,0 +1,588 @@
+use std::{convert::Infallible, sync::Arc, time::Duration};
+
+use agenthub_core::{JobId, TenantId, models::ExecutionMode};
+use axum::{
+    Extension, Json,
+    extract::{State, rejection::JsonRejection},
+    http::HeaderMap,
+    response::{IntoResponse, Response, sse::Event},
+};
+use embacle::types::{ChatMessage, ChatRequest, ResponseFormat};
+use futures::stream;
+use serde::{Deserialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+use tokio::sync::broadcast;
+
+use super::{
+    documents::{self, Task},
+    jobs,
+};
+use crate::{
+    App,
+    auth_mw::TenantPrincipal,
+    error::{ApiError, Result},
+    execution::{self, StreamUpdate, Submission},
+    storage,
+};
+
+pub async fn models(
+    State(app): State<App>,
+    Extension(client): Extension<Arc<TenantPrincipal>>,
+) -> Result<Json<Value>> {
+    client.require(&["chat:write"])?;
+    Ok(Json(model_list(&app, &client)))
+}
+
+pub fn model_list(app: &App, client: &TenantPrincipal) -> Value {
+    let mut models = std::collections::BTreeSet::from(["pool/auto"]);
+    if client.0.allow_external_egress {
+        models.extend(
+            app.http_routes
+                .iter()
+                .filter_map(|route| route.available_model())
+                .filter(|model| app.cfg.http_pricing.contains_key(*model)),
+        );
+    }
+    let data: Vec<_> = models
+        .into_iter()
+        .map(|model| json!({"id":model,"object":"model","created":0,"owned_by":"agenthub"}))
+        .collect();
+    json!({"object":"list","data":data})
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChatBody {
+    model: String,
+    messages: Vec<Message>,
+    #[serde(default)]
+    stream: bool,
+    max_tokens: Option<u32>,
+    response_format: Option<Value>,
+    #[serde(default)]
+    agenthub: ChatOptions,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Message {
+    role: String,
+    content: String,
+}
+impl Message {
+    fn into_chat(self) -> Result<ChatMessage> {
+        match self.role.as_str() {
+            "system" | "developer" => Ok(ChatMessage::system(self.content)),
+            "user" => Ok(ChatMessage::user(self.content)),
+            "assistant" => Ok(ChatMessage::assistant(self.content)),
+            _ => Err(ApiError::unsupported("messages.role")),
+        }
+    }
+}
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChatOptions {
+    preset: Option<String>,
+    reasoning_effort: Option<agenthub_core::models::ReasoningEffort>,
+    routing_hint: Option<agenthub_core::models::ProviderKind>,
+    idempotency_key: Option<String>,
+}
+
+pub async fn chat(
+    State(app): State<App>,
+    Extension(client): Extension<Arc<TenantPrincipal>>,
+    headers: HeaderMap,
+    body: std::result::Result<Json<Value>, JsonRejection>,
+) -> Result<Response> {
+    client.require(&["chat:write"])?;
+    let Json(body) = body?;
+    let (submitted, options) = submit_chat(&app, &client, &headers, body).await?;
+    finish(app, client.0.tenant_id.into(), submitted, options).await
+}
+
+pub async fn submit_chat(
+    app: &App,
+    client: &TenantPrincipal,
+    headers: &HeaderMap,
+    body: Value,
+) -> Result<(Submission, WireOptions)> {
+    check_fields(
+        &body,
+        &[
+            "model",
+            "messages",
+            "stream",
+            "max_tokens",
+            "response_format",
+            "agenthub",
+        ],
+    )?;
+    if let Some(options) = body.get("agenthub") {
+        check_fields(
+            options,
+            &[
+                "preset",
+                "reasoning_effort",
+                "routing_hint",
+                "idempotency_key",
+            ],
+        )?;
+    }
+    let hash = documents::hash(json!({"chat_completions":body}));
+    let body: ChatBody = decode(body)?;
+    let mut overrides = serde_json::Map::new();
+    if let Some(effort) = body.agenthub.reasoning_effort {
+        overrides.insert("reasoning_effort".into(), json!(effort));
+    }
+    if let Some(hint) = body.agenthub.routing_hint {
+        overrides.insert("routing_hint".into(), json!(hint));
+    }
+    let key = documents::idempotency(headers)?.or(body.agenthub.idempotency_key);
+    if key
+        .as_ref()
+        .is_some_and(|key| key.is_empty() || key.len() > 256)
+    {
+        return Err(ApiError::invalid("Invalid idempotency key"));
+    }
+    let messages = body
+        .messages
+        .into_iter()
+        .map(Message::into_chat)
+        .collect::<Result<Vec<_>>>()?;
+    let mut req = ChatRequest::new(messages);
+    req.max_tokens = body.max_tokens;
+    req.stream = body.stream;
+    req.response_format = body
+        .response_format
+        .as_ref()
+        .map(|format| format_type(format, true))
+        .transpose()?;
+    let task = Task {
+        preset: body.agenthub.preset,
+        overrides: Value::Object(overrides),
+        ..Task::default()
+    };
+    let options = WireOptions {
+        model: body.model,
+        stream: body.stream,
+        metadata: None,
+        responses: false,
+    };
+    let submitted = enqueue(app, client, hash, key, task, req, &options).await?;
+    Ok((submitted, options))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ResponsesBody {
+    model: String,
+    input: Value,
+    instructions: Option<String>,
+    text: Option<Value>,
+    max_output_tokens: Option<u32>,
+    #[serde(default)]
+    stream: bool,
+    metadata: Option<std::collections::BTreeMap<String, String>>,
+}
+
+pub async fn responses(
+    State(app): State<App>,
+    Extension(client): Extension<Arc<TenantPrincipal>>,
+    headers: HeaderMap,
+    body: std::result::Result<Json<Value>, JsonRejection>,
+) -> Result<Response> {
+    client.require(&["chat:write"])?;
+    let Json(body) = body?;
+    check_fields(
+        &body,
+        &[
+            "model",
+            "input",
+            "instructions",
+            "text",
+            "max_output_tokens",
+            "stream",
+            "metadata",
+        ],
+    )?;
+    let hash = documents::hash(json!({"responses":body}));
+    let body: ResponsesBody = decode(body)?;
+    let mut messages = Vec::new();
+    if let Some(instructions) = body.instructions {
+        messages.push(ChatMessage::system(instructions));
+    }
+    match body.input {
+        Value::String(input) => messages.push(ChatMessage::user(input)),
+        Value::Array(items) if !items.is_empty() => {
+            for item in items {
+                messages.push(input_message(item)?);
+            }
+        }
+        _ => {
+            return Err(ApiError::invalid(
+                "input must be text or a non-empty list of messages",
+            ));
+        }
+    }
+    let mut req = ChatRequest::new(messages);
+    req.max_tokens = body.max_output_tokens;
+    req.stream = body.stream;
+    if let Some(text) = &body.text {
+        check_fields(text, &["format"])?;
+        req.response_format = text
+            .get("format")
+            .map(|format| format_type(format, false))
+            .transpose()?;
+    }
+    let options = WireOptions {
+        model: body.model,
+        stream: body.stream,
+        metadata: body.metadata.map(|meta| json!(meta)),
+        responses: true,
+    };
+    let submitted = enqueue(
+        &app,
+        &client,
+        hash,
+        documents::idempotency(&headers)?,
+        Task::default(),
+        req,
+        &options,
+    )
+    .await?;
+    finish(app, client.0.tenant_id.into(), submitted, options).await
+}
+
+fn input_message(value: Value) -> Result<ChatMessage> {
+    check_fields(&value, &["type", "role", "content"])?;
+    if value
+        .get("type")
+        .is_some_and(|value| value.as_str() != Some("message"))
+    {
+        return Err(ApiError::unsupported("input.type"));
+    }
+    let role = value["role"]
+        .as_str()
+        .ok_or_else(|| ApiError::invalid("Missing input role"))?
+        .to_owned();
+    let content = match &value["content"] {
+        Value::String(text) => text.clone(),
+        Value::Array(parts) => {
+            let mut text = String::new();
+            for part in parts {
+                check_fields(part, &["type", "text"])?;
+                if !matches!(part["type"].as_str(), Some("input_text" | "output_text")) {
+                    return Err(ApiError::unsupported("input.content.type"));
+                }
+                text.push_str(
+                    part["text"]
+                        .as_str()
+                        .ok_or_else(|| ApiError::invalid("Missing input text"))?,
+                );
+            }
+            text
+        }
+        _ => return Err(ApiError::invalid("Invalid input message content")),
+    };
+    Message { role, content }.into_chat()
+}
+
+fn check_fields(value: &Value, allowed: &[&str]) -> Result<()> {
+    let object = value
+        .as_object()
+        .ok_or_else(|| ApiError::invalid("Expected a JSON object"))?;
+    if let Some(name) = object.keys().find(|name| !allowed.contains(&name.as_str())) {
+        return Err(ApiError::unsupported(name));
+    }
+    Ok(())
+}
+fn decode<T: DeserializeOwned>(value: Value) -> Result<T> {
+    serde_json::from_value(value).map_err(|_| ApiError::invalid("Invalid request parameters"))
+}
+
+fn format_type(value: &Value, chat: bool) -> Result<ResponseFormat> {
+    match value["type"].as_str() {
+        Some("text") => {
+            check_fields(value, &["type"])?;
+            Ok(ResponseFormat::Text)
+        }
+        Some("json_object") => {
+            check_fields(value, &["type"])?;
+            Ok(ResponseFormat::JsonObject)
+        }
+        Some("json_schema") => {
+            let object = if chat {
+                check_fields(value, &["type", "json_schema"])?;
+                let schema = &value["json_schema"];
+                check_fields(schema, &["name", "schema"])?;
+                schema
+            } else {
+                check_fields(value, &["type", "name", "schema"])?;
+                value
+            };
+            let name = object["name"]
+                .as_str()
+                .filter(|name| !name.is_empty() && name.len() <= 64)
+                .ok_or_else(|| ApiError::invalid("A schema name is required"))?;
+            let schema = object
+                .get("schema")
+                .ok_or_else(|| ApiError::invalid("A JSON Schema is required"))?
+                .clone();
+            Ok(ResponseFormat::JsonSchema {
+                name: name.into(),
+                schema,
+            })
+        }
+        _ => Err(ApiError::unsupported("response_format.type")),
+    }
+}
+
+pub struct WireOptions {
+    model: String,
+    stream: bool,
+    metadata: Option<Value>,
+    responses: bool,
+}
+
+async fn enqueue(
+    app: &App,
+    client: &TenantPrincipal,
+    hash: String,
+    key: Option<String>,
+    mut task: Task,
+    req: ChatRequest,
+    options: &WireOptions,
+) -> Result<Submission> {
+    if req.messages.is_empty()
+        || options.model.is_empty()
+        || options.model.len() > 128
+        || req.max_tokens == Some(0)
+    {
+        return Err(ApiError::invalid(
+            "Model, input and token limits must be valid",
+        ));
+    }
+    if let Some(existing) =
+        execution::replay(app, client.0.tenant_id, key.as_deref(), &hash).await?
+    {
+        return Ok(existing);
+    }
+    task.model = Some(options.model.clone());
+    task.mode = if options.stream {
+        ExecutionMode::Sse
+    } else {
+        ExecutionMode::Sync
+    };
+    task.schema = execution::schema_format(&req);
+    if let Some(schema) = &task.schema {
+        let bytes =
+            serde_json::to_vec(schema).map_err(|_| ApiError::invalid("Invalid JSON Schema"))?;
+        agenthub_ingest::limits::parse_json_schema(&bytes, &app.cfg.ingest_limits)
+            .map_err(|_| ApiError::invalid("Invalid JSON Schema"))?;
+    }
+    // Native CLIs consume the role-preserving conversation through the immutable workspace.
+    task.instructions =
+        serde_json::to_string(&req.messages).map_err(|_| ApiError::invalid("Invalid messages"))?;
+    let id = JobId::new_v4();
+    let manifest = documents::manifest(app, client, id, task).await?;
+    if req.max_tokens.is_some() {
+        let context = manifest.context();
+        let supports_limit = app.http_routes.iter().any(|route| route.permits(&context));
+        if !supports_limit {
+            let parameter = if options.responses {
+                "max_output_tokens"
+            } else {
+                "max_tokens"
+            };
+            return Err(ApiError::unsupported(parameter));
+        }
+    }
+    let dir = app.cfg.storage.uploads_dir.join(id.to_string());
+    storage::private_dir(&dir).await?;
+    execution::submit(
+        app,
+        &manifest,
+        &hash,
+        key,
+        client.0.max_concurrent_jobs,
+        Some(&req),
+    )
+    .await
+}
+
+fn chat_usage(job: &jobs::Job) -> Value {
+    json!({"prompt_tokens":job.total_input_tokens,"completion_tokens":job.total_output_tokens,
+        "total_tokens":job.total_input_tokens.saturating_add(job.total_output_tokens),
+        "prompt_tokens_details":{"cached_tokens":job.total_cached_tokens}})
+}
+fn id(job: JobId, responses: bool) -> String {
+    if responses {
+        format!("resp_{job}")
+    } else {
+        format!("chatcmpl-{job}")
+    }
+}
+fn complete_doc(job: &jobs::Job, value: &str, options: &WireOptions) -> Value {
+    let id = id(job.id.into(), options.responses);
+    let model = job.resolved_model.as_deref().unwrap_or(&options.model);
+    let created = job.created_at.timestamp();
+    if options.responses {
+        json!({"id":id,"object":"response","created_at":created,"status":"completed","model":model,
+            "metadata":options.metadata.clone().unwrap_or_else(||json!({})),
+            "output":[{"id":format!("msg_{}",job.id),"type":"message","role":"assistant","status":"completed",
+                "content":[{"type":"output_text","text":value,"annotations":[]}]}],
+            "usage":{"input_tokens":job.total_input_tokens,"output_tokens":job.total_output_tokens,
+                "total_tokens":job.total_input_tokens.saturating_add(job.total_output_tokens),
+                "input_tokens_details":{"cached_tokens":job.total_cached_tokens},"output_tokens_details":{"reasoning_tokens":0}}})
+    } else {
+        json!({"id":id,"object":"chat.completion","created":created,"model":model,
+            "choices":[{"index":0,"message":{"role":"assistant","content":value},"finish_reason":"stop"}],"usage":chat_usage(job)})
+    }
+}
+
+pub async fn completed(
+    app: &App,
+    tenant: TenantId,
+    job: JobId,
+    options: &WireOptions,
+) -> Result<Value> {
+    let job = jobs::wait(app, tenant, job).await?;
+    if job.status != "COMPLETED" {
+        return Err(job.failed());
+    }
+    let content = jobs::content(app, &job).await?;
+    Ok(complete_doc(&job, &content, options))
+}
+
+async fn finish(
+    app: App,
+    tenant: TenantId,
+    submitted: Submission,
+    options: WireOptions,
+) -> Result<Response> {
+    if !options.stream {
+        return Ok(Json(completed(&app, tenant, submitted.id, &options).await?).into_response());
+    }
+    Ok(stream_response(app, tenant, submitted, options))
+}
+
+struct StreamState {
+    app: App,
+    tenant: TenantId,
+    job: JobId,
+    updates: Option<broadcast::Receiver<StreamUpdate>>,
+    options: WireOptions,
+    pending: std::collections::VecDeque<Event>,
+    sent: bool,
+    done: bool,
+    sequence: u64,
+}
+impl StreamState {
+    fn chunk(&mut self, chunk: &str) -> Event {
+        let id = id(self.job, self.options.responses);
+        if self.options.responses {
+            let sequence = self.sequence;
+            self.sequence += 1;
+            documents::event(
+                "response.output_text.delta",
+                json!({"type":"response.output_text.delta","sequence_number":sequence,
+                "item_id":format!("msg_{}",self.job),"output_index":0,"content_index":0,"delta":chunk}),
+            )
+        } else {
+            Event::default().data(json!({"id":id,"object":"chat.completion.chunk","created":chrono::Utc::now().timestamp(),"model":self.options.model,
+                "choices":[{"index":0,"delta":{"content":chunk},"finish_reason":null}]}).to_string())
+        }
+    }
+    async fn terminal(&mut self) -> Result<()> {
+        let job = jobs::find(&self.app, self.tenant, self.job).await?;
+        if job.status != "COMPLETED" {
+            return Err(job.failed());
+        }
+        let content = jobs::content(&self.app, &job).await?;
+        if !self.sent {
+            let event = self.chunk(&content);
+            self.pending.push_back(event);
+        }
+        if self.options.responses {
+            let value = complete_doc(&job, &content, &self.options);
+            self.pending.push_back(documents::event("response.completed",json!({"type":"response.completed","sequence_number":self.sequence,"response":value})));
+        } else {
+            self.pending.push_back(Event::default().data(json!({"id":id(self.job,false),"object":"chat.completion.chunk",
+                "created":job.created_at.timestamp(),"model":job.resolved_model.as_deref().unwrap_or(&self.options.model),
+                "choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}).to_string()));
+            self.pending.push_back(Event::default().data("[DONE]"));
+        }
+        self.done = true;
+        Ok(())
+    }
+}
+fn stream_response(
+    app: App,
+    tenant: TenantId,
+    submitted: Submission,
+    options: WireOptions,
+) -> Response {
+    let mut state = StreamState {
+        app,
+        tenant,
+        job: submitted.id,
+        updates: submitted.updates,
+        options,
+        pending: Default::default(),
+        sent: false,
+        done: false,
+        sequence: 0,
+    };
+    if state.options.responses {
+        state.pending.push_back(documents::event("response.created",json!({"type":"response.created","sequence_number":0,
+            "response":{"id":id(state.job,true),"object":"response","model":state.options.model,"status":"in_progress","output":[]}})));
+        state.sequence = 1;
+    }
+    let events = stream::unfold(state, |mut state| async move {
+        loop {
+            if let Some(event) = state.pending.pop_front() {
+                return Some((Ok::<_, Infallible>(event), state));
+            }
+            if state.done {
+                return None;
+            }
+            if let Some(receiver) = &mut state.updates {
+                match tokio::time::timeout(Duration::from_millis(100), receiver.recv()).await {
+                    Ok(Ok(StreamUpdate::Chunk(chunk))) => {
+                        if !chunk.delta.is_empty() {
+                            state.sent = true;
+                            let event = state.chunk(&chunk.delta);
+                            state.pending.push_back(event);
+                        }
+                        if chunk.is_final && state.terminal().await.is_err() {
+                            return None;
+                        }
+                        continue;
+                    }
+                    Ok(Ok(StreamUpdate::Failed) | Err(broadcast::error::RecvError::Lagged(_))) => {
+                        return None;
+                    }
+                    Ok(Err(broadcast::error::RecvError::Closed)) => state.updates = None,
+                    Err(_) => {}
+                }
+            }
+            if state.app.stop.is_cancelled() {
+                return None;
+            }
+            match jobs::find(&state.app, state.tenant, state.job).await {
+                Ok(job) if job.finished_at.is_none() && job.deadline_at > chrono::Utc::now() => {}
+                Ok(job) if job.finished_at.is_none() => return None,
+                Ok(_) if state.updates.is_some() => {}
+                Ok(_) => {
+                    if state.sent || state.terminal().await.is_err() {
+                        return None;
+                    }
+                }
+                Err(_) => return None,
+            }
+            if state.updates.is_none() && !state.done {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+    });
+    documents::sse(events)
+}

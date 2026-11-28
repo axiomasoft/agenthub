@@ -18,7 +18,7 @@ pub struct UploadedFile {
     pub expires_at: DateTime<Utc>,
 }
 
-pub async fn register(pool: &PgPool, f: &UploadedFile) -> Result<(), DbError> {
+pub async fn register<'e>(db: impl sqlx::PgExecutor<'e>, f: &UploadedFile) -> Result<(), DbError> {
     if f.sha256.len() != 64 || !f.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(DbError::Invalid("SHA-256 digest"));
     }
@@ -36,10 +36,27 @@ pub async fn register(pool: &PgPool, f: &UploadedFile) -> Result<(), DbError> {
     .bind(f.size_bytes)
     .bind(&f.sha256)
     .bind(f.expires_at)
-    .execute(pool)
+    .execute(db)
     .await?;
     Ok(())
 }
+pub async fn lock_file(tx: &mut crate::Tx<'_>, id: Uuid, wait: bool) -> Result<bool, DbError> {
+    let key = "hashtextextended($1::uuid::text, 614)";
+    if wait {
+        sqlx::query(&format!("SELECT pg_advisory_xact_lock({key})"))
+            .bind(id)
+            .execute(&mut **tx)
+            .await?;
+        return Ok(true);
+    }
+    Ok(
+        sqlx::query_scalar(&format!("SELECT pg_try_advisory_xact_lock({key})"))
+            .bind(id)
+            .fetch_one(&mut **tx)
+            .await?,
+    )
+}
+
 pub async fn get(
     pool: &PgPool,
     tenant: TenantId,

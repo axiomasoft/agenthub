@@ -480,7 +480,7 @@ fn agy_agent(
     ))
 }
 
-fn is_slug(value: &str) -> bool {
+pub fn is_slug(value: &str) -> bool {
     value.starts_with(|c: char| c.is_ascii_alphanumeric())
         && value
             .bytes()

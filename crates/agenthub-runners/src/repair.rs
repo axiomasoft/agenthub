@@ -86,6 +86,7 @@ pub struct SmetaRepairExecutor {
     pub pricing: HashMap<String, HttpPricing>,
     pub abort: JobAbortLatch,
     pub ledger: Arc<JobLedger>,
+    pub(crate) cancel: tokio_util::sync::CancellationToken,
 }
 
 impl SmetaRepairExecutor {
@@ -101,6 +102,7 @@ impl SmetaRepairExecutor {
             database: None,
             abort: JobAbortLatch::default(),
             ledger: Arc::default(),
+            cancel: Default::default(),
         }
     }
     pub fn with_database(
@@ -114,6 +116,10 @@ impl SmetaRepairExecutor {
         }
         self.database = Some(db);
         Ok(self)
+    }
+    pub fn with_cancellation(mut self, cancel: tokio_util::sync::CancellationToken) -> Self {
+        self.cancel = cancel;
+        self
     }
     pub(crate) fn remaining(&self) -> std::time::Duration {
         (self.job.deadline_at - Utc::now())
@@ -129,12 +135,17 @@ impl SmetaRepairExecutor {
         &self,
         f: impl Future<Output = Result<T, RunnerError>>,
     ) -> Result<T, RunnerError> {
-        tokio::time::timeout(self.remaining(), f)
-            .await
-            .map_err(|_| self.deadline_error())?
+        tokio::select! {
+            biased;
+            () = self.cancel.cancelled() => Err(self.abort.record(DomainError::Cancelled)),
+            result = tokio::time::timeout(self.remaining(), f) => result.map_err(|_| self.deadline_error())?,
+        }
     }
     pub(crate) fn check(&self) -> Result<(), RunnerError> {
         self.abort.check()?;
+        if self.cancel.is_cancelled() {
+            return Err(self.abort.record(DomainError::Cancelled));
+        }
         if Utc::now() >= self.job.deadline_at {
             return Err(self.abort.record(DomainError::Timeout {
                 stage: TimeoutStage::JobDeadline,

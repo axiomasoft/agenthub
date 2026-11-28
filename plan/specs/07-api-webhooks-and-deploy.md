@@ -101,7 +101,7 @@
     ```
   - Ответ (`stream: false`): стандартный `chat.completion` (`id`, `object`, `created`, `model`, `choices[0].message`, `choices[0].finish_reason`, `usage.{prompt_tokens, completion_tokens, total_tokens, prompt_tokens_details.cached_tokens}`).
   - Ответ (`stream: true`): SSE `data: {"id":"...","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"..."},"finish_reason":null}]}\n\n` + `: ping\n\n` каждые 15 с + `data: [DONE]\n\n` (обрыв посреди потока завершает поток без склейки двух попыток; учёт ведётся через `MeteredChatStream`).
-- **`POST /v1/responses`:** поддерживаются `model`, `input`, `instructions`, `text.format` (`text|json_object|json_schema`), `max_output_tokens`, `stream`, `metadata`. Любое неизвестное/неподдерживаемое поле (`previous_response_id`, `background`, `audio`, `computer_use`) → `400` / `501` с `code: "unsupported_parameter"`.
+- **`POST /v1/responses`:** поддерживаются `model`, `input`, `instructions`, `text.format` (`text|json_object|json_schema`), `max_output_tokens` (только для разрешённых HTTP-маршрутов), `stream`, `metadata`. В `text.format` для `json_schema` поддерживаются поля `name` и `schema`. Любое неизвестное/неподдерживаемое поле (`previous_response_id`, `background`, `audio`, `computer_use`) → `400` / `501` с `code: "unsupported_parameter"`.
 - **`POST /mcp`** (Streamable HTTP MCP JSON-RPC 2.0, `mcp:invoke`): `initialize`, `tools/list`, `tools/call`.
 
 ### 2.4. Точные Admin API DTO и встроенная веб-админка (`assets/admin/{index.html, app.js}`)

@@ -1,25 +1,63 @@
 use agenthub_ingest::IngestError;
-use agenthub_sandbox::preflight::{host_only_command, worker};
-use std::{env, io, path::Path};
+use clap::{Parser, Subcommand};
+use std::{io, path::PathBuf};
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> io::Result<()> {
-    let args: Vec<_> = env::args().skip(1).collect();
-    match args.as_slice() {
-        [cmd, rest @ ..] if cmd == "sandbox-probe" => worker(rest),
-        [cmd, mode, flag, path]
-            if cmd == "preflight" && mode == "--host-only" && flag == "--config" =>
-        {
-            host_only_command(Path::new(path)).await
+#[derive(Parser)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    Serve {
+        #[arg(long)]
+        config: PathBuf,
+    },
+    Preflight {
+        #[arg(long)]
+        host_only: bool,
+        #[arg(long)]
+        config: PathBuf,
+    },
+    IngestWorker {
+        #[arg(long)]
+        spec: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+    },
+}
+
+fn main() -> agenthub_server::ServerResult<()> {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    if let [cmd, rest @ ..] = args.as_slice()
+        && cmd == "sandbox-probe"
+    {
+        return Ok(agenthub_sandbox::preflight::worker(rest)?);
+    }
+    let command = Cli::parse().command;
+    // Ingest workers run inside pids.max and need no per-CPU scheduler threads.
+    let mut runtime = if matches!(&command, Command::Serve { .. }) {
+        tokio::runtime::Builder::new_multi_thread()
+    } else {
+        tokio::runtime::Builder::new_current_thread()
+    };
+    runtime.enable_all().build()?.block_on(run(command))
+}
+
+async fn run(command: Command) -> agenthub_server::ServerResult<()> {
+    match command {
+        Command::Serve { config } => {
+            agenthub_server::init_tracing()?;
+            agenthub_server::serve(agenthub_server::load_config(&config)?).await
         }
-        [cmd, spec_flag, spec, out_flag, out]
-            if cmd == "ingest-worker" && spec_flag == "--spec" && out_flag == "--out" =>
-        {
-            agenthub_ingest::worker::run_worker(Path::new(spec), Path::new(out))
+        Command::Preflight { host_only, config } => {
+            agenthub_server::preflight(&agenthub_server::load_config(&config)?, host_only).await
+        }
+        Command::IngestWorker { spec, out } => {
+            agenthub_ingest::worker::run_worker(&spec, &out)
                 .await
-                .map(|_| ())
                 .map_err(|error| {
-                    // Parser errors may carry untrusted upload contents.
                     let code = match error {
                         IngestError::Invalid(_) => "ingest_invalid_input",
                         IngestError::Limit(_) => "ingest_limit_exceeded",
@@ -30,10 +68,8 @@ async fn main() -> io::Result<()> {
                         IngestError::Http(_) | IngestError::Join(_) => "ingest_processing_error",
                     };
                     io::Error::other(code)
-                })
+                })?;
+            Ok(())
         }
-        _ => Err(io::Error::other(
-            "expected preflight --host-only --config PATH or ingest-worker --spec PATH --out DIR",
-        )),
     }
 }

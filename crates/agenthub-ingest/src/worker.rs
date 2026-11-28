@@ -374,6 +374,15 @@ pub struct IngestSupervisor<'a> {
     pub ocr: &'a DoclingOcrConfig,
 }
 
+pub struct IngestJob<'a> {
+    pub upload: &'a Path,
+    pub staging: &'a Path,
+    pub snapshots: &'a Path,
+    pub job_id: Uuid,
+    pub registry: &'a UploadRegistry,
+    pub presets: &'a BTreeMap<PathBuf, String>,
+}
+
 impl IngestSupervisor<'_> {
     /// The upload directory contains server-generated UUID .bin files and the
     /// server-generated ingest_spec.json. Staging is private to this job.
@@ -386,6 +395,36 @@ impl IngestSupervisor<'_> {
         registry: &UploadRegistry,
         presets: &BTreeMap<PathBuf, String>,
     ) -> Result<PublishedSnapshot> {
+        self.run_cancellable(
+            IngestJob {
+                upload,
+                staging,
+                snapshots,
+                job_id,
+                registry,
+                presets,
+            },
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+    }
+
+    pub async fn run_cancellable(
+        &self,
+        job: IngestJob<'_>,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Result<PublishedSnapshot> {
+        let IngestJob {
+            upload,
+            staging,
+            snapshots,
+            job_id,
+            registry,
+            presets,
+        } = job;
+        if cancel.is_cancelled() {
+            return Err(io::Error::from(io::ErrorKind::Interrupted).into());
+        }
         let spec: IngestSpec = serde_json::from_slice(&read_artifact(
             upload,
             Path::new(SPEC_NAME),
@@ -402,7 +441,7 @@ impl IngestSupervisor<'_> {
                 "ingest spec does not match upload registry",
             ));
         }
-        self.run_isolated(upload, staging).await?;
+        self.run_isolated(upload, staging, cancel).await?;
         let root = staging.to_owned();
         let manifest = spawn_blocking(move || {
             validate_manifest(&read_artifact(
@@ -419,8 +458,11 @@ impl IngestSupervisor<'_> {
                 .iter()
                 .any(|file| file.detected_format == DetectedFormat::Pdf)
         {
-            self.add_ocr(staging, manifest, registry, &spec.limits)
-                .await?;
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Err(io::Error::from(io::ErrorKind::Interrupted).into()),
+                result = self.add_ocr(staging, manifest, registry, &spec.limits) => result?,
+            }
         }
         let (staging, snapshots) = (staging.to_owned(), snapshots.to_owned());
         let (registry, presets) = (registry.clone(), presets.clone());
@@ -430,7 +472,12 @@ impl IngestSupervisor<'_> {
         .await??)
     }
 
-    async fn run_isolated(&self, upload: &Path, staging: &Path) -> Result<()> {
+    async fn run_isolated(
+        &self,
+        upload: &Path,
+        staging: &Path,
+        stop: &tokio_util::sync::CancellationToken,
+    ) -> Result<()> {
         let sandbox = self.sandbox.clone();
         let timeout = self.worker_timeout;
         let profile = BwrapProfile::Ingest {
@@ -450,9 +497,14 @@ impl IngestSupervisor<'_> {
         // Dropping the caller closes the channel. The task that owns the
         // process and its cgroup stays alive until cleanup completes.
         let (caller, cancelled) = oneshot::channel();
-        let result = tokio::spawn(run_worker_process(sandbox, profile, timeout, cancelled)).await?;
-        drop(caller);
-        result
+        let mut process = tokio::spawn(run_worker_process(sandbox, profile, timeout, cancelled));
+        tokio::select! {
+            result = &mut process => result?,
+            () = stop.cancelled() => {
+                drop(caller);
+                process.await?
+            }
+        }
     }
 
     async fn add_ocr(

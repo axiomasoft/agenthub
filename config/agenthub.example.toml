@@ -1,13 +1,16 @@
 # Эталонная конфигурация agenthub-server (профиль systemd на хосте Linux).
-# Для Docker Compose используйте переопределения:
-#   server.bind_addr = "0.0.0.0:8080", sandbox.cgroup_mode = "fallback_pgroup", docling_ocr.base_url = "http://docling-ocr:8091"
+# В Docker Compose адрес в app_net, IP доверенного Nginx и параметры OCR задаются в docker-compose.yml.
 # Все секреты передаются СТРОГО через secret_ref (env:... или file:...).
 
 [server]
 bind_addr = "127.0.0.1:8080"
 node_id = "node-eu-1"
 shutdown_grace_secs = 30
-# Строгий allowlist Origin для WebSocket PTY (/admin/ws/pty/*) — совпадает с server_name админки в nginx.conf!
+# Заголовки админской аутентификации по умолчанию принимаются с loopback.
+# admin_proxy_ip = "127.0.0.1"
+# Точные браузерные Origin для MCP. Клиенты без заголовка Origin могут подключаться с Bearer.
+mcp_allowed_origins = []
+# Origin для WebSocket PTY совпадает с server_name админки в nginx.conf.
 admin_allowed_origins = ["https://admin.agenthub.internal"]
 admin_token_secret_ref = "env:AGENTHUB_ADMIN_TOKEN"
 client_key_pepper_secret_ref = "env:AGENTHUB_CLIENT_KEY_PEPPER"

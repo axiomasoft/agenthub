@@ -47,8 +47,8 @@ pub async fn create_job_idempotent(
     }
     sqlx::query(
         "INSERT INTO execution_jobs(id,tenant_id,node_id,caller_project,idempotency_key,
-        request_sha256,execution_mode,preset_slug,preset_version,request_manifest_path,deadline_at)
-        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)",
+        request_sha256,execution_mode,preset_slug,preset_version,request_manifest_path,deadline_at,upload_dir)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)",
     )
     .bind(job.job_id.0)
     .bind(job.tenant_id.0)
@@ -65,6 +65,7 @@ pub async fn create_job_idempotent(
     .bind(job.preset_version)
     .bind(manifest)
     .bind(job.deadline_at)
+    .bind(manifest.strip_suffix("/request_manifest.json").filter(|dir| !dir.is_empty()))
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -100,7 +101,9 @@ impl LockedJob {
         let eligible = match self.status.as_str() {
             "QUEUED" => self.owner_instance.is_none(),
             "INGESTING" => self.owner_instance.as_deref() == Some(owner),
-            "RUNNING" => allow_running && self.owner_instance.as_deref() == Some(owner),
+            "RUNNING" | "REPAIRING" => {
+                allow_running && self.owner_instance.as_deref() == Some(owner)
+            }
             _ => false,
         };
         if !eligible
@@ -136,12 +139,60 @@ pub(crate) async fn lock(
         })
 }
 
+#[derive(FromRow)]
+pub struct QueueEntry {
+    pub id: Uuid,
+    pub tenant_id: Uuid,
+    pub job_generation: i64,
+    pub request_manifest_path: String,
+    pub deadline_at: DateTime<Utc>,
+    pub preset_slug: Option<String>,
+    pub preset_version: Option<i32>,
+}
+
+/// Apply PAMWS tenant order with each preceding selection counted as an
+/// occupied slot. This lets a single batch distribute free workers across tenants.
+pub async fn dispatch_candidates(
+    pool: &PgPool,
+    node: &str,
+    active: &[Uuid],
+    slots: i64,
+) -> Result<Vec<QueueEntry>, DbError> {
+    Ok(sqlx::query_as(
+        "WITH queued AS (
+            SELECT j.*, row_number() OVER (PARTITION BY tenant_id ORDER BY created_at,id) AS position
+            FROM execution_jobs j WHERE node_id=$1 AND status='QUEUED' AND id<>ALL($2)
+        ), occupied AS (
+            SELECT tenant_id,count(*) AS slots FROM execution_jobs WHERE id=ANY($2) GROUP BY tenant_id
+        )
+        SELECT q.id,q.tenant_id,q.job_generation,q.request_manifest_path,q.deadline_at,q.preset_slug,q.preset_version
+        FROM queued q LEFT JOIN occupied o USING (tenant_id)
+        ORDER BY q.position+COALESCE(o.slots,0),q.created_at,q.id LIMIT $3",
+    )
+    .bind(node)
+    .bind(active)
+    .bind(slots)
+    .fetch_all(pool)
+    .await?)
+}
+
 pub async fn claim_job_for_ingest(
     pool: &PgPool,
     id: JobId,
     node: &str,
     owner: &str,
     expected_generation: i64,
+) -> Result<i64, DbError> {
+    claim_job_for_ingest_with_timeout(pool, id, node, owner, expected_generation, None).await
+}
+
+pub async fn claim_job_for_ingest_with_timeout(
+    pool: &PgPool,
+    id: JobId,
+    node: &str,
+    owner: &str,
+    expected_generation: i64,
+    queue_wait_secs: Option<i64>,
 ) -> Result<i64, DbError> {
     let mut tx = begin(pool).await?;
     let job = lock(&mut tx, id, true).await?;
@@ -150,12 +201,15 @@ pub async fn claim_job_for_ingest(
         return Err(DbError::LeaseLost);
     }
     let sql = "UPDATE execution_jobs SET status='INGESTING',owner_instance=$2,
-        job_generation=job_generation+1 WHERE id=$1 AND job_generation=$3 AND clock_timestamp()<deadline_at
+        job_generation=job_generation+1,ingest_started_at=COALESCE(ingest_started_at,clock_timestamp())
+        WHERE id=$1 AND job_generation=$3 AND clock_timestamp()<deadline_at
+        AND ($4::bigint IS NULL OR clock_timestamp()<created_at+make_interval(secs=>($4::bigint)::double precision))
         RETURNING job_generation";
     let generation = sqlx::query_scalar(sql)
         .bind(id.0)
         .bind(owner)
         .bind(expected_generation)
+        .bind(queue_wait_secs)
         .fetch_optional(&mut *tx)
         .await?
         .ok_or(DbError::DeadlineExceeded)?;
@@ -235,7 +289,7 @@ pub async fn mark_http_attempt_dispatched(
     job.check_claim(&job.node_id, owner, generation, true)?;
     let updated = sqlx::query(
         "UPDATE execution_attempts SET dispatched_at=clock_timestamp() FROM execution_jobs j
-        WHERE execution_attempts.id=$1 AND job_id=j.id AND j.id=$2 AND j.status='RUNNING'
+        WHERE execution_attempts.id=$1 AND job_id=j.id AND j.id=$2 AND j.status IN ('RUNNING','REPAIRING')
         AND route_tier='http_fallback' AND execution_attempts.status='RUNNING'
         AND dispatched_at IS NULL AND clock_timestamp()<j.deadline_at",
     )
@@ -311,7 +365,8 @@ pub async fn recover_ingest(
         THEN 'CANCELLED' WHEN clock_timestamp()>=deadline_at THEN 'FAILED' ELSE 'QUEUED' END AS status
         FROM execution_jobs WHERE id=$1)
         UPDATE execution_jobs j SET owner_instance=NULL,job_generation=job_generation+1,status=r.status,
-        error_code=CASE WHEN r.status='FAILED' THEN 'DEADLINE_EXCEEDED' END,
+        snapshot_dir=NULL,snapshot_sha256=NULL,
+        error_code=CASE WHEN r.status='FAILED' THEN 'timeout' END,
         finished_at=CASE WHEN r.status<>'QUEUED' THEN clock_timestamp() END FROM recovery r WHERE j.id=$1 RETURNING j.status";
     let status: String = sqlx::query_scalar(sql)
         .bind(id.0)

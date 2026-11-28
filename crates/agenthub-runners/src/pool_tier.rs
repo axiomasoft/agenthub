@@ -19,6 +19,9 @@ use chrono::Utc;
 use embacle::types::*;
 use std::{
     collections::HashSet,
+    ffi::OsString,
+    fs, io,
+    path::Path,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -97,6 +100,33 @@ impl CandidateRefusals {
             RunnerError::model_unavailable("no eligible CLI account")
         }
     }
+}
+
+// Take the inventory while holding slot zero. Keep credential rotations in
+// existing files and discard session files produced in the writable mount.
+fn profile_entries(profile: &Path) -> io::Result<HashSet<OsString>> {
+    fs::read_dir(profile)?
+        .map(|entry| entry.map(|entry| entry.file_name()))
+        .collect()
+}
+
+fn clean_profile(profile: &Path, baseline: &HashSet<OsString>) -> io::Result<()> {
+    for entry in fs::read_dir(profile)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let session_file = matches!(
+            name.to_str(),
+            Some("sessions" | "archived_sessions" | "history.jsonl" | "logs" | "hooks" | "plugins")
+        );
+        if session_file || !baseline.contains(&name) {
+            if entry.file_type()?.is_dir() {
+                fs::remove_dir_all(entry.path())?;
+            } else {
+                fs::remove_file(entry.path())?;
+            }
+        }
+    }
+    Ok(())
 }
 
 struct PinnedCli {
@@ -370,7 +400,24 @@ impl LlmProvider for PoolTierProvider {
                 cleanup_pending: Default::default(),
                 started: Default::default(),
             });
+            let baseline = profile_entries(&route.account.profile_dir).and_then(|baseline| {
+                clean_profile(&route.account.profile_dir, &baseline)?;
+                Ok(baseline)
+            });
             let first = self.repair.ledger.records().len();
+            let baseline = match baseline {
+                Ok(baseline) => baseline,
+                Err(_) => {
+                    let error = self.repair.abort.record(DomainError::StorageFault(
+                        "credential directory is unavailable".into(),
+                    ));
+                    let result = Err(error);
+                    db.finish_route(&[], &result, false, self.repair.abort.status().as_ref())
+                        .await
+                        .map_err(|e| self.repair.abort.record(e))?;
+                    return result;
+                }
+            };
             let result = self
                 .repair
                 .run(route.name, pinned.clone(), false, request)
@@ -386,6 +433,11 @@ impl LlmProvider for PoolTierProvider {
                     .evict_job(self.repair.job.job_id)
                     .await
                     .map_err(|e| self.repair.abort.record(e.into()))?;
+            }
+            if clean_profile(&route.account.profile_dir, &baseline).is_err() {
+                return Err(self.repair.abort.record(DomainError::StorageFault(
+                    "credential directory cleanup failed".into(),
+                )));
             }
             let error = pinned
                 .error

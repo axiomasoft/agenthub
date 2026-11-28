@@ -56,5 +56,8 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace --lib
 export TEST_DATABASE_URL="postgres://agenthub:agenthub@127.0.0.1:5432/agenthub_test"
 cargo test --workspace -- --test-threads=4
+# Для полной матрицы задайте TEST_AGENTHUB_NGINX и TEST_AGENTHUB_WEBHOOK_REDIRECT_URL.
+# Нужны Docker Compose с доступным daemon и user systemd с делегированием cgroup v2.
+cargo test -p agenthub-server --test phase6 -- --include-ignored --test-threads=1
 docker compose -f deploy/docker-compose.yml --profile ocr config --quiet
 ```

@@ -33,7 +33,7 @@ use tokio::{
     sync::{Mutex, mpsc, watch},
     time::Instant,
 };
-use tokio_util::sync::CancellationToken;
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use zeroize::Zeroizing;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -80,6 +80,8 @@ pub struct AuthManager {
     cgroups: CgroupManager,
     active: Arc<DashMap<AuthSessionId, Arc<ActiveAuthHandle>>>,
     ports: Arc<Mutex<()>>,
+    shutdown: CancellationToken,
+    tasks: TaskTracker,
 }
 fn db_error(e: DbError) -> AuthError {
     match e {
@@ -109,6 +111,8 @@ impl AuthManager {
             cgroups,
             active: Default::default(),
             ports: Default::default(),
+            shutdown: CancellationToken::new(),
+            tasks: TaskTracker::new(),
         })
     }
     fn handle(&self, id: AuthSessionId) -> Result<Arc<ActiveAuthHandle>, AuthError> {
@@ -148,7 +152,8 @@ impl AuthManager {
         // or cleaning up the lease even if the initiating HTTP client leaves.
         let manager = self.clone();
         let user = user.to_owned();
-        tokio::spawn(async move { manager.start_owned(account, flow, &user, refresh).await })
+        self.tasks
+            .spawn(async move { manager.start_owned(account, flow, &user, refresh).await })
             .await
             .map_err(fault)?
     }
@@ -160,6 +165,9 @@ impl AuthManager {
         user: &str,
         refresh: bool,
     ) -> Result<AuthSessionView, AuthError> {
+        if self.shutdown.is_cancelled() {
+            return Err(AuthError::Cancelled);
+        }
         let policy = agenthub_db::accounts::get(&self.pool, account)
             .await
             .map_err(db_error)?;
@@ -189,7 +197,7 @@ impl AuthManager {
         let id = AuthSessionId::new_v4();
         let expires_at = Utc::now() + chrono::Duration::minutes(5);
         let deadline = Instant::now() + Duration::from_secs(300);
-        let cancel = CancellationToken::new();
+        let cancel = self.shutdown.child_token();
         let (pty, terminal) = if flow == AuthFlowType::PtyCodePaste {
             let (pty, slave) = PtyFlow::open(deadline, cancel.clone())?;
             (Some(pty), Some(slave))
@@ -280,7 +288,7 @@ impl AuthManager {
         });
         self.active.insert(id, handle.clone());
         let manager = self.clone();
-        tokio::spawn(async move {
+        self.tasks.spawn(async move {
             let mut run = LoginRun {
                 manager: &manager,
                 handle: &handle,
@@ -395,6 +403,16 @@ impl AuthManager {
             .ok_or(invalid("not a PTY session"))?
             .attach()
     }
+    pub fn begin_shutdown(&self) {
+        self.shutdown.cancel();
+    }
+
+    pub async fn shutdown(&self) {
+        self.begin_shutdown();
+        self.tasks.close();
+        self.tasks.wait().await;
+    }
+
     pub async fn cancel_session(&self, id: AuthSessionId) -> Result<(), AuthError> {
         let h = self.handle(id)?;
         let mut updates = h.view.subscribe();
@@ -458,6 +476,9 @@ impl LoginRun<'_> {
             let _ = fs::remove_dir(&leaf.path);
         }
         heartbeat.abort();
+        if !heartbeat.is_finished() {
+            let _ = heartbeat.await;
+        }
         h.view.send_modify(|v| {
             v.state = status;
             v.user_code = None;

@@ -40,5 +40,15 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 thiserror.workspace = true
 
-[dev-dependencies]
+sqlx.workspace = true
+async-trait.workspace = true
+dashmap.workspace = true
+rand.workspace = true
+jsonschema.workspace = true
+nix = { workspace = true, features = ["user"] }
+
 tempfile = "3"
+
+[dev-dependencies]
+tokio-tungstenite = "0.29"
+zip.workspace = true

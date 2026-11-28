@@ -181,13 +181,38 @@ impl JobDatabase {
         };
         let path = if let Some(response) = response {
             let dir = self.results_dir.join(self.job.job_id.to_string());
-            tokio::fs::create_dir_all(&dir)
-                .await
-                .map_err(|e| DomainError::StorageFault(e.to_string()))?;
+            async {
+                use tokio::fs::{DirBuilder, File};
+                DirBuilder::new()
+                    .mode(0o700)
+                    .recursive(true)
+                    .create(&dir)
+                    .await?;
+                File::open(&self.results_dir).await?.sync_all().await?;
+                Ok::<_, std::io::Error>(())
+            }
+            .await
+            .map_err(|e| DomainError::StorageFault(e.to_string()))?;
             let path = dir.join(format!("{}.json", c.id));
-            tokio::fs::write(&path, &response.content)
-                .await
-                .map_err(|e| DomainError::StorageFault(e.to_string()))?;
+            let temp = dir.join(format!("{}.tmp", c.id));
+            async {
+                use tokio::{
+                    fs::{File, OpenOptions},
+                    io::AsyncWriteExt,
+                };
+                let mut artifact = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&temp)
+                    .await?;
+                artifact.write_all(response.content.as_bytes()).await?;
+                artifact.sync_all().await?;
+                tokio::fs::rename(&temp, &path).await?;
+                File::open(&dir).await?.sync_all().await
+            }
+            .await
+            .map_err(|e| DomainError::StorageFault(e.to_string()))?;
             Some(path)
         } else {
             None
@@ -202,7 +227,16 @@ impl JobDatabase {
             usage: &usage,
             duration_ms: Some(rec.duration_ms.try_into().unwrap_or(i32::MAX)),
             result_artifact_path: path.as_deref().and_then(|p| p.to_str()),
-            error_code: None,
+            error_code: match result {
+                AttemptResult::Completed => None,
+                AttemptResult::RateLimited => Some("quota_exhausted"),
+                AttemptResult::AuthExpired => Some("auth_required"),
+                AttemptResult::ValidationFailed => Some("validation_failed"),
+                AttemptResult::Timeout => Some("timeout"),
+                AttemptResult::Cancelled => Some("cancelled"),
+                AttemptResult::UnknownOutcome => Some("unknown_outcome"),
+                _ => Some("provider_error"),
+            },
             error_message: None,
         };
         let next_id = AttemptId::new_v4();

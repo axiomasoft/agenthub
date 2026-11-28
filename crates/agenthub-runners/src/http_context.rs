@@ -17,6 +17,7 @@ pub(crate) fn allowed(job: &JobContext) -> bool {
 }
 #[derive(Deserialize)]
 struct Manifest {
+    files: Option<Vec<serde_json::Value>>,
     normalized_artifacts: Vec<Artifact>,
 }
 #[derive(Deserialize)]
@@ -63,11 +64,17 @@ impl HttpFallbackContextBuilder {
         req.model = Some(model.into());
         req.messages
             .insert(0, ChatMessage::system(&self.compiled_system_prompt));
-        let task = read(Path::new("task_instructions.md"), max_chars)?;
         let manifest = read(Path::new("manifest.json"), max_chars)?;
         let parsed: Manifest = serde_json::from_str(&manifest)
             .map_err(|e| RunnerError::invalid_request(e.to_string()))?;
-        let mut context = format!("task_instructions.md\n{task}\nmanifest.json\n{manifest}\n");
+        let chat_only = parsed.files.as_ref().is_some_and(|files| files.is_empty())
+            && !base.messages.is_empty();
+        let mut context = if chat_only {
+            String::new()
+        } else {
+            let task = read(Path::new("task_instructions.md"), max_chars)?;
+            format!("task_instructions.md\n{task}\nmanifest.json\n{manifest}\n")
+        };
         let mut chars = context.chars().count() as u64;
         for file in parsed.normalized_artifacts {
             let path = file
@@ -89,7 +96,9 @@ impl HttpFallbackContextBuilder {
             }
             context.push_str(&segment);
         }
-        req.messages.push(ChatMessage::user(context));
+        if !context.is_empty() {
+            req.messages.push(ChatMessage::user(context));
+        }
         if job.schema_path.is_some() {
             let schema = serde_json::from_str(&read(Path::new("schema.json"), max_chars)?)
                 .map_err(|e| RunnerError::invalid_request(e.to_string()))?;

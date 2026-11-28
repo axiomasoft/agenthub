@@ -491,8 +491,24 @@ async fn fenced_publication_late_probe_and_outbox_redelivery() -> TestResult {
         .bind(events[0].event_id)
         .execute(&db.pool)
         .await?;
-    let again = outbox::claim_pending_batch(&db.pool, 10, &events[0].claimed_by, 30).await?;
+    assert!(
+        outbox::delivery_window(&db.pool, &events[0])
+            .await?
+            .is_none()
+    );
+    let mut again = outbox::claim_pending_batch(&db.pool, 10, &events[0].claimed_by, 30).await?;
     assert_eq!(again.len(), 1);
+    again[0].claim_expires_at = Utc::now() - TimeDelta::days(2);
+    let (enabled, timestamp, remaining_ms) = outbox::delivery_window(&db.pool, &again[0])
+        .await?
+        .ok_or("valid database claim was rejected")?;
+    assert!(enabled);
+    assert!(timestamp > 0 && (1..=30_000).contains(&remaining_ms));
+    assert!(
+        outbox::delivery_window(&db.pool, &events[0])
+            .await?
+            .is_none()
+    );
     assert!(
         !outbox::finish_delivery(&db.pool, &events[0], outbox::DeliveryResult::Delivered(200))
             .await?
@@ -502,8 +518,30 @@ async fn fenced_publication_late_probe_and_outbox_redelivery() -> TestResult {
             .await?
     );
     assert!(
-        outbox::finish_delivery(&db.pool, &events[1], outbox::DeliveryResult::Delivered(204))
+        outbox::finish_delivery(
+            &db.pool,
+            &events[1],
+            outbox::DeliveryResult::Retry {
+                delay_secs: 120,
+                http_status: Some(503),
+                error: "retry_fixture",
+            }
+        )
+        .await?
+    );
+    let retry_due: bool = sqlx::query_scalar(
+        "SELECT status='PENDING' AND next_attempt_at BETWEEN
+        clock_timestamp()+interval '110 seconds' AND clock_timestamp()+interval '120 seconds'
+        FROM webhook_outbox WHERE event_id=$1",
+    )
+    .bind(events[1].event_id)
+    .fetch_one(&db.pool)
+    .await?;
+    assert!(retry_due);
+    assert!(
+        outbox::claim_pending_batch(&db.pool, 10, "other", 30)
             .await?
+            .is_empty()
     );
     db.close().await
 }
@@ -1336,5 +1374,67 @@ async fn auth_lock_timeout_leaves_challenge_available_for_retry() -> TestResult 
     .fetch_one(&db.pool)
     .await?;
     assert_eq!(after, ("SUCCEEDED".into(), "RELEASED".into(), 102, 2, 1));
+    db.close().await
+}
+
+#[tokio::test]
+async fn dispatch_balances_tenants_and_obeys_queue_wait_at_claim() -> TestResult {
+    let db = Database::open().await?;
+    let first = TenantId::new_v4();
+    let second = TenantId::new_v4();
+    let a1 = new_job(&db.pool, first).await?;
+    let a2 = new_job(&db.pool, first).await?;
+    let a3 = new_job(&db.pool, first).await?;
+    let b1 = new_job(&db.pool, second).await?;
+    let b2 = new_job(&db.pool, second).await?;
+    let ids = |rows: Vec<jobs::QueueEntry>| rows.into_iter().map(|row| row.id).collect::<Vec<_>>();
+
+    assert_eq!(
+        ids(jobs::dispatch_candidates(&db.pool, "node", &[], 3).await?),
+        [a1.job_id.0, b1.job_id.0, a2.job_id.0]
+    );
+    let active = jobs::claim_job_for_ingest_with_timeout(
+        &db.pool,
+        a1.job_id,
+        "node",
+        "fixture",
+        0,
+        Some(60),
+    )
+    .await?;
+    assert_eq!(active, 1);
+    assert_eq!(
+        ids(jobs::dispatch_candidates(&db.pool, "node", &[a1.job_id.0], 3).await?),
+        [b1.job_id.0, a2.job_id.0, b2.job_id.0]
+    );
+    sqlx::query(
+        "UPDATE execution_jobs SET created_at=clock_timestamp()-interval '2 minutes' WHERE id=$1",
+    )
+    .bind(a3.job_id.0)
+    .execute(&db.pool)
+    .await?;
+    assert!(matches!(
+        jobs::claim_job_for_ingest_with_timeout(
+            &db.pool,
+            a3.job_id,
+            "node",
+            "fixture",
+            0,
+            Some(60)
+        )
+        .await,
+        Err(DbError::DeadlineExceeded),
+    ));
+    assert!(matches!(
+        lease::finalize_job_terminal_no_attempt(
+            &db.pool,
+            TerminalNoAttempt::QueuedTimeout {
+                job_id: a3.job_id,
+                queue_wait_secs: 60,
+            }
+        )
+        .await?,
+        FinalizeOutcome::Published { .. },
+    ));
     db.close().await
 }

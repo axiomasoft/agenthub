@@ -1,0 +1,562 @@
+use agenthub_auth::{AuthFlowType, AuthManager, AuthSessionView, pty_flow::PtyWsBridgeHandle};
+use agenthub_core::{
+    AuthSessionId, TenantId,
+    models::{AccountPolicy, AccountStatus, AgentPreset, ContractTier, ProviderKind},
+};
+use agenthub_db::{accounts, lease::ProfileOwner, presets, ws_tickets};
+use agenthub_runners::prober::{self, ProbeTrigger};
+use axum::{
+    Extension, Json,
+    extract::{
+        Path, Query, State, WebSocketUpgrade,
+        rejection::JsonRejection,
+        ws::{Message, WebSocket},
+    },
+    http::{HeaderMap, StatusCode, header},
+    response::{Html, IntoResponse, Response},
+};
+use chrono::{TimeDelta, Utc};
+use rand::{RngCore, rngs::OsRng};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+use crate::{
+    App,
+    auth_mw::{self, Admin, header_str},
+    error::{ApiError, Result},
+    execution::SandboxResources,
+    lifecycle, storage,
+};
+
+const HTML: &str = include_str!("../../../../assets/admin/index.html");
+const JS: &str = include_str!("../../../../assets/admin/app.js");
+
+pub async fn index(headers: HeaderMap) -> Result<Response> {
+    auth_mw::verified(&headers)?;
+    Ok(([
+        (header::CONTENT_SECURITY_POLICY,"default-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self' wss:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"),
+        (header::CACHE_CONTROL,"no-store"),
+        (header::REFERRER_POLICY,"no-referrer"),
+        (header::X_CONTENT_TYPE_OPTIONS,"nosniff"),
+    ],Html(HTML)).into_response())
+}
+
+pub async fn app_js(headers: HeaderMap) -> Result<Response> {
+    auth_mw::verified(&headers)?;
+    Ok((
+        [
+            (
+                header::CONTENT_TYPE,
+                "application/javascript; charset=utf-8",
+            ),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        JS,
+    )
+        .into_response())
+}
+
+pub async fn list_accounts(State(app): State<App>) -> Result<Json<Value>> {
+    let data:Vec<Value> = sqlx::query_scalar("SELECT to_jsonb(a)-ARRAY['profile_dir','secret_ref','metadata','lease_generation','auth_generation']::text[]
+        FROM cli_accounts a ORDER BY created_at DESC,id LIMIT 200").fetch_all(&app.db).await?;
+    Ok(Json(json!({"data":data,"node_id":app.cfg.server.node_id})))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AccountBody {
+    provider: ProviderKind,
+    contract_tier: ContractTier,
+    email_label: String,
+    node_id: String,
+    owner_tenant_id: Option<TenantId>,
+    #[serde(default)]
+    allowed_tenants: Vec<TenantId>,
+    #[serde(default)]
+    allow_shared_tenants: bool,
+    #[serde(default)]
+    allow_auto_failover_on_429: bool,
+    #[serde(default)]
+    allow_background_probe: bool,
+    #[serde(default)]
+    allow_external_data_egress: bool,
+    default_quota_scope_id: String,
+    #[serde(default)]
+    allowed_models: Vec<String>,
+    #[serde(default)]
+    denied_models: Vec<String>,
+}
+
+pub async fn create_account(
+    State(app): State<App>,
+    body: std::result::Result<Json<AccountBody>, JsonRejection>,
+) -> Result<(StatusCode, Json<Value>)> {
+    let Json(body) = body?;
+    if body.provider == ProviderKind::OpenAiCompatible
+        || body.node_id != app.cfg.server.node_id
+        || body.email_label.trim().is_empty()
+        || body.default_quota_scope_id.trim().is_empty()
+    {
+        return Err(ApiError::invalid(
+            "Provide a CLI provider, local node, email label and quota scope",
+        ));
+    }
+    if body.contract_tier == ContractTier::PersonalSubscription
+        && (body.allow_shared_tenants || body.owner_tenant_id.is_none())
+    {
+        return Err(ApiError::denied(
+            "Personal subscriptions require an owner tenant and explicit tenant access",
+        ));
+    }
+    let account_id = Uuid::new_v4();
+    let policy = AccountPolicy {
+        account_id: account_id.into(),
+        provider: body.provider,
+        contract_tier: body.contract_tier,
+        node_id: body.node_id,
+        profile_dir: app.cfg.storage.profiles_dir.join(account_id.to_string()),
+        secret_ref: None,
+        status: AccountStatus::PendingAuth,
+        owner_tenant_id: body.owner_tenant_id,
+        allowed_tenants: body.allowed_tenants,
+        allow_shared_tenants: body.allow_shared_tenants,
+        allow_auto_failover_on_429: body.allow_auto_failover_on_429,
+        allow_background_probe: body.allow_background_probe,
+        allow_external_data_egress: body.allow_external_data_egress,
+        quota_scope_id: body.default_quota_scope_id,
+        allowed_models: body.allowed_models,
+        denied_models: body.denied_models,
+        max_reasoning_effort: None,
+        max_concurrency: 1,
+        lease_generation: 0,
+        auth_generation: 0,
+        cooldown_until: None,
+    };
+    accounts::create(&app.db, &policy, &body.email_label).await?;
+    let created_at: chrono::DateTime<Utc> =
+        sqlx::query_scalar("SELECT created_at FROM cli_accounts WHERE id=$1")
+            .bind(account_id)
+            .fetch_one(&app.db)
+            .await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(
+            json!({"account_id":account_id,"provider":policy.provider,"contract_tier":policy.contract_tier,
+        "email_label":body.email_label,"node_id":policy.node_id,"status":policy.status,
+        "default_quota_scope_id":policy.quota_scope_id,"created_at":created_at}),
+        ),
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EligibilityBody {
+    allow_shared_tenants: bool,
+    allow_auto_failover_on_429: bool,
+    allow_background_probe: bool,
+    allow_external_data_egress: bool,
+}
+
+pub async fn update_eligibility(
+    State(app): State<App>,
+    Path(id): Path<Uuid>,
+    body: std::result::Result<Json<EligibilityBody>, JsonRejection>,
+) -> Result<StatusCode> {
+    let Json(body) = body?;
+    let account = accounts::get(&app.db, id.into()).await?;
+    if body.allow_shared_tenants && account.contract_tier == ContractTier::PersonalSubscription {
+        return Err(ApiError::denied(
+            "Personal subscriptions cannot enable shared tenants",
+        ));
+    }
+    sqlx::query("UPDATE cli_accounts SET allow_shared_tenants=$2,allow_auto_failover_on_429=$3,
+        allow_background_probe=$4,allow_external_data_egress=$5,updated_at=clock_timestamp() WHERE id=$1")
+        .bind(id).bind(body.allow_shared_tenants).bind(body.allow_auto_failover_on_429).bind(body.allow_background_probe)
+        .bind(body.allow_external_data_egress).execute(&app.db).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn probe(State(app): State<App>, Path(id): Path<Uuid>) -> Result<Json<Value>> {
+    let account = accounts::get(&app.db, id.into()).await?;
+    let bundle = lifecycle::bundle(&app.cfg, account.provider)
+        .ok_or_else(|| ApiError::invalid("CLI bundle is disabled"))?;
+    let sandbox = SandboxResources::new(&app, bundle)?;
+    let owner = ProfileOwner {
+        account_id: id.into(),
+        node_id: app.cfg.server.node_id.clone(),
+        owner_instance: app.owner.clone(),
+        cgroup_path: sandbox
+            .sandbox
+            .leaf
+            .as_ref()
+            .map(|leaf| leaf.path.to_string_lossy().into_owned()),
+        ttl_secs: app
+            .cfg
+            .leases
+            .ttl_secs
+            .try_into()
+            .map_err(|_| ApiError::internal())?,
+    };
+    let deadline = std::time::Duration::from_secs(app.cfg.timeouts.probe_rpc_timeout_secs);
+    let result = prober::probe_cancellable(
+        &app.db,
+        &owner,
+        &sandbox.sandbox,
+        ProbeTrigger::Admin,
+        deadline,
+        &app.stop,
+    )
+    .await?;
+    let windows: Vec<_> = result.into_iter().flat_map(|result|result.windows)
+        .map(|window|json!({"group":window.group,"seconds":window.seconds,"used_fraction":window.used_fraction,"resets_at":window.resets_at})).collect();
+    Ok(Json(json!({"windows":windows})))
+}
+
+pub async fn list_presets(State(app): State<App>) -> Result<Json<Value>> {
+    let data:Vec<Value> = sqlx::query_scalar("SELECT jsonb_build_object('slug',slug,'version',version,'title',title,'created_at',created_at)
+        FROM agent_presets WHERE is_latest ORDER BY slug LIMIT 200").fetch_all(&app.db).await?;
+    Ok(Json(json!({"data":data})))
+}
+
+pub async fn publish_preset(
+    State(app): State<App>,
+    Path(slug): Path<String>,
+    body: std::result::Result<Json<Value>, JsonRejection>,
+) -> Result<(StatusCode, Json<Value>)> {
+    let Json(mut body) = body?;
+    if slug.is_empty()
+        || slug.len() > 128
+        || !slug
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+    {
+        return Err(ApiError::invalid("Invalid preset slug"));
+    }
+    let dto = body
+        .as_object_mut()
+        .ok_or_else(|| ApiError::invalid("Expected a preset object"))?;
+    let supported = [
+        "title",
+        "system_prompt",
+        "preferred_models",
+        "reasoning_effort",
+        "max_reasoning_effort",
+        "sandbox_policy",
+        "allowed_tools",
+        "skills_enabled",
+        "mcp_servers",
+        "default_json_schema",
+        "enable_smeta_validator",
+        "max_repair_turns",
+        "methodology_config",
+    ];
+    if let Some(name) = dto.keys().find(|name| !supported.contains(&name.as_str())) {
+        return Err(ApiError::unsupported(name));
+    }
+    dto.insert("slug".into(), json!(slug));
+    dto.insert("version".into(), json!(1));
+    let mut preset: AgentPreset =
+        serde_json::from_value(body).map_err(|_| ApiError::invalid("Invalid preset parameters"))?;
+    if preset.title.trim().is_empty()
+        || preset.system_prompt.trim().is_empty()
+        || preset.reasoning_effort > preset.max_reasoning_effort
+        || preset.max_repair_turns > 2
+        || (preset.enable_smeta_validator && preset.methodology_config.is_none())
+    {
+        return Err(ApiError::invalid("Invalid preset policy"));
+    }
+    if let Some(schema) = &preset.default_json_schema {
+        if schema.to_string().len() as u64 > app.cfg.ingest_limits.max_schema_bytes {
+            return Err(storage::too_large());
+        }
+        agenthub_core::validation::validate_json_schema(schema)?;
+    }
+    let version = presets::publish(&app.db, &preset).await?;
+    preset.version = version;
+    let hash =
+        super::documents::hash(serde_json::to_value(&preset).map_err(|_| ApiError::internal())?);
+    let created_at: chrono::DateTime<Utc> =
+        sqlx::query_scalar("SELECT created_at FROM agent_presets WHERE slug=$1 AND version=$2")
+            .bind(&slug)
+            .bind(version)
+            .fetch_one(&app.db)
+            .await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({"slug":slug,"version":version,"title":preset.title,
+        "effective_preset_hash":format!("sha256:{hash}"),"created_at":created_at})),
+    ))
+}
+
+pub async fn list_jobs(State(app): State<App>) -> Result<Json<Value>> {
+    let data:Vec<Value> = sqlx::query_scalar("SELECT jsonb_build_object('job_id',id,'tenant_id',tenant_id,'node_id',node_id,
+        'status',status,'resolved_route',resolved_route,'preset_slug',preset_slug,'preset_version',preset_version,'created_at',created_at)
+        FROM execution_jobs ORDER BY created_at DESC,id LIMIT 200").fetch_all(&app.db).await?;
+    Ok(Json(json!({"data":data})))
+}
+
+fn manager(app: &App) -> Result<&AuthManager> {
+    app.auth.as_ref().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "auth_unavailable",
+            "Auth sandbox unavailable",
+        )
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Activation {
+    flow_type: String,
+}
+fn flow(value: &str) -> Result<AuthFlowType> {
+    match value {
+        "device_code" => Ok(AuthFlowType::DeviceCode),
+        "loopback_relay" => Ok(AuthFlowType::LoopbackRelay),
+        "pty_code_paste" => Ok(AuthFlowType::PtyCodePaste),
+        _ => Err(ApiError::invalid("Unknown OAuth flow")),
+    }
+}
+
+pub async fn activate(
+    State(app): State<App>,
+    Extension(admin): Extension<Admin>,
+    Path(id): Path<Uuid>,
+    body: std::result::Result<Json<Activation>, JsonRejection>,
+) -> Result<Json<AuthSessionView>> {
+    let Json(body) = body?;
+    if admin.0.is_empty() {
+        return Err(auth_mw::unauthorized());
+    }
+    Ok(Json(
+        manager(&app)?
+            .start_activation(id.into(), flow(&body.flow_type)?, &admin.0)
+            .await?,
+    ))
+}
+
+pub async fn refresh(
+    State(app): State<App>,
+    Extension(admin): Extension<Admin>,
+    Path(id): Path<Uuid>,
+    body: std::result::Result<Json<Activation>, JsonRejection>,
+) -> Result<Json<AuthSessionView>> {
+    let Json(body) = body?;
+    if admin.0.is_empty() {
+        return Err(auth_mw::unauthorized());
+    }
+    Ok(Json(
+        manager(&app)?
+            .start_refresh(id.into(), flow(&body.flow_type)?, &admin.0)
+            .await?,
+    ))
+}
+
+async fn owner(
+    app: &App,
+    id: Uuid,
+    admin: &Admin,
+) -> Result<(String, String, chrono::DateTime<Utc>)> {
+    if admin.0.is_empty() {
+        return Err(auth_mw::unauthorized());
+    }
+    sqlx::query_as("SELECT flow_type,state,expires_at FROM auth_sessions WHERE id=$1 AND initiated_by=$2 AND node_id=$3")
+        .bind(id).bind(&admin.0).bind(&app.cfg.server.node_id).fetch_optional(&app.db).await?.ok_or_else(ApiError::missing)
+}
+
+pub async fn session(
+    State(app): State<App>,
+    Extension(admin): Extension<Admin>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<Value>> {
+    let (flow_type, state, expires_at) = owner(&app, id, &admin).await?;
+    if let Some(view) = app
+        .auth
+        .as_ref()
+        .and_then(|auth| auth.session_view(id.into()).ok())
+    {
+        return Ok(Json(
+            serde_json::to_value(view).map_err(|_| ApiError::internal())?,
+        ));
+    }
+    Ok(Json(
+        json!({"session_id":id,"flow_type":flow_type,"state":state,"expires_at":expires_at,
+        "auth_url":null,"user_code":null,"callback_port":null}),
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Callback {
+    pasted_url: String,
+}
+pub async fn callback(
+    State(app): State<App>,
+    Extension(admin): Extension<Admin>,
+    Path(id): Path<Uuid>,
+    body: std::result::Result<Json<Callback>, JsonRejection>,
+) -> Result<Json<AuthSessionView>> {
+    let (flow, state, _) = owner(&app, id, &admin).await?;
+    if flow != "loopback_relay" || state != "WAITING_USER" {
+        return Err(ApiError::invalid(
+            "OAuth callback session is expired or consumed",
+        ));
+    }
+    let Json(body) = body?;
+    let result = manager(&app)?
+        .submit_callback_url(id.into(), &body.pasted_url)
+        .await;
+    match result {
+        Err(agenthub_auth::AuthError::NotFound(_)) => {
+            Err(ApiError::invalid("OAuth callback session is unavailable"))
+        }
+        result => Ok(Json(result?)),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OAuthCode {
+    code: String,
+}
+pub async fn code(
+    State(app): State<App>,
+    Extension(admin): Extension<Admin>,
+    Path(id): Path<Uuid>,
+    body: std::result::Result<Json<OAuthCode>, JsonRejection>,
+) -> Result<Json<AuthSessionView>> {
+    owner(&app, id, &admin).await?;
+    let Json(body) = body?;
+    Ok(Json(
+        manager(&app)?.submit_code(id.into(), &body.code).await?,
+    ))
+}
+
+pub async fn cancel_auth(
+    State(app): State<App>,
+    Extension(admin): Extension<Admin>,
+    Path(id): Path<Uuid>,
+) -> Result<StatusCode> {
+    owner(&app, id, &admin).await?;
+    manager(&app)?.cancel_session(id.into()).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn issue_ticket(
+    State(app): State<App>,
+    Extension(admin): Extension<Admin>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<Value>> {
+    let (flow, state, deadline) = owner(&app, id, &admin).await?;
+    if flow != "pty_code_paste"
+        || !matches!(state.as_str(), "STARTING" | "WAITING_USER")
+        || deadline <= Utc::now()
+    {
+        return Err(ApiError::conflict("PTY session is unavailable"));
+    }
+    let mut bytes = [0; 32];
+    OsRng
+        .try_fill_bytes(&mut bytes)
+        .map_err(|_| ApiError::internal())?;
+    let ticket = format!("wst_{}", hex::encode(bytes));
+    let expires_at = (Utc::now() + TimeDelta::seconds(30)).min(deadline);
+    ws_tickets::issue(
+        &app.db,
+        &storage::digest(ticket.as_bytes()),
+        &admin.0,
+        id.into(),
+        expires_at,
+    )
+    .await?;
+    Ok(Json(
+        json!({"ticket":ticket,"auth_session_id":id,"expires_at":expires_at,
+        "ws_url":format!("/admin/ws/pty/{id}?ticket={ticket}")}),
+    ))
+}
+
+#[derive(Deserialize)]
+pub struct Ticket {
+    ticket: String,
+}
+
+pub async fn websocket(
+    State(app): State<App>,
+    Path(id): Path<Uuid>,
+    headers: HeaderMap,
+    ticket: std::result::Result<Query<Ticket>, axum::extract::rejection::QueryRejection>,
+    ws: std::result::Result<
+        WebSocketUpgrade,
+        axum::extract::ws::rejection::WebSocketUpgradeRejection,
+    >,
+) -> Result<Response> {
+    let admin = auth_mw::identity(&headers)?;
+    if !header_str(&headers, "origin").is_some_and(|origin| {
+        app.cfg
+            .server
+            .admin_allowed_origins
+            .iter()
+            .any(|allowed| allowed == origin)
+    }) {
+        return Err(ApiError::denied("Origin is not allowed"));
+    }
+    let ws = ws.map_err(|_| ApiError::invalid("WebSocket upgrade required"))?;
+    let Query(ticket) = ticket.map_err(|_| ApiError::conflict("Invalid WebSocket ticket"))?;
+    if ticket.ticket.len() != 68 {
+        return Err(ApiError::conflict("Invalid WebSocket ticket"));
+    }
+    let session = AuthSessionId(id);
+    if ws_tickets::redeem_ticket_once(
+        &app.db,
+        &storage::digest(ticket.ticket.as_bytes()),
+        &admin.0,
+        session,
+    )
+    .await?
+    .is_none()
+    {
+        return Err(ApiError::conflict(
+            "WebSocket ticket is invalid, expired or redeemed",
+        ));
+    }
+    let bridge = manager(&app)?
+        .attach_ws_pty(session)
+        .await
+        .map_err(|_| ApiError::conflict("PTY is unavailable or already attached"))?;
+    let stop = app.stop.clone();
+    Ok(ws
+        .max_frame_size(4096)
+        .max_message_size(4096)
+        .on_upgrade(move |socket| bridge_pty(socket, bridge, stop)))
+}
+
+async fn bridge_pty(mut socket: WebSocket, mut pty: PtyWsBridgeHandle, stop: CancellationToken) {
+    loop {
+        tokio::select! {
+            () = stop.cancelled() => break,
+            output = pty.read() => match output {
+                Ok(data) => {
+                    let send = socket.send(Message::Binary(data.into()));
+                    if !tokio::time::timeout(std::time::Duration::from_secs(5),send).await.is_ok_and(|value|value.is_ok()) { break; }
+                }
+                Err(_) => break,
+            },
+            message = socket.recv() => {
+                let write = match message {
+                    Some(Ok(Message::Text(data))) => pty.write(data.as_bytes()).await,
+                    Some(Ok(Message::Binary(data))) => pty.write(&data).await,
+                    Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
+                    _ => break,
+                };
+                if write.is_err() { break; }
+            }
+        }
+    }
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        socket.send(Message::Close(None)),
+    )
+    .await;
+}

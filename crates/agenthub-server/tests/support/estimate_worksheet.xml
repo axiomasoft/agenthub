@@ -1,0 +1,10 @@
+<worksheet><dimension ref="A1:L8"/><sheetData>
+<row r="1"><c r="A1" t="inlineStr"><is><t>№ п/п</t></is></c><c r="B1" t="inlineStr"><is><t>Код</t></is></c><c r="C1" t="inlineStr"><is><t>Наименование</t></is></c><c r="D1" t="inlineStr"><is><t>Ед. изм.</t></is></c><c r="E1" t="inlineStr"><is><t>Операция</t></is></c><c r="F1" t="inlineStr"><is><t>Расчёт</t></is></c><c r="H1" t="inlineStr"><is><t>Итого</t></is></c><c r="I1" t="inlineStr"><is><t>Коэффициент</t></is></c><c r="J1" t="inlineStr"><is><t>Индекс</t></is></c><c r="K1" t="inlineStr"><is><t>Материалы</t></is></c><c r="L1" t="inlineStr"><is><t>Примечание</t></is></c></row>
+<row r="2"><c r="F2" t="inlineStr"><is><t>Количество</t></is></c><c r="G2" t="inlineStr"><is><t>Цена за единицу</t></is></c><c r="H2" t="inlineStr"><is><t>Текущая стоимость</t></is></c></row>
+<row r="3"><c r="A3" t="inlineStr"><is><t>Раздел 1. Земляные работы</t></is></c></row>
+<row r="4"><c r="A4"><v>1</v></c><c r="F4"><v>10</v></c><c r="G4"><v>1200.00</v></c><c r="H4"><f>F2*G2</f><v>12000.00</v></c></row>
+<row r="5"><c r="A5"><v>2</v></c><c r="F5"><v>1</v></c><c r="G5"><v>1000.00</v></c><c r="H5"><v>1001.00</v></c></row>
+<row r="6"><c r="H6"><f>F6*G6</f></c></row>
+<row r="7"><c r="A7" t="inlineStr"><is><t>Итого по разделу 1</t></is></c><c r="H7"><v>13001.00</v></c></row>
+<row r="8"><c r="A8" t="inlineStr"><is><t>Всего по смете</t></is></c><c r="H8"><v>15601.20</v></c></row>
+</sheetData><mergeCells count="2"><mergeCell ref="A1:A2"/><mergeCell ref="F1:G1"/></mergeCells></worksheet>

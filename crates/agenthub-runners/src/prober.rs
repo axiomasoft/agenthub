@@ -176,6 +176,28 @@ pub async fn probe(
     trigger: ProbeTrigger,
     rpc_timeout: Duration,
 ) -> Result<Option<ProbeResult>, DbError> {
+    probe_cancellable(
+        db,
+        owner,
+        sandbox,
+        trigger,
+        rpc_timeout,
+        &tokio_util::sync::CancellationToken::new(),
+    )
+    .await
+}
+
+pub async fn probe_cancellable(
+    db: &PgPool,
+    owner: &ProfileOwner,
+    sandbox: &CliSandbox,
+    trigger: ProbeTrigger,
+    rpc_timeout: Duration,
+    stop: &tokio_util::sync::CancellationToken,
+) -> Result<Option<ProbeResult>, DbError> {
+    if stop.is_cancelled() {
+        return Err(DbError::Cancelled);
+    }
     let account = agenthub_db::accounts::get(db, owner.account_id).await?;
     if !trigger.eligible(&account, Utc::now()) {
         return Ok(None);
@@ -247,6 +269,7 @@ pub async fn probe(
                 }
             };
             let r = tokio::select! {
+                () = stop.cancelled() => Err(DbError::Cancelled),
                 _=heartbeat.lost.cancelled()=>Err(DbError::LeaseLost),
                 r=tokio::time::timeout(rpc_timeout.max(Duration::from_secs(8)),read)=>r.map_err(|_|DbError::DeadlineExceeded).and_then(|r|r.map_err(io)),
             };

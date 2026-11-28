@@ -58,6 +58,20 @@ impl HttpRoute {
             })
             .collect()
     }
+    pub fn available_model(&self) -> Option<&str> {
+        self.allow_egress.then(|| self.provider.default_model())
+    }
+
+    pub fn permits(&self, job: &agenthub_core::models::JobContext) -> bool {
+        allowed(job)
+            && self.available_model().is_some_and(|model| {
+                job.routing_policy
+                    .explicit_model
+                    .as_deref()
+                    .is_none_or(|requested| requested == model)
+            })
+    }
+
     fn validate_names<'a>(names: impl Iterator<Item = &'a str>) -> Result<(), RunnerError> {
         let mut seen = HashSet::from(["", "local", "cli_pool"]);
         for name in names {
@@ -230,7 +244,9 @@ impl LlmProvider for HttpFallbackTier {
                 prompt,
                 deadline: Box::pin(tokio::time::sleep(self.repair.remaining())),
                 runtime: tokio::runtime::Handle::current(),
-                bytes: 0,
+                cancel: Box::pin(self.repair.cancel.clone().cancelled_owned()),
+                content: String::new(),
+                finish_reason: None,
                 start,
             })),
             Err(e) => {
@@ -265,34 +281,46 @@ struct MeteredChatStream {
     rec: Option<PhysicalCallRecord>,
     price: HttpPricing,
     prompt: u32,
-    bytes: u32,
+    cancel: Pin<Box<dyn Future<Output = ()> + Send>>,
+    content: String,
+    finish_reason: Option<String>,
     start: Instant,
 }
 impl MeteredChatStream {
     fn finish(&mut self, succeeded: bool) {
         if let Some(mut rec) = self.rec.take() {
-            let out = self.bytes.div_ceil(2);
+            let out = u32::try_from(self.content.len())
+                .unwrap_or(u32::MAX)
+                .div_ceil(2);
             let usage = TokenUsage::new(self.prompt, out, self.prompt.saturating_add(out));
             rec.cost_usd = cost(&usage, &self.price);
-            rec.usage = Some(usage);
+            rec.usage = Some(usage.clone());
             rec.succeeded = succeeded;
             rec.duration_ms = self.start.elapsed().as_millis() as u64;
             self.repair.ledger.push(rec.clone());
             if let Some(db) = self.repair.database.clone() {
                 let repair = self.repair.clone();
+                let status = if succeeded {
+                    AttemptResult::Completed
+                } else if repair.cancel.is_cancelled() {
+                    AttemptResult::Cancelled
+                } else {
+                    AttemptResult::UnknownOutcome
+                };
+                let content = std::mem::take(&mut self.content);
+                let response = succeeded.then(|| ChatResponse {
+                    content,
+                    model: rec.model.clone(),
+                    usage: Some(usage),
+                    finish_reason: self.finish_reason.clone(),
+                    warnings: None,
+                    tool_calls: None,
+                    replay_blocks: None,
+                });
                 self.pending = Some(Box::pin(async move {
-                    db.finish(
-                        &rec,
-                        if succeeded {
-                            AttemptResult::Completed
-                        } else {
-                            AttemptResult::UnknownOutcome
-                        },
-                        Next::Terminal,
-                        None,
-                    )
-                    .await
-                    .map_err(|e| repair.abort.record(e))
+                    db.finish(&rec, status, Next::Terminal, response.as_ref())
+                        .await
+                        .map_err(|e| repair.abort.record(e))
                 }));
             }
         }
@@ -302,16 +330,24 @@ impl Stream for MeteredChatStream {
     type Item = Result<StreamChunk, RunnerError>;
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         if self.rec.is_some() {
-            let polled = if self.deadline.as_mut().poll(cx).is_ready() {
+            let polled = if self.cancel.as_mut().poll(cx).is_ready() {
+                Poll::Ready(Some(Err(self.repair.abort.record(DomainError::Cancelled))))
+            } else if self.deadline.as_mut().poll(cx).is_ready() {
                 Poll::Ready(Some(Err(self.repair.deadline_error())))
             } else {
                 self.stream.as_mut().poll_next(cx)
             };
             match polled {
                 Poll::Ready(Some(Ok(c))) => {
-                    self.bytes = self
-                        .bytes
-                        .saturating_add(c.delta.len().try_into().unwrap_or(u32::MAX));
+                    if self.content.len().saturating_add(c.delta.len()) > 16 * 1024 * 1024 {
+                        self.terminal = Some(Err(RunnerError::invalid_request(
+                            "stream output exceeds limit",
+                        )));
+                        self.finish(false);
+                        return self.poll_next(cx);
+                    }
+                    self.content.push_str(&c.delta);
+                    self.finish_reason = c.finish_reason.clone();
                     if !c.is_final {
                         return Poll::Ready(Some(Ok(c)));
                     }
@@ -362,16 +398,7 @@ impl Orchestrator {
         HttpRoute::validate_names(routes.iter().map(|r| r.name))?;
         let allowed_routes: Vec<_> = routes
             .iter()
-            .filter(|r| {
-                allowed(&repair.job)
-                    && r.allow_egress
-                    && repair
-                        .job
-                        .routing_policy
-                        .explicit_model
-                        .as_deref()
-                        .is_none_or(|m| m == r.provider.default_model())
-            })
+            .filter(|route| route.permits(&repair.job))
             .collect();
         if let Some(mut cli) = cli {
             cli.has_http = !allowed_routes.is_empty();

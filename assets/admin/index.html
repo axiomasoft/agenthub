@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AgentHub · Управление</title>
+  <script src="/admin/app.js" defer></script>
+  <style>
+    :root { color-scheme: dark; font: 16px/1.5 system-ui, sans-serif; background: #111719; color: #ecf2ee; }
+    body { max-width: 72rem; margin: auto; padding: 2rem 1.25rem; }
+    header, nav, .toolbar, .operations { display: flex; flex-wrap: wrap; align-items: center; gap: .75rem; }
+    header { justify-content: space-between; }
+    h1 { font-size: 2rem; margin: 0; }
+    h2 { margin-top: 0; }
+    nav { border-bottom: 1px solid #35463f; padding: 1rem 0; margin-bottom: 1.25rem; }
+    section, dialog, article { background: #182323; border: 1px solid #35463f; border-radius: .6rem; padding: 1rem; margin-bottom: .85rem; }
+    dialog { color: inherit; width: min(38rem, 90vw); max-height: 80vh; overflow: auto; }
+    dialog::backdrop { background: #0a1013bb; }
+    button, input, select, textarea { color: inherit; font: inherit; border: 1px solid #557068; border-radius: .35rem; background: #101b1c; padding: .4rem .65rem; }
+    button { cursor: pointer; }
+    button:hover, button[aria-selected="true"] { border-color: #90d8b5; background: #254539; }
+    input[type="checkbox"] { accent-color: #90d8b5; }
+    label { display: inline-flex; gap: .4rem; align-items: center; flex-wrap: wrap; }
+    .grid { display: grid; gap: .6rem; grid-template-columns: repeat(auto-fit, minmax(15rem, 1fr)); margin: .75rem 0; }
+    .grid label { display: grid; }
+    .flags { display: flex; flex-wrap: wrap; gap: .65rem 1.3rem; margin: .6rem 0; }
+    table { border-collapse: collapse; width: 100%; }
+    td, th { text-align: left; padding: .5rem; border-bottom: 1px solid #35463f; overflow-wrap: anywhere; }
+    .table { overflow-x: auto; }
+    textarea { box-sizing: border-box; width: 100%; min-height: 12rem; }
+    a { color: #a6e6c5; }
+    pre { white-space: pre-wrap; overflow-wrap: anywhere; background: #101b1c; padding: .65rem; max-height: 14rem; overflow: auto; }
+    #notice { min-height: 1.5rem; color: #f8bcac; }
+    small, summary { color: #b9cdc3; }
+    [hidden] { display: none !important; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>AgentHub</h1>
+    <span id="readiness" role="status">Проверка готовности…</span>
+  </header>
+  <nav aria-label="Разделы управления">
+    <button type="button" data-panel="accounts" aria-selected="true">Пулы и аккаунты</button>
+    <button type="button" data-panel="presets" aria-selected="false">Пресеты и задачи</button>
+  </nav>
+  <form id="connect" class="toolbar">
+    <label>Токен администратора <input id="token" type="password" autocomplete="off" required></label>
+    <button>Обновить данные</button>
+  </form>
+  <p id="notice" role="alert"></p>
+  <section id="accounts">
+    <h2>Аккаунты</h2>
+    <div id="account-list"></div>
+    <details>
+      <summary>Добавить аккаунт</summary>
+      <form id="account-form">
+        <div class="grid">
+          <label>Провайдер <select name="provider"><option>agy</option><option>codex</option><option>claude</option><option>gemini</option></select></label>
+          <label>Тип договора <select name="contract_tier"><option>personal_subscription</option><option>workspace_enterprise</option><option>api_key_paid</option><option>local_self_hosted</option></select></label>
+          <label>Метка email <input name="email_label" type="email" required></label>
+          <label>Узел <input name="node_id" required></label>
+          <label>Тенант-владелец <input name="owner_tenant_id" placeholder="UUID"></label>
+          <label>Область квоты <input name="default_quota_scope_id" required></label>
+          <label>Допущенные тенанты <input name="allowed_tenants" placeholder="UUID через запятую"></label>
+          <label>Разрешённые модели <input name="allowed_models" placeholder="Через запятую"></label>
+          <label>Запрещённые модели <input name="denied_models" placeholder="Через запятую"></label>
+        </div>
+        <div class="flags" id="new-flags"></div>
+        <button>Создать аккаунт</button>
+      </form>
+    </details>
+  </section>
+  <section id="presets" hidden>
+    <h2>Пресеты</h2>
+    <div id="preset-list" class="table"></div>
+    <details>
+      <summary>Опубликовать версию</summary>
+      <form id="preset-form">
+        <div class="grid"><label>Slug <input name="slug" pattern="[a-z0-9\-]+" required></label></div>
+        <label for="preset-json">Параметры версии (JSON)</label>
+        <textarea required id="preset-json" name="body">{
+  "title": "",
+  "system_prompt": "",
+  "preferred_models": {},
+  "reasoning_effort": "high",
+  "max_reasoning_effort": "xhigh",
+  "sandbox_policy": "doc_read",
+  "allowed_tools": ["view_file", "grep_search"]
+}</textarea>
+        <button>Опубликовать</button>
+      </form>
+    </details>
+    <h2>Задачи</h2>
+    <div id="job-list" class="table"></div>
+  </section>
+  <dialog id="oauth">
+    <form method="dialog"><button>Закрыть</button></form>
+    <h2>Активация OAuth</h2>
+    <form id="activation" class="toolbar">
+      <label>Режим <select name="flow_type">
+        <option value="device_code">Код устройства</option>
+        <option value="loopback_relay">Локальный callback</option>
+        <option value="pty_code_paste">Ввод кода в PTY</option>
+      </select></label>
+      <button>Начать</button>
+    </form>
+    <p id="oauth-status" role="status"></p>
+    <a id="authorize" hidden target="_blank" rel="noopener noreferrer">Открыть страницу авторизации</a>
+    <pre id="user-code" hidden></pre>
+    <form id="oauth-input" class="toolbar" hidden>
+      <label id="oauth-label" for="oauth-value"></label><input id="oauth-value" autocomplete="off" required>
+      <button>Отправить</button>
+    </form>
+    <button id="open-pty" type="button" hidden>Открыть PTY-консоль</button>
+    <pre id="terminal" aria-live="polite" hidden></pre>
+    <form id="pty-input" class="toolbar" hidden>
+      <label>Ввод в PTY <input id="pty-value" autocomplete="off" required></label><button>Отправить</button>
+    </form>
+  </dialog>
+</body>
+</html>

@@ -1,4 +1,8 @@
-use std::{collections::HashMap, net::SocketAddr, path::PathBuf};
+use std::{
+    collections::HashMap,
+    net::{IpAddr, SocketAddr},
+    path::PathBuf,
+};
 
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -30,6 +34,10 @@ pub struct ServerConfig {
     pub bind_addr: SocketAddr,
     pub node_id: String,
     pub shutdown_grace_secs: u64,
+    #[serde(default)]
+    pub admin_proxy_ip: Option<IpAddr>,
+    #[serde(default)]
+    pub mcp_allowed_origins: Vec<String>,
     pub admin_allowed_origins: Vec<String>,
     pub admin_token_secret_ref: String,
     pub client_key_pepper_secret_ref: String,
