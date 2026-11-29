@@ -40,7 +40,7 @@ use reqwest::{
 };
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 use support::{ADMIN_DN, GGE, Harness, TestResult, Upstream, add_client, response_id, success};
 use tokio_tungstenite::tungstenite::{Error as WsError, client::IntoClientRequest};
 use uuid::Uuid;
@@ -1495,6 +1495,15 @@ async fn s17_durable_accepted_job_replays_across_restart_and_preset_versions() -
         .json()
         .await?;
     assert_eq!(value["output"]["files"], json!(["restart-content"]));
+    let raw = value["raw_output"].as_str().ok_or("missing raw output")?;
+    let receipt = jobs::load_terminal_receipt(&h.db.db, h.tenant, id.into())
+        .await?
+        .ok_or("missing terminal receipt")?;
+    assert_eq!(serde_json::from_str::<Value>(raw)?, value["output"]);
+    assert_eq!(
+        receipt["result_sha256"],
+        format!("{:x}", Sha256::digest(raw.as_bytes()))
+    );
     let marker = value["output"]["agent"].as_str().ok_or("missing agent")?;
     assert!(marker.contains("Immutable initial instructions"));
     assert!(!marker.contains("New mutable display text"));

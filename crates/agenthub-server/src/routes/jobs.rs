@@ -192,11 +192,16 @@ pub async fn content(app: &App, job: &Job) -> Result<String> {
 }
 
 pub async fn output(app: &App, job: &Job) -> Result<Value> {
-    let raw = content(app, job).await?;
-    let output = serde_json::from_str::<Value>(&raw).unwrap_or(Value::String(raw));
-    Ok(
-        json!({"job_id":job.id,"status":job.status,"output":output,"usage":job.usage(),"route":job.resolved_route}),
-    )
+    Ok(output_body(job, content(app, job).await?, false))
+}
+
+fn output_body(job: &Job, raw: String, include_raw: bool) -> Value {
+    let output = serde_json::from_str::<Value>(&raw).unwrap_or_else(|_| Value::String(raw.clone()));
+    let mut body = json!({"job_id":job.id,"status":job.status,"output":output,"usage":job.usage(),"route":job.resolved_route});
+    if include_raw {
+        body["raw_output"] = Value::String(raw);
+    }
+    body
 }
 
 pub async fn get(
@@ -219,7 +224,7 @@ pub async fn result(
 ) -> Result<Json<Value>> {
     client.require(&["jobs:read"])?;
     let job = find(&app, client.0.tenant_id.into(), id.into()).await?;
-    Ok(Json(output(&app, &job).await?))
+    Ok(Json(output_body(&job, content(&app, &job).await?, true)))
 }
 
 pub async fn cancel(
