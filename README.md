@@ -13,7 +13,7 @@
   - `agy` (Antigravity CLI `-p ... --output-format json` и warm `stream-json`, PTY Code-Paste OAuth)
   - `claude` (Claude Code CLI)
   - `gemini` (Gemini CLI, PTY Code-Paste OAuth)
-  - `openai_compatible` (платные HTTP fallback-маршруты с явной таблицей цен `[http_pricing]`)
+  - Платные HTTP-аккаунты `openai`, `gemini` и `openai_compatible` через каталог. Для статических резервных маршрутов используется `[http_pricing]`.
 - **Декларативная конфигурация через TOML**:
   - Клиенты API (`[[api_clients]]`) и аккаунты провайдеров (`[[accounts]]`) описываются прямо в конфиге и идемпотентно синхронизируются при старте сервера (`status`, `profile_dir` и `auth_generation` существующих аккаунтов сохраняются).
 - **Прозрачная headless-авторизация через CLI (`agenthub-server auth login`)**:
@@ -251,6 +251,15 @@ curl -s "$BASE_URL/v1/jobs" -H "Authorization: Bearer $API_TOKEN" \
 Задайте `execution_mode` равным `sync` для ответа с результатом и квитанцией или `sse` для событий хода выполнения. Следующий ход может указать `previous_job_id` завершённой задачи своего тенанта. Файлы и история копируются до подтверждения приёма. Платный резерв для диалога требует `pool_then_http`, `allow_paid_fallback: true` и разрешения внешней передачи у клиента.
 
 Контракты доступны в [схеме запроса](config/schemas/agenthub_job_request.v1.schema.json), [схеме каталога](config/schemas/agenthub_catalog.v1.schema.json) и [схеме квитанции](config/schemas/agenthub_terminal_receipt.v1.schema.json).
+
+
+### Платные HTTP-аккаунты
+
+`POST /admin/api/api-accounts` создаёт аккаунт с `label`, `adapter`, `origin` и `secret_ref` вида `env:VARIABLE` или `file:/path/to/key`. Секрет разрешается в окружении исполнителя. Доступ клиентов задают `owner_tenant_id`, `allowed_tenants` и `allow_shared_tenants`. `GET` списка и `GET /admin/api/api-accounts/{id}` возвращают параметры и число активных вызовов. `PATCH` обновляет настройки, включая ссылку на секрет. `DELETE` отключает аккаунт и сохраняет его UUID для квитанций.
+
+Опубликуйте модель через `PUT /admin/api/models/{provider}/{model_id}` с `enforces_output_token_cap: true` и тарифами USD в `pricing`. Каталог возвращает для HTTP-цели `kind: api`, `billing_mode: metered_api` и `pricing.max_cost_usd`, ограниченный лимитами клиента и аккаунта. Прямая отправка на такой аккаунт использует его UUID и `failover_policy: none`.
+
+`max_concurrency`, `max_cost_usd_per_job` и опциональный `daily_budget_usd` действуют на всех исполнителях. Суточный бюджет использует дату отправки в UTC. Неопределённая стоимость отправленной попытки занимает её резерв до конца этих суток. Отключение аккаунта запрещает следующие отправки, включая исправления уже начатых задач.
 
 
 ### Вебхуки (`/v1/webhooks`) и MCP (`/mcp`)

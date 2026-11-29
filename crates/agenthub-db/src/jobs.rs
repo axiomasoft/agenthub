@@ -452,20 +452,23 @@ pub async fn load_terminal_receipt(
 ) -> Result<Option<serde_json::Value>, DbError> {
     Ok(sqlx::query_scalar("SELECT jsonb_build_object(
         'schema_version','1.0','job_id',j.id,'idempotency_key',j.idempotency_key,'request_sha256',j.request_sha256,
-        'status',j.status,'actual_account_id',w.account_id,'provider',CASE WHEN w.route_tier='http_fallback' THEN 'openai_compatible' ELSE c.provider END,
+        'status',j.status,'actual_account_id',w.account_id,'provider',coalesce(c.provider,CASE WHEN w.route_tier='http_fallback' THEN 'openai_compatible' END),
         'resolved_route',w.route_name,'requested_model',coalesce(j.requested_model,w.resolved_model,'pool/auto'),
         'reported_model',w.reported_model,'requested_effort',j.requested_effort,
-        'billing_mode',CASE WHEN w.route_tier='http_fallback' THEN 'metered_api' ELSE 'subscription_quota' END,
-        'cost_confirmed',j.status <> 'UNKNOWN_OUTCOME' AND NOT EXISTS(SELECT FROM execution_attempts WHERE job_id=j.id AND route_tier='http_fallback' AND dispatched_at IS NOT NULL AND status NOT IN ('SUCCEEDED','VALIDATION_FAILED','AUTH_EXPIRED','RATE_LIMITED')),
+        'billing_mode',CASE WHEN w.route_tier='http_fallback' OR p.kind='api' THEN 'metered_api' ELSE 'subscription_quota' END,
+        'cost_confirmed',j.status <> 'UNKNOWN_OUTCOME' AND NOT EXISTS(SELECT FROM execution_attempts
+        WHERE job_id=j.id AND route_tier='http_fallback' AND dispatched_at IS NOT NULL AND NOT api_cost_confirmed),
         'total_cost_usd',j.total_cost_usd::text,'usage',jsonb_build_object('input_tokens',j.total_input_tokens,
         'cached_read_tokens',j.total_cached_tokens,'output_tokens',j.total_output_tokens,'reasoning_tokens',a.reasoning_tokens),
         'result_sha256',j.result_sha256,'error_code',j.error_code,'created_at',j.created_at,'finished_at',j.finished_at,'attempts',a.attempts)
         FROM execution_jobs j LEFT JOIN LATERAL (SELECT * FROM execution_attempts WHERE job_id=j.id
-        ORDER BY attempt_number DESC LIMIT 1) w ON true LEFT JOIN cli_accounts c ON c.id=w.account_id
+        ORDER BY attempt_number DESC LIMIT 1) w ON true LEFT JOIN accounts c ON c.id=w.account_id
+        LEFT JOIN accounts p ON p.id=j.requested_account_id
         CROSS JOIN LATERAL (SELECT coalesce(sum(reasoning_tokens),0) reasoning_tokens,
         coalesce(jsonb_agg(jsonb_build_object('attempt_id',id,'attempt_number',attempt_number,'call_index',call_index,'is_repair',is_repair,
         'account_id',account_id,'dispatched_at',dispatched_at,'status',status,'error_code',error_code,'cost_usd',cost_usd::text,
-        'duration_ms',duration_ms) ORDER BY attempt_number),'[]') attempts FROM execution_attempts WHERE job_id=j.id) a
+        'duration_ms',duration_ms,'usage',jsonb_build_object('input_tokens',input_tokens,'cached_read_tokens',cached_read_tokens,
+        'output_tokens',output_tokens,'reasoning_tokens',reasoning_tokens)) ORDER BY attempt_number),'[]') attempts FROM execution_attempts WHERE job_id=j.id) a
         WHERE j.id=$1 AND j.tenant_id=$2 AND j.finished_at IS NOT NULL")
         .bind(id.0).bind(tenant.0).fetch_optional(pool).await?)
 }

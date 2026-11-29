@@ -1,0 +1,216 @@
+//! Native Gemini Developer API representation for generateContent.
+use agenthub_core::models::ReasoningEffort;
+use embacle::types::{
+    ChatRequest, ChatResponse, MessageRole, ResponseFormat, RunnerError, TokenUsage,
+};
+use serde_json::{Value, json};
+
+pub(crate) fn request(
+    req: &ChatRequest,
+    model: &str,
+    effort: Option<ReasoningEffort>,
+) -> Result<Value, RunnerError> {
+    let mut system = Vec::new();
+    let mut contents = Vec::new();
+    for message in &req.messages {
+        let part = json!({"text":message.content});
+        match message.role {
+            MessageRole::System => system.push(part),
+            MessageRole::User => contents.push(json!({"role":"user","parts":[part]})),
+            MessageRole::Assistant => contents.push(json!({"role":"model","parts":[part]})),
+            MessageRole::Tool => {
+                return Err(RunnerError::invalid_request(
+                    "Gemini HTTP requires text messages",
+                ));
+            }
+        }
+    }
+    let mut config = json!({"maxOutputTokens":req.max_tokens});
+    if let Some(value) = req.temperature {
+        config["temperature"] = json!(value);
+    }
+    if let Some(value) = req.top_p {
+        config["topP"] = json!(value);
+    }
+    if let Some(value) = &req.stop {
+        config["stopSequences"] = json!(value);
+    }
+    match &req.response_format {
+        Some(ResponseFormat::JsonSchema { schema, .. }) => {
+            config["responseMimeType"] = json!("application/json");
+            config["responseJsonSchema"] = schema.clone();
+        }
+        Some(ResponseFormat::JsonObject) => config["responseMimeType"] = json!("application/json"),
+        _ => {}
+    }
+    if model.starts_with("gemini-2.5-") {
+        // Gemini 2.5 uses an explicit token budget. Bound it even when no effort is pinned.
+        let budget = match effort.unwrap_or(ReasoningEffort::High) {
+            ReasoningEffort::Low => 512,
+            ReasoningEffort::Medium => 1024,
+            ReasoningEffort::High => 4096,
+            ReasoningEffort::XHigh | ReasoningEffort::Max => {
+                return Err(RunnerError::invalid_request(
+                    "Unsupported Gemini thinking effort",
+                ));
+            }
+        };
+        config["thinkingConfig"] = json!({"thinkingBudget":budget});
+    } else if let Some(effort) = effort {
+        let level = match effort {
+            ReasoningEffort::Low => "LOW",
+            ReasoningEffort::Medium => "MEDIUM",
+            ReasoningEffort::High => "HIGH",
+            ReasoningEffort::XHigh | ReasoningEffort::Max => {
+                return Err(RunnerError::invalid_request(
+                    "Unsupported Gemini thinking effort",
+                ));
+            }
+        };
+        config["thinkingConfig"] = json!({"thinkingLevel":level});
+    }
+    let mut body = json!({"contents":contents,"generationConfig":config});
+    if !system.is_empty() {
+        body["systemInstruction"] = json!({"parts":system});
+    }
+    Ok(body)
+}
+
+pub(crate) fn response(body: &Value, has_prompt: bool) -> Option<ChatResponse> {
+    let candidate = &body["candidates"][0];
+    let content = candidate
+        .pointer("/content/parts")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|part| part["thought"] != true)
+        .filter_map(|part| part["text"].as_str())
+        .collect::<String>();
+    let raw = &body["usageMetadata"];
+    let prompt = super::api_http::tokens(&raw["promptTokenCount"])?;
+    let reasoning = super::api_http::optional_tokens(raw.get("thoughtsTokenCount"))?;
+    let cached = super::api_http::optional_tokens(raw.get("cachedContentTokenCount"))?;
+    if super::api_http::optional_tokens(raw.get("toolUsePromptTokenCount"))? != 0 {
+        return None;
+    }
+    let base = prompt.checked_add(reasoning)?;
+    let completion = match raw.get("candidatesTokenCount") {
+        Some(count) => super::api_http::tokens(count)?,
+        None if content.is_empty()
+            && super::api_http::tokens(&raw["totalTokenCount"]) == Some(base) =>
+        {
+            0
+        }
+        None => return None,
+    };
+    let total = base.checked_add(completion)?;
+    if raw
+        .get("totalTokenCount")
+        .is_some_and(|value| super::api_http::tokens(value) != Some(total))
+    {
+        return None;
+    }
+    let usage = TokenUsage::new(prompt, completion, total)
+        .with_reasoning(Some(reasoning))
+        .with_cache(Some(cached), None);
+    if !super::api_http::consistent_usage(&usage, has_prompt, !content.is_empty()) {
+        return None;
+    }
+    Some(ChatResponse {
+        content,
+        model: body["modelVersion"]
+            .as_str()
+            .filter(|model| !model.is_empty())?
+            .into(),
+        usage: Some(usage),
+        finish_reason: candidate["finishReason"].as_str().map(|reason| {
+            match reason {
+                "STOP" => "stop",
+                "MAX_TOKENS" => "length",
+                other => other,
+            }
+            .into()
+        }),
+        warnings: None,
+        tool_calls: None,
+        replay_blocks: None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use embacle::types::ChatMessage;
+
+    #[test]
+    fn native_schema_thinking_and_usage() -> Result<(), Box<dyn std::error::Error>> {
+        let mut req = ChatRequest::new(vec![
+            ChatMessage::system("system"),
+            ChatMessage::user("question"),
+        ]);
+        req.max_tokens = Some(500);
+        // Verbatim schema from Agelto resources/ai/schemas.
+        let schema: Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/agelto_attached_estimate_result.v1.schema.json"
+        ))?;
+        req.response_format = Some(ResponseFormat::JsonSchema {
+            name: "agelto_estimates_v1".into(),
+            schema: schema.clone(),
+        });
+        let config = request(&req, "gemini-4-fixture", Some(ReasoningEffort::Medium))?;
+        assert_eq!(config["generationConfig"]["responseJsonSchema"], schema);
+        assert!(config["generationConfig"].get("responseSchema").is_none());
+        assert_eq!(
+            config["generationConfig"]["responseMimeType"],
+            "application/json"
+        );
+        assert_eq!(
+            config["generationConfig"]["thinkingConfig"],
+            json!({"thinkingLevel":"MEDIUM"})
+        );
+        assert_eq!(config["generationConfig"]["maxOutputTokens"], 500);
+        assert_eq!(config["systemInstruction"]["parts"][0]["text"], "system");
+        let budget = request(&req, "gemini-2.5-pro", Some(ReasoningEffort::Low))?;
+        assert_eq!(
+            budget["generationConfig"]["thinkingConfig"],
+            json!({"thinkingBudget":512})
+        );
+        let result = response(&json!({
+            "modelVersion":"fixture-version",
+            "candidates":[{"content":{"parts":[{"text":"thought","thought":true},{"text":"{}"}]},"finishReason":"STOP"}],
+            "usageMetadata":{"promptTokenCount":50,"cachedContentTokenCount":10,"candidatesTokenCount":2,"thoughtsTokenCount":20,"totalTokenCount":72}
+        }), true).ok_or("missing response")?;
+        assert_eq!(result.content, "{}");
+        assert_eq!(result.model, "fixture-version");
+        let usage = result.usage.ok_or("missing usage")?;
+        assert_eq!(
+            (
+                usage.cached_read_tokens,
+                usage.completion_tokens,
+                usage.reasoning_tokens,
+                usage.total_tokens
+            ),
+            (Some(10), 2, Some(20), 72)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn nonempty_output_requires_a_consistent_candidate_token_count() {
+        let mut body = json!({
+            "modelVersion":"gemini-4-fixture",
+            "candidates":[{"content":{"parts":[{"text":"{}"}]},"finishReason":"STOP"}],
+            "usageMetadata":{"promptTokenCount":50,"thoughtsTokenCount":20,"totalTokenCount":72}
+        });
+        assert!(response(&body, true).is_none());
+        body["usageMetadata"]["candidatesTokenCount"] = json!(0);
+        body["usageMetadata"]["totalTokenCount"] = json!(70);
+        assert!(response(&body, true).is_none());
+        body["usageMetadata"]["candidatesTokenCount"] = json!(2);
+        assert!(response(&body, true).is_none());
+        body["usageMetadata"]["totalTokenCount"] = json!(72);
+        assert!(response(&body, true).is_some());
+        body["modelVersion"] = Value::Null;
+        assert!(response(&body, true).is_none());
+    }
+}

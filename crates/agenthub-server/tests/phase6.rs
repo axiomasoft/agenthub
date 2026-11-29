@@ -362,6 +362,7 @@ async fn s07_late_cli_publication_rolls_back_after_lock_wait() -> TestResult {
         result: AttemptResult::Completed,
         model_group: "gemini",
         usage: &usage,
+        cost_confirmed: false,
         duration_ms: None,
         result_sha256: None,
         reported_model: None,
@@ -1520,6 +1521,7 @@ async fn s17_durable_accepted_job_replays_across_restart_and_preset_versions() -
         result: AttemptResult::Completed,
         model_group: "gemini",
         usage: &Usage::default(),
+        cost_confirmed: false,
         duration_ms: None,
         result_sha256: None,
         reported_model: None,
@@ -2475,3 +2477,6 @@ async fn dialogue_snapshot_catalog_replay_and_pinned_refusal() -> TestResult {
     assert_eq!(upstream.count(), 0);
     h.close().await
 }
+
+#[path = "support/api_account_scenarios.rs"]
+mod api_account_scenarios;

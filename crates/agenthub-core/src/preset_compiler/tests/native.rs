@@ -213,7 +213,9 @@ fn doc_read_artifacts_and_exact_argv_for_all_four_clis() -> TestResult {
                 );
                 assert!(compiled.cli_env.is_empty());
             }
-            ProviderKind::OpenAiCompatible => unreachable!("only CLI providers in PROVIDERS"),
+            ProviderKind::OpenAi | ProviderKind::OpenAiCompatible => {
+                unreachable!("only CLI providers in PROVIDERS")
+            }
         }
 
         for forbidden in [
@@ -432,7 +434,9 @@ fn workspace_compute_native_flags_and_tools_allow_explicit_compute() -> TestResu
                 assert_eq!(argument(&compiled, "--add-dir"), Some("/workspace"));
                 assert!(compiled.cli_args.contains(&"--no-plan".into()));
             }
-            ProviderKind::OpenAiCompatible => unreachable!("only CLI providers in PROVIDERS"),
+            ProviderKind::OpenAi | ProviderKind::OpenAiCompatible => {
+                unreachable!("only CLI providers in PROVIDERS")
+            }
         }
     }
     Ok(())

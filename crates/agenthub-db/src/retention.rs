@@ -108,11 +108,16 @@ pub async fn purge(pool: &PgPool, config: &RetentionConfig, limit: i64) -> Resul
         .bind(interval(config.webhook_dead_letter_ttl_days)?)
         .execute(&mut *tx)
         .await?;
-    let sql = "SELECT id FROM execution_jobs j WHERE finished_at<=clock_timestamp()-make_interval(days=>$1)
+    let sql = "WITH cutoff AS (SELECT date_trunc('day',statement_timestamp(),'UTC') AS utc_day)
+        SELECT j.id FROM execution_jobs j CROSS JOIN cutoff WHERE j.finished_at<=clock_timestamp()-make_interval(days=>$1)
         AND upload_dir IS NULL AND snapshot_dir IS NULL AND (result_artifact_path IS NULL OR artifact_purged_at IS NOT NULL)
         AND NOT EXISTS(SELECT FROM execution_jobs child WHERE child.previous_job_id=j.id)
         AND NOT EXISTS(SELECT FROM webhook_outbox WHERE job_id=j.id)
         AND NOT EXISTS(SELECT FROM account_leases WHERE job_id=j.id AND state IN ('ACTIVE','RECLAIMING'))
+        AND NOT EXISTS(SELECT FROM execution_attempts a WHERE a.job_id=j.id AND a.api_reserved_usd IS NOT NULL
+            AND (a.api_slot_release_at IS NOT NULL OR a.dispatched_at>=cutoff.utc_day
+                OR a.started_at>=cutoff.utc_day OR a.finished_at>=cutoff.utc_day
+                OR j.created_at>=cutoff.utc_day OR j.finished_at>=cutoff.utc_day))
         ORDER BY id LIMIT $2 FOR UPDATE SKIP LOCKED";
     let ids: Vec<Uuid> = sqlx::query_scalar(sql)
         .bind(interval(config.job_metadata_ttl_days)?)

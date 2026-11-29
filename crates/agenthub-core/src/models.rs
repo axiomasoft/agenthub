@@ -14,13 +14,15 @@ pub enum ProviderKind {
     Claude,
     Gemini,
     Grok,
+    #[serde(rename = "openai")]
+    OpenAi,
     #[serde(rename = "openai_compatible", alias = "open_ai_compatible")]
     OpenAiCompatible,
 }
 
 impl ProviderKind {
     pub(crate) fn supports_local_tools(self) -> bool {
-        self != Self::OpenAiCompatible
+        !matches!(self, Self::OpenAi | Self::OpenAiCompatible)
     }
 
     pub(crate) fn supports_raw_pdf_vision(self) -> bool {
@@ -46,6 +48,18 @@ pub enum ReasoningEffort {
     #[serde(rename = "xhigh")]
     XHigh,
     Max,
+}
+
+impl ReasoningEffort {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::XHigh => "xhigh",
+            Self::Max => "max",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -48,6 +48,7 @@ pub struct PhysicalCallRecord {
     pub usage: Option<TokenUsage>,
     pub metrics: Option<MetricsReport>,
     pub cost_usd: Decimal,
+    pub cost_confirmed: bool,
     pub succeeded: bool,
     pub duration_ms: u64,
 }
@@ -237,6 +238,7 @@ impl SmetaRepairExecutor {
         request: &ChatRequest,
     ) -> Result<ChatResponse, RunnerError> {
         let mut current = request.clone();
+        let requested_model = request.model.as_deref().unwrap_or(provider.default_model());
         for turn in 0..=self.job.max_repair_turns {
             self.check_request(&current)?;
             let bound = if paid {
@@ -246,7 +248,7 @@ impl SmetaRepairExecutor {
             };
             if let Some(db) = &self.database {
                 if paid && turn == 0 {
-                    db.begin_http(route, provider.default_model())
+                    db.begin_http(route, requested_model)
                         .await
                         .map_err(|e| self.abort.record(e))?;
                 }
@@ -257,10 +259,28 @@ impl SmetaRepairExecutor {
             let response = metered.complete(&current).await;
             let report = metered.report();
             let mut call_cost = Decimal::ZERO;
+            let mut cost_confirmed = false;
             let mut policy_error = None;
             if let (Ok(resp), Some((requested, _, upper))) = (&response, &bound) {
+                if let Some(db) = &self.database {
+                    db.report_model(Some(resp.model.clone())).await;
+                }
+                let has_prompt = crate::api_http::has_prompt(&current);
                 match (&resp.usage, self.valid_price(&resp.model)) {
-                    (Some(u), Some(p)) => call_cost = cost(u, p),
+                    (Some(u), Some(p)) => {
+                        call_cost = cost(u, p);
+                        cost_confirmed = !resp.model.is_empty()
+                            && resp.model == requested_model
+                            && crate::api_http::consistent_usage(
+                                u,
+                                has_prompt,
+                                !resp.content.is_empty()
+                                    || resp
+                                        .tool_calls
+                                        .as_ref()
+                                        .is_some_and(|calls| !calls.is_empty()),
+                            );
+                    }
                     (usage, price) => {
                         call_cost = usage.as_ref().map_or(*upper, |u| cost(u, requested));
                         policy_error = Some(DomainError::PolicyDenied(if price.is_none() {
@@ -273,6 +293,11 @@ impl SmetaRepairExecutor {
                         }));
                     }
                 }
+                if has_prompt && resp.usage.as_ref().is_some_and(|u| u.prompt_tokens == 0) {
+                    policy_error = Some(DomainError::UnknownOutcome(
+                        "paid route reported zero tokens for a nonempty prompt".into(),
+                    ));
+                }
             }
             let record = PhysicalCallRecord {
                 call_index: turn,
@@ -283,6 +308,7 @@ impl SmetaRepairExecutor {
                 usage: response.as_ref().ok().and_then(|r| r.usage.clone()),
                 metrics: report.as_ref().ok().cloned(),
                 cost_usd: call_cost,
+                cost_confirmed,
                 succeeded: response.is_ok() && policy_error.is_none() && report.is_ok(),
                 duration_ms: start.elapsed().as_millis() as u64,
             };
@@ -347,7 +373,7 @@ impl SmetaRepairExecutor {
             .record(DomainError::Internal("invalid repair turn limit".into())))
     }
 }
-fn repair_prompt(diagnostics: &[ValidationDiagnostic]) -> String {
+pub(crate) fn repair_prompt(diagnostics: &[ValidationDiagnostic]) -> String {
     let mut prompt = String::from(
         "Исправь перечисленные ошибки по исходным данным. Сохрани расхождения источника через source_discrepancy.\n",
     );

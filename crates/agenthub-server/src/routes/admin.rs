@@ -94,8 +94,10 @@ pub async fn create_account(
     body: std::result::Result<Json<AccountBody>, JsonRejection>,
 ) -> Result<(StatusCode, Json<Value>)> {
     let Json(body) = body?;
-    if body.provider == ProviderKind::OpenAiCompatible
-        || body.node_id != app.cfg.server.node_id
+    if matches!(
+        body.provider,
+        ProviderKind::OpenAi | ProviderKind::OpenAiCompatible
+    ) || body.node_id != app.cfg.server.node_id
         || body.email_label.trim().is_empty()
         || body.default_quota_scope_id.trim().is_empty()
     {

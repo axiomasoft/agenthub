@@ -671,14 +671,21 @@ async fn execute(
         app.cfg.leases.ttl_secs.try_into()?,
         cancel.clone(),
     )?;
-    let orchestrator = Orchestrator::new(
+    let orchestrator = Orchestrator::with_api_catalog(
         repair,
         Some(cli),
         &app.http_routes,
         Arc::new(HttpFallbackContextBuilder {
             compiled_system_prompt: preset.system_prompt,
         }),
-    )?;
+        manifest
+            .dialogue
+            .as_ref()
+            .map(|d| d.requested_target.selector.clone()),
+        !manifest.uploaded_files.is_empty(),
+        preset.max_reasoning_effort,
+    )
+    .await?;
     let result = if native_stream {
         stream_chat(app, id, orchestrator, &request).await
     } else {

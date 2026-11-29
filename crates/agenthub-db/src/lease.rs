@@ -456,6 +456,7 @@ pub enum FinalizeOutcome {
 pub enum AttemptResult {
     Completed,
     Failed,
+    Rejected,
     ValidationFailed,
     Cancelled,
     UnknownOutcome,
@@ -467,7 +468,7 @@ impl AttemptResult {
     fn statuses(self) -> (&'static str, &'static str) {
         match self {
             Self::Completed => ("SUCCEEDED", "COMPLETED"),
-            Self::Failed => ("FAILED", "FAILED"),
+            Self::Failed | Self::Rejected => ("FAILED", "FAILED"),
             Self::ValidationFailed => ("VALIDATION_FAILED", "VALIDATION_FAILED"),
             Self::Cancelled => ("CANCELLED", "CANCELLED"),
             Self::UnknownOutcome => ("UNKNOWN_OUTCOME", "UNKNOWN_OUTCOME"),
@@ -486,6 +487,7 @@ pub struct FinalizeParams<'a> {
     pub result: AttemptResult,
     pub model_group: &'a str,
     pub usage: &'a Usage,
+    pub cost_confirmed: bool,
     pub duration_ms: Option<i32>,
     pub result_sha256: Option<&'a str>,
     pub reported_model: Option<&'a str>,
@@ -523,6 +525,7 @@ enum Continuation {
     Terminal,
     Route,
     Repair(AttemptId),
+    ApiRepair,
 }
 
 /// Record the rejected output and allocate the next physical call on the same route atomically.
@@ -536,6 +539,13 @@ pub async fn advance_repair(
         return Err(DbError::Invalid("repair requires rejected output"));
     }
     finalize(pool, fence, p, Continuation::Repair(next)).await
+}
+
+pub async fn finish_api_call_for_repair(
+    pool: &PgPool,
+    p: &FinalizeParams<'_>,
+) -> Result<FinalizeOutcome, DbError> {
+    finalize(pool, None, p, Continuation::ApiRepair).await
 }
 
 pub async fn finish_provider_refusal(
@@ -578,9 +588,12 @@ async fn finalize(
     {
         return Ok(FinalizeOutcome::LeaseLost);
     }
-    let repair = matches!(continuation, Continuation::Repair(_));
+    let repair = matches!(
+        continuation,
+        Continuation::Repair(_) | Continuation::ApiRepair
+    );
     // The warm child can still be alive here. The caller stops it before terminal finalization.
-    if repair && job.cancel_requested_at.is_some() {
+    if matches!(continuation, Continuation::Repair(_)) && job.cancel_requested_at.is_some() {
         return Err(DbError::Cancelled);
     }
     if let Some(f) = fence {
@@ -608,6 +621,7 @@ async fn finalize(
     let usage = p.usage;
     let sql = "UPDATE execution_attempts SET status=$4,input_tokens=$5,cached_read_tokens=$6,
         output_tokens=$7,reasoning_tokens=$8,reported_model=$15,cost_usd=$9,duration_ms=$10,result_artifact_path=$11,error_code=$12,
+        api_cost_confirmed=route_tier='http_fallback' AND dispatched_at IS NOT NULL AND $16,
         finished_at=clock_timestamp() WHERE id=$1 AND job_id=$2 AND lease_id IS NOT DISTINCT FROM $3
         AND route_tier=$13 AND status='RUNNING' AND (NOT $14 OR NOT is_repair) RETURNING account_id,route_name,resolved_model";
     let attempt: Option<FinishedAttempt> = sqlx::query_as(sql)
@@ -630,6 +644,7 @@ async fn finalize(
         })
         .bind(matches!(continuation, Continuation::Route))
         .bind(p.reported_model)
+        .bind(p.cost_confirmed && p.result != AttemptResult::UnknownOutcome)
         .fetch_optional(&mut *tx)
         .await?;
     let Some(attempt) = attempt else {
@@ -639,7 +654,7 @@ async fn finalize(
     quotas::record_attempt_usage(
         &mut tx,
         p.attempt_id,
-        attempt.account_id,
+        fence.and(attempt.account_id),
         p.model_group,
         usage,
     )
@@ -650,6 +665,7 @@ async fn finalize(
             .bind(p.attempt_id.0).bind(next.0).execute(&mut *tx).await?;
     }
     if result == AttemptResult::AuthExpired
+        && fence.is_some()
         && let Some(id) = attempt.account_id
     {
         sqlx::query("UPDATE cli_accounts SET status='AUTH_EXPIRED',updated_at=clock_timestamp() WHERE id=$1 AND status='ACTIVE'")
@@ -712,7 +728,7 @@ pub async fn finish_between_routes(
 ) -> Result<(), DbError> {
     let mut tx = begin(pool).await?;
     let job = jobs::lock(&mut tx, job_id, false).await?;
-    if job.status != "RUNNING"
+    if !matches!(job.status.as_str(), "RUNNING" | "REPAIRING")
         || job.owner_instance.as_deref() != Some(owner)
         || job.job_generation != generation
     {

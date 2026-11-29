@@ -204,7 +204,10 @@ impl PresetCompiler {
                 "route is outside the routing policy".into(),
             ));
         }
-        if provider == ProviderKind::OpenAiCompatible {
+        if matches!(
+            provider,
+            ProviderKind::OpenAi | ProviderKind::OpenAiCompatible
+        ) {
             return Err(DomainError::NoEligibleRoute(
                 "preset compilation requires a CLI provider".into(),
             ));
@@ -452,7 +455,7 @@ impl PresetCompiler {
                 files.insert("system_prompt.md".into(), system_prompt);
                 args
             }
-            ProviderKind::OpenAiCompatible => {
+            ProviderKind::OpenAi | ProviderKind::OpenAiCompatible => {
                 return Err(DomainError::NoEligibleRoute(
                     "preset compilation requires a CLI provider".into(),
                 ));

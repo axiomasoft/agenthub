@@ -313,6 +313,43 @@ pub struct HttpPricing {
     pub output_per_million_usd: Decimal,
 }
 
+impl HttpPricing {
+    /// The catalog contract is a positive USD tariff with bounded decimal rates.
+    pub fn from_catalog(value: &serde_json::Value) -> Option<Self> {
+        if value.get("currency").is_some_and(|v| v != "USD") {
+            return None;
+        }
+        let rate = |key| parse_catalog_rate(value.get(key)?.as_str()?);
+        let pricing = Self {
+            input_per_million_usd: rate("input_per_million_usd")?,
+            cached_input_per_million_usd: rate("cached_input_per_million_usd")?,
+            output_per_million_usd: rate("output_per_million_usd")?,
+        };
+        (pricing.input_per_million_usd > Decimal::ZERO
+            || pricing.output_per_million_usd > Decimal::ZERO)
+            .then_some(pricing)
+    }
+}
+
+fn parse_catalog_rate(value: &str) -> Option<Decimal> {
+    let digits = |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
+    let (whole, fraction) = value
+        .split_once('.')
+        .map_or((value, None), |(whole, fraction)| (whole, Some(fraction)));
+    if !digits(whole)
+        || fraction.is_some_and(|part| !digits(part) || part.trim_end_matches('0').len() > 6)
+    {
+        return None;
+    }
+    let canonical = if fraction.is_some() {
+        value.trim_end_matches('0').trim_end_matches('.')
+    } else {
+        value
+    };
+    let amount = Decimal::from_str_exact(canonical).ok()?;
+    (amount <= Decimal::from(1_000_000)).then_some(amount)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HttpFallbackConfig {
     pub route_name: String,

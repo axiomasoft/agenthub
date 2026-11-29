@@ -72,6 +72,7 @@
           "status": { "type": "string" },
           "error_code": { "type": ["string", "null"] },
           "cost_usd": { "type": "string" },
+          "usage": { "$ref": "#/properties/usage" },
           "duration_ms": { "type": ["integer", "null"], "minimum": 0 }
         }
       }

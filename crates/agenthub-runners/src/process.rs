@@ -47,7 +47,9 @@ impl CliSandbox {
             ProviderKind::Claude => "/home/runner/.claude",
             ProviderKind::Gemini | ProviderKind::Agy => "/home/runner/.gemini",
             ProviderKind::Grok => "/home/runner/.grok",
-            ProviderKind::OpenAiCompatible => return Err(fault("expected a CLI account")),
+            ProviderKind::OpenAi | ProviderKind::OpenAiCompatible => {
+                return Err(fault("expected a CLI account"));
+            }
         };
         let credentials = CredentialsMount {
             host_dir: req.account.profile_dir.clone(),
@@ -214,7 +216,9 @@ pub(crate) async fn invoke_cold_with_fence(
                 &sandbox.out_dir,
                 sandbox.max_result_artifact_bytes,
             ),
-            ProviderKind::OpenAiCompatible => Err(fault("expected CLI provider")),
+            ProviderKind::OpenAi | ProviderKind::OpenAiCompatible => {
+                Err(fault("expected CLI provider"))
+            }
         }?;
         if !status.success() {
             return Err(fault(format!("CLI exited {status}")));

@@ -1,8 +1,10 @@
 //! Sandboxed official CLI runners and job-scoped embacle routing.
 pub mod agy;
+mod api_http;
 pub mod claude;
 pub mod codex;
 pub mod gemini;
+mod gemini_http;
 pub mod grok;
 pub mod http_context;
 pub mod orchestrator;

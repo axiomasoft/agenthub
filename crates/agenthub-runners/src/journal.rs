@@ -1,7 +1,10 @@
 //! Fenced storage for one job. The dispatcher supplies the generation it claimed.
 use crate::repair::PhysicalCallRecord;
 use agenthub_core::{
-    AttemptId, eligibility::FailoverContext, errors::DomainError, models::JobContext,
+    AttemptId,
+    eligibility::FailoverContext,
+    errors::DomainError,
+    models::{JobContext, ReasoningEffort},
     pamws::SchedulerConfig,
 };
 use agenthub_db::{
@@ -25,6 +28,12 @@ pub(crate) fn db_error(e: DbError) -> DomainError {
         DbError::DeadlineExceeded => DomainError::Timeout {
             stage: agenthub_core::errors::TimeoutStage::JobDeadline,
         },
+        DbError::ApiAccountUnavailable | DbError::ApiCatalogChanged => {
+            DomainError::NoEligibleRoute(e.to_string())
+        }
+        DbError::ApiBudgetExceeded | DbError::ApiAccountBudgetExceeded => {
+            DomainError::QuotaBudgetExceeded(e.to_string())
+        }
         DbError::LeaseConflict => DomainError::PoolBusy {
             retry_after_secs: 1,
         },
@@ -33,6 +42,7 @@ pub(crate) fn db_error(e: DbError) -> DomainError {
 }
 struct Current {
     turn: u8,
+    metered_api: bool,
     id: AttemptId,
     fence: Option<LeaseFence>,
     group: String,
@@ -111,6 +121,7 @@ impl JobDatabase {
         s.between_routes = false;
         s.current = Some(Current {
             turn: 0,
+            metered_api: false,
             id: attempt.id,
             fence: Some(lease.fence()),
             group: group.into(),
@@ -141,6 +152,7 @@ impl JobDatabase {
         s.between_routes = false;
         s.current = Some(Current {
             turn: 0,
+            metered_api: false,
             id: attempt.id,
             fence: None,
             group: model.into(),
@@ -148,6 +160,51 @@ impl JobDatabase {
         });
         Ok(())
     }
+    pub(crate) async fn dispatch_api(
+        &self,
+        target: &agenthub_core::models::CatalogTarget,
+        effort: Option<ReasoningEffort>,
+        revision: i64,
+        turn: u8,
+        upper_bound: rust_decimal::Decimal,
+    ) -> Result<(), DbError> {
+        use agenthub_db::api_accounts::{ApiDispatch, dispatch};
+        let mut state = self.state.lock().await;
+        let attempt = Attempt {
+            id: AttemptId::new_v4(),
+            number: state.number,
+            route_name: format!("api:{}", target.account_id),
+            resolved_model: target.model_id.clone(),
+            resolved_effort: effort,
+        };
+        state.generation = dispatch(
+            &self.pool,
+            &ApiDispatch {
+                job: &self.job,
+                node: &self.node,
+                owner: &self.owner,
+                generation: state.generation,
+                attempt: &attempt,
+                account: target.account_id,
+                revision,
+                call_index: turn,
+                upper_bound,
+            },
+        )
+        .await?;
+        state.number += 1;
+        state.between_routes = false;
+        state.current = Some(Current {
+            turn,
+            metered_api: true,
+            id: attempt.id,
+            fence: None,
+            group: target.quota_group.clone(),
+            reported_model: None,
+        });
+        Ok(())
+    }
+
     pub(crate) async fn report_model(&self, model: Option<String>) {
         if let Some(current) = self.state.lock().await.current.as_mut() {
             current.reported_model = model;
@@ -184,7 +241,12 @@ impl JobDatabase {
         let t = rec.usage.clone().unwrap_or_default();
         let usage = Usage {
             input_tokens: t.prompt_tokens.into(),
-            output_tokens: t.completion_tokens.into(),
+            output_tokens: i64::from(t.completion_tokens)
+                + if c.metered_api {
+                    i64::from(t.reasoning_tokens.unwrap_or(0))
+                } else {
+                    0
+                },
             cached_read_tokens: t.cached_read_tokens.unwrap_or(0).into(),
             reasoning_tokens: t.reasoning_tokens.unwrap_or(0).into(),
             cost_usd: rec.cost_usd,
@@ -233,11 +295,7 @@ impl JobDatabase {
             response.map(|response| format!("{:x}", Sha256::digest(response.content.as_bytes())));
         let params = FinalizeParams {
             result_sha256: digest.as_deref(),
-            reported_model: if c.fence.is_some() {
-                c.reported_model.as_deref()
-            } else {
-                response.map(|r| r.model.as_str())
-            },
+            reported_model: c.reported_model.as_deref(),
             job_id: self.job.job_id,
             attempt_id: c.id,
             owner_instance: &self.owner,
@@ -245,10 +303,12 @@ impl JobDatabase {
             result,
             model_group: &c.group,
             usage: &usage,
+            cost_confirmed: rec.cost_confirmed,
             duration_ms: Some(rec.duration_ms.try_into().unwrap_or(i32::MAX)),
             result_artifact_path: path.as_deref().and_then(|p| p.to_str()),
             error_code: match result {
                 AttemptResult::Completed => None,
+                AttemptResult::Rejected => Some("provider_rejected"),
                 AttemptResult::RateLimited => Some("quota_exhausted"),
                 AttemptResult::AuthExpired => Some("auth_required"),
                 AttemptResult::ValidationFailed => Some("validation_failed"),
@@ -264,6 +324,7 @@ impl JobDatabase {
             Next::Repair => {
                 lease::advance_repair(&self.pool, c.fence.as_ref(), &params, next_id).await
             }
+            Next::ApiRepair => lease::finish_api_call_for_repair(&self.pool, &params).await,
             Next::Route => {
                 lease::finish_provider_refusal(&self.pool, c.fence.as_ref(), &params).await
             }
@@ -290,7 +351,7 @@ impl JobDatabase {
             } if !matches!(next, Next::Terminal) => Err(DomainError::Cancelled),
             _ => {
                 s.current = None;
-                s.between_routes = matches!(next, Next::Route);
+                s.between_routes = matches!(next, Next::Route | Next::ApiRepair);
                 if result == AttemptResult::Completed {
                     let job = jobs::get(&self.pool, self.job.tenant_id, self.job.job_id)
                         .await
@@ -311,6 +372,7 @@ impl JobDatabase {
 #[derive(Clone, Copy)]
 pub(crate) enum Next {
     Repair,
+    ApiRepair,
     Route,
     Terminal,
 }
@@ -353,6 +415,7 @@ impl JobDatabase {
             usage: None,
             metrics: None,
             cost_usd: Default::default(),
+            cost_confirmed: false,
             succeeded: false,
             duration_ms: 0,
         };

@@ -1,3 +1,5 @@
+mod api_tier;
+
 use crate::journal::Next;
 use crate::{
     http_context::{HttpFallbackContextBuilder, allowed},
@@ -73,7 +75,7 @@ impl HttpRoute {
     }
 
     fn validate_names<'a>(names: impl Iterator<Item = &'a str>) -> Result<(), RunnerError> {
-        let mut seen = HashSet::from(["", "local", "cli_pool"]);
+        let mut seen = HashSet::from(["", "local", "cli_pool", "http_api"]);
         for name in names {
             if !seen.insert(name) {
                 return Err(RunnerError::config("duplicate or invalid route_name"));
@@ -218,6 +220,7 @@ impl LlmProvider for HttpFallbackTier {
             usage: None,
             metrics: None,
             cost_usd: Decimal::ZERO,
+            cost_confirmed: false,
             succeeded: false,
             duration_ms: 0,
         };
@@ -394,6 +397,53 @@ impl Orchestrator {
         routes: &[Arc<HttpRoute>],
         context: Arc<HttpFallbackContextBuilder>,
     ) -> Result<Self, RunnerError> {
+        Self::build(repair, cli, routes, context, None)
+    }
+
+    pub async fn with_api_catalog(
+        repair: Arc<SmetaRepairExecutor>,
+        cli: Option<crate::pool_tier::PoolTierProvider>,
+        routes: &[Arc<HttpRoute>],
+        context: Arc<HttpFallbackContextBuilder>,
+        selector: Option<agenthub_core::models::TargetSelector>,
+        has_attachments: bool,
+        max_reasoning_effort: agenthub_core::models::ReasoningEffort,
+    ) -> Result<Self, DomainError> {
+        let database = repair
+            .database
+            .clone()
+            .ok_or_else(|| DomainError::Internal("Missing job database".into()))?;
+        let api = api_tier::ApiTier {
+            repair: repair.clone(),
+            database,
+            context: context.clone(),
+            selector,
+            has_attachments,
+            max_reasoning_effort,
+            client: crate::api_http::client().map_err(|e| DomainError::Internal(e.to_string()))?,
+        };
+        let dynamic = !api
+            .targets()
+            .await
+            .map_err(|e| {
+                repair
+                    .abort
+                    .take()
+                    .unwrap_or_else(|| DomainError::Internal(e.to_string()))
+            })?
+            .1
+            .is_empty();
+        Self::build(repair, cli, routes, context, dynamic.then_some(api))
+            .map_err(|e| DomainError::NoEligibleRoute(e.to_string()))
+    }
+
+    fn build(
+        repair: Arc<SmetaRepairExecutor>,
+        cli: Option<crate::pool_tier::PoolTierProvider>,
+        routes: &[Arc<HttpRoute>],
+        context: Arc<HttpFallbackContextBuilder>,
+        api: Option<api_tier::ApiTier>,
+    ) -> Result<Self, RunnerError> {
         let mut tiers: Vec<Box<dyn LlmProvider>> = Vec::new();
         HttpRoute::validate_names(routes.iter().map(|r| r.name))?;
         let allowed_routes: Vec<_> = routes
@@ -405,14 +455,18 @@ impl Orchestrator {
                     && route.permits(&repair.job)
             })
             .collect();
-        if let Some(mut cli) = cli {
-            cli.has_http = !allowed_routes.is_empty();
+        let strict_api = api.is_some() && repair.job.routing_policy.requested_account_id.is_some();
+        if let Some(mut cli) = cli.filter(|_| !strict_api) {
+            cli.has_http = api.is_some() || !allowed_routes.is_empty();
             if !Arc::ptr_eq(&repair, &cli.repair) {
                 return Err(RunnerError::config(
                     "CLI tier belongs to another job executor",
                 ));
             }
             tiers.push(Box::new(cli));
+        }
+        if let Some(api) = api {
+            tiers.push(Box::new(api));
         }
         for (idx, route) in allowed_routes.iter().copied().enumerate() {
             tiers.push(Box::new(HttpFallbackTier {

@@ -48,6 +48,16 @@ impl HttpFallbackContextBuilder {
                 "HTTP route outside job policy",
             ));
         }
+        self.build_for_api(job, base, model, max_context_tokens)
+    }
+
+    pub(crate) fn build_for_api(
+        &self,
+        job: &JobContext,
+        base: &ChatRequest,
+        model: &str,
+        max_context_tokens: u64,
+    ) -> Result<ChatRequest, RunnerError> {
         let max_chars = max_context_tokens.saturating_mul(85) / 100 * 3;
         let read = |p: &Path, remaining: u64| {
             let bytes =

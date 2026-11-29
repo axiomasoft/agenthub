@@ -535,7 +535,7 @@ pub(super) async fn enqueue_dialogue_inputs(
         let max = max
             .parse::<rust_decimal::Decimal>()
             .map_err(|_| ApiError::invalid("Invalid cost limit"))?;
-        if max > manifest.effective_max_cost_usd {
+        if max.is_sign_negative() || max > manifest.effective_max_cost_usd {
             return Err(ApiError::denied("Cost exceeds client limit"));
         }
         manifest.effective_max_cost_usd = max;
@@ -575,6 +575,20 @@ pub(super) async fn enqueue_dialogue_inputs(
         .map_or(0, |s| s.to_string().len());
     let mut usable = Vec::new();
     for t in matching {
+        if t.kind == "api" {
+            let paid = policy.requested_account_id.is_some()
+                || (req.allow_paid_fallback
+                    && requested.failover_policy == FailoverPolicy::PoolThenHttp);
+            if !paid
+                || !policy.allow_external_egress
+                || policy.requires_local_tools
+                || policy.requires_raw_pdf_vision
+                || policy.max_cost_usd <= rust_decimal::Decimal::ZERO
+                || (has_files && !t.capabilities.normalized_files)
+            {
+                continue;
+            }
+        }
         if agenthub_core::eligibility::check_model_effort(t, model, effort).is_err()
             || (has_files && !t.capabilities.supports_attachments)
         {

@@ -3,7 +3,9 @@ use std::{error::Error, path::PathBuf, str::FromStr, sync::Arc, time::Duration};
 
 use agenthub_core::{AccountId, AttemptId, JobId, TenantId, models::*};
 use agenthub_db::{
-    DbError, MIGRATOR, accounts, auth_sessions, clients,
+    DbError, MIGRATOR, accounts,
+    api_accounts::{self, ApiDispatch},
+    auth_sessions, catalog, clients,
     jobs::{self, Attempt},
     lease::{self, *},
     outbox, presets,
@@ -117,6 +119,61 @@ async fn new_job(db: &PgPool, tenant: TenantId) -> TestResult<JobContext> {
     Ok(job)
 }
 
+async fn api_fixture(db: &PgPool, tenant: TenantId) -> TestResult<(AccountId, ProviderModel)> {
+    let value = api_accounts::write(
+        db,
+        None,
+        serde_json::json!({
+            "label":"api-fixture","adapter":"openai_compatible","origin":"https://api.example.test",
+            "secret_ref":"env:FIXTURE","owner_tenant_id":tenant,"max_concurrency":2,"daily_budget_usd":"0.10"
+        }),
+    )
+    .await?;
+    let account = serde_json::from_value(value["account_id"].clone())?;
+    let model: ProviderModel = serde_json::from_value(serde_json::json!({
+        "provider":"openai_compatible","model_id":"model","display_name":"Fixture","allowed_efforts":[],
+        "capabilities":{"schema_mode":"post_validate","normalized_files":false,
+            "supports_attachments":false,"enforces_output_token_cap":true},
+        "pricing":{"currency":"USD","input_per_million_usd":"01.000000000",
+            "cached_input_per_million_usd":"0.000","output_per_million_usd":"2.000001000"},
+        "quota_group":"fixture"
+    }))?;
+    catalog::put_model(db, &model).await?;
+    Ok((account, model))
+}
+
+async fn new_api_job(db: &PgPool, tenant: TenantId) -> TestResult<JobContext> {
+    let mut job = context(tenant);
+    job.routing_policy.allowed_providers = vec![ProviderKind::OpenAiCompatible];
+    jobs::create_job_idempotent(db, &job, "digest", "node", "/manifest", 100).await?;
+    Ok(job)
+}
+
+async fn dispatch_api(
+    db: &PgPool,
+    job: &JobContext,
+    account: AccountId,
+    attempt: &Attempt,
+    upper_bound: Decimal,
+) -> Result<i64, DbError> {
+    let (revision, _) = catalog::list_tenant_catalog(db, job.tenant_id, "node").await?;
+    api_accounts::dispatch(
+        db,
+        &ApiDispatch {
+            job,
+            node: "node",
+            owner: "api-worker",
+            generation: 0,
+            attempt,
+            account,
+            revision,
+            call_index: 0,
+            upper_bound,
+        },
+    )
+    .await
+}
+
 async fn profile(db: &PgPool, tenant: TenantId) -> TestResult<ProfileOwner> {
     let id = AccountId::new_v4();
     let policy = AccountPolicy {
@@ -204,6 +261,7 @@ fn publication<'a>(
         result: AttemptResult::Completed,
         model_group: "group",
         usage,
+        cost_confirmed: false,
         duration_ms: Some(5),
         result_sha256: None,
         reported_model: None,
@@ -243,6 +301,195 @@ async fn one_queued_job_two_dispatchers() -> TestResult {
         Some(DbError::LeaseConflict | DbError::LeaseLost)
     ));
     assert_eq!(counts(&db.pool).await?, (1, 1, 0, 0));
+    db.close().await
+}
+
+#[tokio::test]
+async fn api_catalog_normalizes_saved_tariffs_and_filters_malformed_rows() -> TestResult {
+    let db = Database::open().await?;
+    let tenant = TenantId::new_v4();
+    let (_, mut model) = api_fixture(&db.pool, tenant).await?;
+    let (_, targets) = catalog::list_tenant_catalog(&db.pool, tenant, "node").await?;
+    assert_eq!(targets.len(), 1);
+    let pricing = targets[0].pricing.as_ref().ok_or("missing tariff")?;
+    assert_eq!(pricing["input_per_million_usd"], "1");
+    assert_eq!(pricing["cached_input_per_million_usd"], "0");
+    assert_eq!(pricing["output_per_million_usd"], "2.000001");
+
+    let raw = model.pricing.as_mut().ok_or("missing fixture tariff")?;
+    raw["output_per_million_usd"] = serde_json::json!("0.0000001");
+    assert!(matches!(
+        catalog::put_model(&db.pool, &model).await,
+        Err(DbError::Invalid(_))
+    ));
+
+    for (key, invalid) in [
+        ("input_per_million_usd", "n/a"),
+        ("cached_input_per_million_usd", "1.000000000"),
+        ("output_per_million_usd", "1e0"),
+    ] {
+        sqlx::query(
+            "INSERT INTO provider_models(provider,model_id,display_name,allowed_efforts,capabilities,pricing,quota_group)
+             SELECT provider,$1,display_name,allowed_efforts,capabilities,pricing || jsonb_build_object($1::text,$2::text),quota_group
+             FROM provider_models WHERE provider='openai_compatible' AND model_id='model'",
+        )
+        .bind(key)
+        .bind(invalid)
+        .execute(&db.pool)
+        .await?;
+    }
+    assert_eq!(
+        catalog::list_tenant_catalog(&db.pool, tenant, "node")
+            .await?
+            .1
+            .len(),
+        1
+    );
+    db.close().await
+}
+
+#[tokio::test]
+async fn purge_preserves_confirmed_cost_and_reclaimed_reservations_until_the_next_utc_day()
+-> TestResult {
+    let db = Database::open().await?;
+    let tenant = TenantId::new_v4();
+    let (account, _) = api_fixture(&db.pool, tenant).await?;
+    let mut attempts = Vec::new();
+    let mut jobs = Vec::new();
+    for (result, reserved, usage) in [
+        (
+            AttemptResult::UnknownOutcome,
+            Decimal::new(4, 2),
+            Usage::default(),
+        ),
+        (
+            AttemptResult::Completed,
+            Decimal::new(6, 2),
+            Usage {
+                cost_usd: Decimal::new(5, 2),
+                ..Usage::default()
+            },
+        ),
+    ] {
+        let job = new_api_job(&db.pool, tenant).await?;
+        let attempt = attempt();
+        let generation = dispatch_api(&db.pool, &job, account, &attempt, reserved).await?;
+        let mut params = publication(job.job_id, attempt.id, "api-worker", generation, &usage);
+        params.result = result;
+        params.cost_confirmed = result == AttemptResult::Completed;
+        params.result_artifact_path = None;
+        lease::finalize_http_attempt_and_publish(&db.pool, &params).await?;
+        attempts.push(attempt.id.0);
+        jobs.push(job.job_id.0);
+    }
+    sqlx::query("UPDATE execution_attempts SET api_slot_release_at=clock_timestamp() WHERE id=$1")
+        .bind(attempts[0])
+        .execute(&db.pool)
+        .await?;
+    api_accounts::reclaim_expired_slots(&db.pool).await?;
+    let cfg = agenthub_core::config::RetentionConfig {
+        orphan_runtime_max_age_secs: 1,
+        uploads_ttl_hours: 0,
+        files_ttl_hours: 0,
+        results_ttl_hours: 0,
+        auth_sessions_ttl_hours: 0,
+        webhook_delivered_ttl_days: 0,
+        webhook_dead_letter_ttl_days: 0,
+        job_metadata_ttl_days: 0,
+        cleanup_after_job_completion: true,
+        retention_poll_interval_secs: 30,
+    };
+    retention::purge(&db.pool, &cfg, 100).await?;
+    assert_eq!(counts(&db.pool).await?, (0, 2, 2, 0));
+
+    let next = new_api_job(&db.pool, tenant).await?;
+    let attempt = attempt();
+    let cost = Decimal::new(2, 2);
+    assert!(matches!(
+        dispatch_api(&db.pool, &next, account, &attempt, cost).await,
+        Err(DbError::ApiAccountBudgetExceeded)
+    ));
+
+    let yesterday: chrono::DateTime<Utc> = sqlx::query_scalar(
+        "SELECT date_trunc('day',statement_timestamp(),'UTC') - interval '1 second'",
+    )
+    .fetch_one(&db.pool)
+    .await?;
+    sqlx::query("UPDATE execution_attempts SET dispatched_at=$2,started_at=$2,finished_at=$2 WHERE id=ANY($1)")
+        .bind(&attempts).bind(yesterday).execute(&db.pool).await?;
+    sqlx::query("UPDATE execution_jobs SET created_at=$2,finished_at=$2 WHERE id=ANY($1)")
+        .bind(&jobs)
+        .bind(yesterday)
+        .execute(&db.pool)
+        .await?;
+    retention::purge(&db.pool, &cfg, 100).await?;
+    assert_eq!(counts(&db.pool).await?, (0, 0, 0, 0));
+    assert_eq!(
+        dispatch_api(&db.pool, &next, account, &attempt, cost).await?,
+        1
+    );
+    db.close().await
+}
+
+#[tokio::test]
+async fn api_completion_locks_the_account_before_releasing_its_slot() -> TestResult {
+    let db = Database::open().await?;
+    let tenant = TenantId::new_v4();
+    let (account, _) = api_fixture(&db.pool, tenant).await?;
+    let job = new_api_job(&db.pool, tenant).await?;
+    let attempt = attempt();
+    let generation = dispatch_api(&db.pool, &job, account, &attempt, Decimal::new(5, 2)).await?;
+
+    let mut dispatcher = db.pool.begin().await?;
+    // Pause dispatch after its account lock and before its API-account lock.
+    let pid: i32 =
+        sqlx::query_scalar("SELECT pg_backend_pid() FROM accounts WHERE id=$1 FOR UPDATE")
+            .bind(account.0)
+            .fetch_one(&mut *dispatcher)
+            .await?;
+    let pool = db.pool.clone();
+    let finish = tokio::spawn(async move {
+        let usage = Usage::default();
+        let mut params = publication(job.job_id, attempt.id, "api-worker", generation, &usage);
+        params.cost_confirmed = true;
+        params.result_artifact_path = None;
+        lease::finalize_http_attempt_and_publish(&pool, &params).await
+    });
+    tokio::time::timeout(Duration::from_millis(1500), async {
+        loop {
+            let blocked: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT FROM pg_stat_activity WHERE application_name=$1 AND $2=ANY(pg_blocking_pids(pid)))",
+            )
+            .bind(&db.schema)
+            .bind(pid)
+            .fetch_one(&db.pool)
+            .await?;
+            if blocked {
+                return Ok::<(), sqlx::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await??;
+    sqlx::query("SELECT 1 FROM api_accounts WHERE account_id=$1 FOR UPDATE NOWAIT")
+        .bind(account.0)
+        .execute(&mut *dispatcher)
+        .await?;
+    dispatcher.commit().await?;
+
+    assert_eq!(
+        finish.await??,
+        FinalizeOutcome::Published {
+            job_transitioned_to_terminal: true
+        }
+    );
+    assert_eq!(counts(&db.pool).await?, (0, 1, 1, 0));
+    let slots: i32 =
+        sqlx::query_scalar("SELECT active_inflight FROM api_accounts WHERE account_id=$1")
+            .bind(account.0)
+            .fetch_one(&db.pool)
+            .await?;
+    assert_eq!(slots, 0);
     db.close().await
 }
 

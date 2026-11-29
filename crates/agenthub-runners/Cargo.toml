@@ -10,6 +10,7 @@ workspace = true
 
 [dependencies]
 agenthub-core.workspace = true
+agenthub-auth.workspace = true
 agenthub-db.workspace = true
 agenthub-sandbox.workspace = true
 embacle.workspace = true
@@ -27,6 +28,7 @@ rust_decimal.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 sqlx.workspace = true
+reqwest.workspace = true
 sha2.workspace = true
 
 [dev-dependencies]

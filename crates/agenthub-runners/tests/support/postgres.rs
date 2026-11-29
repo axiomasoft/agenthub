@@ -69,6 +69,41 @@ async fn attach_database(
 }
 
 #[tokio::test]
+async fn static_http_receipt_uses_evidence_from_the_physical_attempt() -> TestResult {
+    with_postgres(async |pool| {
+        for (reply, streaming, confirmed) in [
+            (Reply::Text("valid"), false, true),
+            (Reply::UnpricedModel, false, false),
+            (Reply::Text("valid"), true, false),
+        ] {
+            let h = Harness::new(ProviderKind::Agy, "success")?;
+            let exec = attach_database(&h, executor(&h, &["paid", "unknown"], false), pool).await?;
+            let transport = Transport::new("paid", [reply]);
+            let run = chain(&exec, &[transport.route("paid")])?;
+            if streaming {
+                let mut stream = run.stream(&request()).await?;
+                while stream.next().await.transpose()?.is_some() {}
+            } else {
+                assert_eq!(run.execute(&request()).await?.content, "valid");
+            }
+            let receipt = jobs::load_terminal_receipt(pool, exec.job.tenant_id, exec.job.job_id)
+                .await?
+                .ok_or("missing receipt")?;
+            assert_eq!(receipt["status"], "COMPLETED");
+            assert_eq!(receipt["cost_confirmed"], confirmed);
+            let model = match (streaming, reply) {
+                (true, _) => serde_json::Value::Null,
+                (_, Reply::UnpricedModel) => serde_json::json!("unknown"),
+                _ => serde_json::json!("paid"),
+            };
+            assert_eq!(receipt["reported_model"], model);
+        }
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
 async fn agy_probe_persists_most_restrictive_bucket_per_window() -> TestResult {
     with_postgres(async |pool| {
         let h = Harness::new(ProviderKind::Agy, "success")?;

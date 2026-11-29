@@ -74,6 +74,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "url",
  "uuid",
 ]
 
@@ -107,6 +108,7 @@ dependencies = [
 name = "agenthub-runners"
 version = "0.1.0"
 dependencies = [
+ "agenthub-auth",
  "agenthub-core",
  "agenthub-db",
  "agenthub-ingest",
@@ -117,6 +119,7 @@ dependencies = [
  "embacle",
  "futures",
  "jsonschema",
+ "reqwest",
  "rust_decimal",
  "serde",
  "serde_json",

@@ -1,4 +1,5 @@
 mod admin;
+mod api_accounts;
 mod catalog;
 mod documents;
 mod files;
@@ -57,6 +58,16 @@ pub fn router(app: App) -> Router {
         .route(
             "/admin/api/accounts/{id}/eligibility",
             axum::routing::patch(admin::update_eligibility),
+        )
+        .route(
+            "/admin/api/api-accounts",
+            get(api_accounts::list).post(api_accounts::create),
+        )
+        .route(
+            "/admin/api/api-accounts/{id}",
+            get(api_accounts::get)
+                .patch(api_accounts::patch)
+                .delete(api_accounts::delete),
         )
         .route("/admin/api/models", get(admin::models))
         .route(

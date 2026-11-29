@@ -31,6 +31,8 @@ enum Reply {
     Quota,
     MissingUsage,
     UnpricedModel,
+    InconsistentUsage,
+    ZeroPromptUsage,
     PendingStream,
 }
 struct Transport {
@@ -105,7 +107,12 @@ impl LlmProvider for Transport {
                 self.model
             }
             .into(),
-            usage: (!matches!(reply, Reply::MissingUsage)).then(|| TokenUsage::new(50, 10, 60)),
+            usage: match reply {
+                Reply::MissingUsage => None,
+                Reply::InconsistentUsage => Some(TokenUsage::new(50, 10, 70)),
+                Reply::ZeroPromptUsage => Some(TokenUsage::new(0, 1, 1)),
+                _ => Some(TokenUsage::new(50, 10, 60)),
+            },
             finish_reason: Some("stop".into()),
             warnings: None,
             tool_calls: None,
@@ -173,6 +180,45 @@ fn chain(exec: &Arc<SmetaRepairExecutor>, routes: &[Arc<HttpRoute>]) -> TestResu
 }
 fn request() -> ChatRequest {
     ChatRequest::new(vec![ChatMessage::user("audit")])
+}
+
+#[tokio::test]
+async fn static_http_cost_confirmation_requires_the_requested_model_and_consistent_usage()
+-> TestResult {
+    let h = Harness::new(ProviderKind::Agy, "success")?;
+    for (reply, confirmed) in [
+        (Reply::Text("valid"), true),
+        (Reply::UnpricedModel, false),
+        (Reply::InconsistentUsage, false),
+    ] {
+        // Give the mismatched model a tariff so model identity is checked independently.
+        let exec = executor(&h, &["paid", "unknown"], false);
+        let a = Transport::new("paid", [reply]);
+        let result = chain(&exec, &[a.route("paid")])?
+            .execute(&request())
+            .await?;
+        assert_eq!(result.content, "valid");
+        let records = exec.ledger.records();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].cost_confirmed, confirmed);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn static_http_zero_prompt_usage_is_an_unknown_outcome() -> TestResult {
+    let h = Harness::new(ProviderKind::Agy, "success")?;
+    let exec = executor(&h, &["paid"], false);
+    let transport = Transport::new("paid", [Reply::ZeroPromptUsage]);
+    let result = chain(&exec, &[transport.route("paid")])?
+        .execute(&request())
+        .await;
+    assert!(matches!(result, Err(DomainError::UnknownOutcome(_))));
+    let records = exec.ledger.records();
+    assert_eq!(records.len(), 1);
+    assert!(!records[0].cost_confirmed);
+    assert!(!records[0].succeeded);
+    Ok(())
 }
 
 #[tokio::test]
@@ -304,6 +350,7 @@ async fn stream_accounts_for_consumption_drop_and_policy() -> TestResult {
         let records = exec.ledger.records();
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].succeeded, consume);
+        assert!(!records[0].cost_confirmed);
         assert!(records[0].cost_usd > Decimal::ZERO);
     }
     Ok(())

@@ -1,6 +1,7 @@
 use crate::DbError;
 use agenthub_core::{
     AccountId, TenantId,
+    config::HttpPricing,
     eligibility::{PolicyDenyReason, check_model_effort},
     models::{CatalogTarget, ProviderModel, ReasoningEffort},
 };
@@ -10,17 +11,21 @@ use sqlx::{PgPool, types::Json};
 // Explicit projection shared by admission and dispatch. The view's tenant ACL is private.
 const TARGET: &str = "SELECT e.account_id, 'cli' AS kind, e.provider, e.label, e.model_id,
     e.display_name, e.allowed_efforts, e.default_effort, e.capabilities, e.pricing,
-    e.quota_group, 'subscription_quota' AS billing_mode, e.availability, e.cooldown_until
+    e.sort_order, e.quota_group, 'subscription_quota' AS billing_mode, e.availability, e.cooldown_until
     FROM effective_account_models e";
+const API_TARGET: &str = "SELECT e.account_id, 'api' AS kind, e.provider, e.label, e.model_id,
+    e.display_name, e.allowed_efforts, e.default_effort, e.capabilities, e.pricing,
+    e.sort_order, e.quota_group, 'metered_api' AS billing_mode, e.availability, e.cooldown_until
+    FROM effective_api_models e";
 
 pub async fn list_tenant_catalog(
     pool: &PgPool,
     tenant: TenantId,
     node: &str,
 ) -> Result<(i64, Vec<CatalogTarget>), DbError> {
-    let sql = format!("SELECT revision, COALESCE((SELECT jsonb_agg(to_jsonb(t)) FROM
+    let sql = format!("SELECT revision, COALESCE((SELECT jsonb_agg(to_jsonb(t) - 'sort_order' ORDER BY t.label,t.sort_order,t.model_id,t.account_id) FROM
         ({TARGET} WHERE e.node_id=$2 AND (e.owner_tenant_id=$1 OR e.allowed_tenants ? ($1::uuid)::text OR e.shared)
-        ORDER BY e.label,e.sort_order,e.model_id) t),'[]') FROM catalog_state WHERE id=1");
+        UNION ALL {API_TARGET} WHERE e.owner_tenant_id=$1 OR e.allowed_tenants ? ($1::uuid)::text OR e.shared) t),'[]') FROM catalog_state WHERE id=1");
     let (revision, Json(targets)) = sqlx::query_as(&sql)
         .bind(tenant.0)
         .bind(node)
@@ -35,8 +40,9 @@ pub async fn resolve_model_for_account(
     model: &str,
     effort: Option<ReasoningEffort>,
 ) -> Result<CatalogTarget, DbError> {
-    let sql =
-        format!("SELECT to_jsonb(t) FROM ({TARGET} WHERE e.account_id=$1 AND e.model_id=$2) t");
+    let sql = format!(
+        "SELECT to_jsonb(t) - 'sort_order' FROM ({TARGET} WHERE e.account_id=$1 AND e.model_id=$2 UNION ALL {API_TARGET} WHERE e.account_id=$1 AND e.model_id=$2) t"
+    );
     let Json(target): Json<CatalogTarget> = sqlx::query_scalar(&sql)
         .bind(account.0)
         .bind(model)
@@ -57,6 +63,13 @@ pub async fn list_models(pool: &PgPool) -> Result<Vec<ProviderModel>, DbError> {
 }
 
 pub async fn put_model(pool: &PgPool, model: &ProviderModel) -> Result<(), DbError> {
+    let pricing = model
+        .pricing
+        .as_ref()
+        .map(|value| {
+            HttpPricing::from_catalog(value).ok_or(DbError::Invalid("invalid provider model"))
+        })
+        .transpose()?;
     if (model.capabilities.enforces_output_token_cap
         && !matches!(
             model.provider.as_str(),
@@ -67,9 +80,11 @@ pub async fn put_model(pool: &PgPool, model: &ProviderModel) -> Result<(), DbErr
             .capabilities
             .fallback_schema_mode
             .is_some_and(|mode| mode != agenthub_core::models::SchemaMode::PostValidate)
-        || model.pricing.as_ref().is_some_and(|p| {
-            !p.is_object() || !matches!(model.provider.as_str(), "openai" | "openai_compatible")
-        })
+        || (pricing.is_some()
+            && !matches!(
+                model.provider.as_str(),
+                "gemini" | "openai" | "openai_compatible"
+            ))
         || model.model_id.trim().is_empty()
         || model.model_id.starts_with('-')
         || model.model_id.len() > 128
@@ -87,11 +102,12 @@ pub async fn put_model(pool: &PgPool, model: &ProviderModel) -> Result<(), DbErr
         return Err(DbError::Invalid("invalid provider model"));
     }
     sqlx::query("INSERT INTO provider_models(provider,model_id,display_name,allowed_efforts,default_effort,capabilities,pricing,quota_group,enabled,sort_order)
-        SELECT provider,model_id,display_name,allowed_efforts,default_effort,capabilities,pricing,quota_group,enabled,sort_order
+        SELECT provider,model_id,display_name,allowed_efforts,default_effort,capabilities,pricing || $2::jsonb,quota_group,enabled,sort_order
         FROM jsonb_populate_record(NULL::provider_models,$1)
         ON CONFLICT(provider,model_id) DO UPDATE SET display_name=excluded.display_name,allowed_efforts=excluded.allowed_efforts,
         default_effort=excluded.default_effort,capabilities=excluded.capabilities,pricing=excluded.pricing,quota_group=excluded.quota_group,
-        enabled=excluded.enabled,sort_order=excluded.sort_order,updated_at=clock_timestamp()").bind(Json(model)).execute(pool).await?;
+        enabled=excluded.enabled,sort_order=excluded.sort_order,updated_at=clock_timestamp()")
+        .bind(Json(model)).bind(pricing.map(Json)).execute(pool).await?;
     Ok(())
 }
 
@@ -110,7 +126,7 @@ pub async fn put_policy(
 ) -> Result<(), DbError> {
     let updated = sqlx::query(
         "INSERT INTO account_model_policy(account_id,provider,model_id,allowed_efforts,enabled)
-        SELECT a.id,a.provider,m.model_id,p.allowed_efforts,p.enabled FROM cli_accounts a JOIN provider_models m USING(provider),
+        SELECT a.id,a.provider,m.model_id,p.allowed_efforts,p.enabled FROM accounts a JOIN provider_models m USING(provider),
         jsonb_populate_record(NULL::account_model_policy,$3) p WHERE a.id=$1 AND m.model_id=$2
         ON CONFLICT(account_id,provider,model_id) DO UPDATE SET allowed_efforts=excluded.allowed_efforts,
         enabled=excluded.enabled,updated_at=clock_timestamp()",

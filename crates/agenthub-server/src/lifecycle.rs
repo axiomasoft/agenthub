@@ -127,8 +127,10 @@ pub async fn sync_declarative_config(
     }
 
     for acct_cfg in &cfg.accounts {
-        if acct_cfg.provider == ProviderKind::OpenAiCompatible
-            || acct_cfg.email_label.trim().is_empty()
+        if matches!(
+            acct_cfg.provider,
+            ProviderKind::OpenAi | ProviderKind::OpenAiCompatible
+        ) || acct_cfg.email_label.trim().is_empty()
             || acct_cfg.quota_scope_id.trim().is_empty()
         {
             return Err(io::Error::other(
@@ -224,6 +226,7 @@ pub fn provider_name(provider: ProviderKind) -> &'static str {
         ProviderKind::Claude => "claude",
         ProviderKind::Gemini => "gemini",
         ProviderKind::Grok => "grok",
+        ProviderKind::OpenAi => "openai",
         ProviderKind::OpenAiCompatible => "openai_compatible",
     }
 }
@@ -470,7 +473,7 @@ async fn recover_between_routes(
     active: Option<&ActiveJobs>,
 ) -> ServerResult<()> {
     let between: Vec<(Uuid, String, i64)> = sqlx::query_as("SELECT id,owner_instance,job_generation FROM execution_jobs
-        WHERE node_id=$1 AND status='RUNNING' AND owner_instance IS NOT NULL
+        WHERE node_id=$1 AND status IN ('RUNNING','REPAIRING') AND owner_instance IS NOT NULL
         AND NOT EXISTS(SELECT FROM account_leases l WHERE l.job_id=execution_jobs.id AND l.state IN ('ACTIVE','RECLAIMING'))
         AND NOT EXISTS(SELECT FROM execution_attempts a WHERE a.job_id=execution_jobs.id AND a.status='RUNNING')")
         .bind(node).fetch_all(db).await?;
@@ -494,6 +497,7 @@ async fn recover_between_routes(
 }
 
 async fn recover_http(db: &PgPool, node: &str, active: Option<&ActiveJobs>) -> ServerResult<()> {
+    agenthub_db::api_accounts::reclaim_expired_slots(db).await?;
     let attempts: Vec<(Uuid, String, i64, Uuid)> = sqlx::query_as("SELECT j.id,j.owner_instance,j.job_generation,a.id
         FROM execution_jobs j JOIN execution_attempts a ON a.job_id=j.id WHERE j.node_id=$1 AND j.owner_instance IS NOT NULL
         AND a.route_tier='http_fallback' AND a.status='RUNNING'").bind(node).fetch_all(db).await?;

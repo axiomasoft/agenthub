@@ -25,6 +25,16 @@ pub enum DbError {
     IdempotencyConflict,
     #[error("tenant concurrency limit reached")]
     ConcurrentJobLimit,
+    #[error("API account cannot dispatch this target")]
+    ApiAccountUnavailable,
+    #[error("API catalog revision changed")]
+    ApiCatalogChanged,
+    #[error("projected API cost exceeds the job budget")]
+    ApiBudgetExceeded,
+    #[error("projected API cost exceeds the account budget")]
+    ApiAccountBudgetExceeded,
+    #[error("API account label already exists")]
+    ApiAccountLabelConflict,
     #[error("invalid parameter: {0}")]
     Invalid(&'static str),
     #[error("process group cleanup is unconfirmed")]

@@ -4,6 +4,43 @@ use agenthub_core::{
 };
 use rust_decimal::Decimal;
 
+#[test]
+fn catalog_tariffs_require_plain_decimal_strings_and_normalize_trailing_zeros() {
+    use agenthub_core::config::HttpPricing;
+    use serde_json::json;
+
+    let mut value = json!({
+        "currency":"USD",
+        "input_per_million_usd":"01.000000000",
+        "cached_input_per_million_usd":"0.0000000",
+        "output_per_million_usd":"0.000001000"
+    });
+    assert_eq!(
+        HttpPricing::from_catalog(&value).and_then(|price| serde_json::to_value(price).ok()),
+        Some(json!({
+            "input_per_million_usd":"1",
+            "cached_input_per_million_usd":"0",
+            "output_per_million_usd":"0.000001"
+        }))
+    );
+
+    for invalid in [
+        json!("n/a"),
+        json!("0.0000001"),
+        json!("1000000.000001"),
+        json!("1e0"),
+        json!("1_000"),
+        json!("+1"),
+        json!("-0"),
+        json!("1."),
+        json!(".1"),
+        json!(1),
+    ] {
+        value["input_per_million_usd"] = invalid;
+        assert!(HttpPricing::from_catalog(&value).is_none(), "{value}");
+    }
+}
+
 const EXAMPLE_CONFIG: &str = include_str!("../../../config/agenthub.example.toml");
 
 #[test]
