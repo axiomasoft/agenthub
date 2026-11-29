@@ -119,13 +119,22 @@ impl Fixture {
 fn four_argv_profiles_and_bundle_confinement() -> Result {
     let mut f = Fixture::new()?;
     for kind in ["ingest", "login", "doc", "compute"] {
-        let a = build_bwrap_args(&f.profile(kind, &[]))?;
+        let a = build_bwrap_args_with_seccomp(
+            &f.profile(kind, &[]),
+            (kind == "ingest").then_some(7),
+        )?;
         let has = |s: &str| a.iter().any(|v| v == s);
-        assert!(has("--clearenv") && has("--unshare-pid") && has("--die-with-parent"));
+        assert!(has("--clearenv") && has("--die-with-parent"));
         assert!(!has("sh") && !has("-c") && !has("--dangerously-skip-permissions"));
+        assert_eq!(has("--unshare-all"), kind == "ingest");
+        assert_eq!(has("--new-session"), kind == "ingest");
+        assert_eq!(has("--seccomp"), kind == "ingest");
+        assert_eq!(has("--unshare-pid"), kind != "ingest");
         assert_eq!(has("--unshare-net"), kind == "ingest");
         assert_eq!(has("/scratch"), kind == "compute");
         assert_eq!(has("/home/runner"), kind != "ingest");
+        let bpf = ingest_seccomp_bpf_bytes();
+        assert!(!bpf.is_empty() && bpf.len().is_multiple_of(8));
         for (flag, source, target) in [
             ("--ro-bind", &f.workspace, "/workspace"),
             ("--bind", &f.d.out_dir, "/out"),

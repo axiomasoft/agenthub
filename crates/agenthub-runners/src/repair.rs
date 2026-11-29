@@ -13,6 +13,7 @@ use embacle::{
     },
 };
 use rust_decimal::Decimal;
+use tracing::Instrument as _;
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
@@ -230,6 +231,24 @@ impl SmetaRepairExecutor {
     }
 
     pub async fn run(
+        &self,
+        route: &'static str,
+        provider: Arc<dyn LlmProvider>,
+        paid: bool,
+        request: &ChatRequest,
+    ) -> Result<ChatResponse, RunnerError> {
+        let span = tracing::info_span!(
+            "runner_attempt",
+            job_id = %self.job.job_id,
+            route = route,
+            traceparent = self.job.traceparent.as_deref().unwrap_or("")
+        );
+        self.run_inner(route, provider, paid, request)
+            .instrument(span)
+            .await
+    }
+
+    async fn run_inner(
         &self,
         route: &'static str,
         provider: Arc<dyn LlmProvider>,

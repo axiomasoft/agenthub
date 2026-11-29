@@ -1,5 +1,6 @@
 use crate::{agy, claude, codex, gemini, grok, types::*};
 use agenthub_core::{
+    TraceContext,
     errors::TimeoutStage,
     models::{ProviderKind, SandboxPolicy},
 };
@@ -49,10 +50,17 @@ impl CliSandbox {
             ProviderKind::Grok => "/home/runner/.grok",
             ProviderKind::OpenAiCompatible => return Err(fault("expected a CLI account")),
         };
+        let mut extra_env: Vec<(String, String)> = preset.cli_env.clone().into_iter().collect();
+        if let Some(tp) = &req.job_ctx.traceparent {
+            let child_tp = TraceContext::parse(tp)
+                .map(|ctx| ctx.child_span("cli", 0).to_header_value())
+                .unwrap_or_else(|| tp.clone());
+            extra_env.push(("TRACEPARENT".into(), child_tp));
+        }
         let credentials = CredentialsMount {
             host_dir: req.account.profile_dir.clone(),
             container_target: target.into(),
-            extra_env: preset.cli_env.clone().into_iter().collect(),
+            extra_env,
         };
         let profile = match preset.sandbox_policy {
             SandboxPolicy::DocRead => BwrapProfile::DocRead {

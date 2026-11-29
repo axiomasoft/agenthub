@@ -166,6 +166,7 @@ pub async fn submit_chat(
         stream: body.stream,
         metadata: None,
         responses: false,
+        trace: execution::extract_traceparent(headers),
     };
     let submitted = enqueue(app, client, hash, key, task, req, &options).await?;
     Ok((submitted, options))
@@ -238,6 +239,7 @@ pub async fn responses(
         stream: body.stream,
         metadata: body.metadata.map(|meta| json!(meta)),
         responses: true,
+        trace: execution::extract_traceparent(&headers),
     };
     let submitted = enqueue(
         &app,
@@ -341,6 +343,7 @@ pub struct WireOptions {
     stream: bool,
     metadata: Option<Value>,
     responses: bool,
+    trace: Option<agenthub_core::TraceContext>,
 }
 
 async fn enqueue(
@@ -398,13 +401,14 @@ async fn enqueue(
     }
     let dir = app.cfg.storage.uploads_dir.join(id.to_string());
     storage::private_dir(&dir).await?;
-    execution::submit(
+    execution::submit_with_trace(
         app,
         &manifest,
         &hash,
         key,
         client.0.max_concurrent_jobs,
         Some(&req),
+        options.trace.as_ref(),
     )
     .await
 }

@@ -7,7 +7,7 @@ use std::{
 };
 
 use agenthub_core::{
-    AccountId, JobId, TenantId,
+    AccountId, JobId, TenantId, TraceContext,
     errors::{DomainError, TimeoutStage, ValidationDiagnostic},
     models::{
         AccountPolicy, AccountStatus, AgentPreset, ExecutionMode, JobContext, ProviderKind,
@@ -43,12 +43,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
+use tracing::Instrument as _;
 use uuid::Uuid;
 
 use crate::{App, ServerResult, lifecycle, storage};
 
 pub const MANIFEST: &str = "request_manifest.json";
 const CHAT: &str = "chat_request.json";
+const TRACEPARENT_FILE: &str = "traceparent.txt";
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -96,6 +98,7 @@ impl RequestManifest {
             allow_external_egress: self.allow_external_egress,
             idempotency_key: None,
             allow_retry_on_unknown_outcome: self.allow_retry_on_unknown_outcome,
+            traceparent: None,
             enable_smeta_validator: false,
             max_repair_turns: 0,
             methodology_config: None,
@@ -140,13 +143,32 @@ pub async fn replay(
     }
 }
 
-pub async fn submit(
+pub fn extract_traceparent(headers: &axum::http::HeaderMap) -> Option<TraceContext> {
+    headers
+        .get("traceparent")
+        .and_then(|value| value.to_str().ok())
+        .and_then(TraceContext::parse)
+}
+
+fn resolve_worker_trace(upload: &Path, id: Uuid, generation: i64) -> TraceContext {
+    let root = match read_artifact(upload, Path::new(TRACEPARENT_FILE), 128) {
+        Ok(bytes) => std::str::from_utf8(&bytes)
+            .ok()
+            .and_then(TraceContext::parse)
+            .unwrap_or_else(|| TraceContext::for_job(id)),
+        Err(_) => TraceContext::for_job(id),
+    };
+    root.child_span("execute", generation as i32)
+}
+
+pub async fn submit_with_trace(
     app: &App,
     manifest: &RequestManifest,
     request_sha: &str,
     key: Option<String>,
     max_jobs: i32,
     chat: Option<&ChatRequest>,
+    trace: Option<&TraceContext>,
 ) -> crate::error::Result<Submission> {
     use crate::error::ApiError;
     let id = manifest.job_id;
@@ -163,6 +185,10 @@ pub async fn submit(
             let bytes =
                 serde_json::to_vec(chat).map_err(|_| ApiError::invalid("Invalid chat request"))?;
             storage::write_durable(&dir.join(CHAT), &bytes).await?;
+        }
+        if let Some(trace) = trace {
+            storage::write_durable(&dir.join(TRACEPARENT_FILE), trace.to_header_value().as_bytes())
+                .await?;
         }
         storage::sync_dir(&dir).await?;
         storage::sync_dir(&app.cfg.storage.uploads_dir).await?;
@@ -400,8 +426,14 @@ async fn process(app: &App, job: jobs::QueueEntry, cancel: &CancellationToken) -
             tracing::warn!(job_id=%id, "could not persist cancellation");
         }
     };
+    let worker_trace = resolve_worker_trace(&app.cfg.storage.uploads_dir.join(id.0.to_string()), id.0, generation);
+    let worker_span = tracing::info_span!(
+        "worker_execute",
+        job_id = %id,
+        traceparent = %worker_trace.to_header_value()
+    );
     let outcome = {
-        let work = execute(app, &job, generation, cancel);
+        let work = execute(app, &job, generation, cancel).instrument(worker_span);
         tokio::pin!(work, shutdown);
         tokio::select! {
             result = &mut work => result,
@@ -479,8 +511,10 @@ async fn execute(
         _ => return Err(io::Error::other("missing preset version").into()),
     };
     lifecycle::load_preset_schema(&app.cfg, &mut preset).await?;
+    let worker_trace = resolve_worker_trace(&upload, id, generation);
     let mut job = manifest.context();
     job.deadline_at = row.deadline_at;
+    job.traceparent = Some(worker_trace.to_header_value());
     job.sandbox_policy = preset.sandbox_policy;
     job.enable_smeta_validator = preset.enable_smeta_validator;
     job.max_repair_turns = preset.max_repair_turns;

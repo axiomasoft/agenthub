@@ -68,7 +68,7 @@ pub fn idempotency(headers: &HeaderMap) -> Result<Option<String>> {
         return Ok(None);
     }
     let key = header_str(headers, "idempotency-key")
-        .filter(|key| !key.is_empty() && key.len() <= 256)
+        .filter(|key| !key.is_empty() && key.len() <= 256 && !key.chars().any(char::is_control))
         .ok_or_else(|| ApiError::invalid("Invalid Idempotency-Key"))?;
     Ok(Some(key.into()))
 }
@@ -237,13 +237,14 @@ pub async fn analyze(
                     return Err(error);
                 }
             };
-            execution::submit(
+            execution::submit_with_trace(
                 &app,
                 &manifest,
                 &digest,
                 key,
                 client.0.max_concurrent_jobs,
                 None,
+                execution::extract_traceparent(&headers).as_ref(),
             )
             .await?
         }

@@ -72,6 +72,21 @@ pub async fn create_job_idempotent(
     Ok(CreateOutcome::Created(job.job_id))
 }
 
+pub async fn get_by_idempotency_key(
+    pool: &PgPool,
+    tenant: TenantId,
+    key: &str,
+) -> Result<Option<Uuid>, DbError> {
+    let row: Option<(Uuid,)> = sqlx::query_as(
+        "SELECT id FROM execution_jobs WHERE tenant_id=$1 AND idempotency_key=$2",
+    )
+    .bind(tenant.0)
+    .bind(key)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(|(id,)| id))
+}
+
 #[derive(FromRow)]
 pub(crate) struct LockedJob {
     pub tenant_id: Uuid,

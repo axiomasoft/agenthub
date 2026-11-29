@@ -121,6 +121,13 @@ pub async fn find(app: &App, tenant: TenantId, id: JobId) -> Result<Job> {
     row.ok_or_else(ApiError::missing)
 }
 
+pub async fn find_by_idempotency(app: &App, tenant: TenantId, key: &str) -> Result<Job> {
+    let row = sqlx::query_as("SELECT j.*,COALESCE((SELECT max(call_index) FROM execution_attempts WHERE job_id=j.id),-1) AS repair_turn
+        FROM execution_jobs j WHERE j.idempotency_key=$1 AND j.tenant_id=$2")
+        .bind(key).bind(tenant.0).fetch_optional(&app.db).await?;
+    row.ok_or_else(ApiError::missing)
+}
+
 pub async fn wait(app: &App, tenant: TenantId, id: JobId) -> Result<Job> {
     let first = find(app, tenant, id).await?;
     if first.finished_at.is_some() {
@@ -206,6 +213,22 @@ pub async fn get(
     client.require(&["jobs:read"])?;
     Ok(Json(
         find(&app, client.0.tenant_id.into(), id.into())
+            .await?
+            .metadata(),
+    ))
+}
+
+pub async fn by_idempotency(
+    State(app): State<App>,
+    Extension(client): Extension<Arc<TenantPrincipal>>,
+    AxumPath(key): AxumPath<String>,
+) -> Result<Json<Value>> {
+    client.require(&["jobs:read"])?;
+    if key.is_empty() || key.len() > 256 || key.chars().any(char::is_control) {
+        return Err(ApiError::invalid("Invalid idempotency key"));
+    }
+    Ok(Json(
+        find_by_idempotency(&app, client.0.tenant_id.into(), &key)
             .await?
             .metadata(),
     ))

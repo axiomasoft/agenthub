@@ -1,8 +1,11 @@
 use agenthub_core::{
+    BoundedDecimal, PresetLoader,
     config::{AgentHubConfig, CgroupMode},
-    models::{AgentPreset, ProviderKind, ReasoningEffort, SandboxPolicy},
+    models::{ProviderKind, ReasoningEffort, SandboxPolicy},
+    validation::{CompiledJsonSchemaValidator, ResponseValidator},
 };
 use rust_decimal::Decimal;
+use serde_json::json;
 
 const EXAMPLE_CONFIG: &str = include_str!("../../../config/agenthub.example.toml");
 
@@ -131,16 +134,11 @@ fn docker_config_deserializes_with_declarative_client() -> Result<(), toml::de::
 }
 
 #[test]
-fn seed_presets_deserialize_with_prompts_and_methodology() -> Result<(), toml::de::Error> {
+fn seed_presets_deserialize_with_prompts_and_methodology() -> Result<(), Box<dyn std::error::Error>> {
     let presets = [
         (
-            include_str!("../../../config/seed_presets/smeta-auditor-421pr.toml"),
-            "smeta-auditor-421pr",
-            true,
-        ),
-        (
-            include_str!("../../../config/seed_presets/ks2-contract-matcher.toml"),
-            "ks2-contract-matcher",
+            include_str!("../../../config/seed_presets/structured-document-auditor.toml"),
+            "structured-document-auditor",
             true,
         ),
         (
@@ -150,26 +148,21 @@ fn seed_presets_deserialize_with_prompts_and_methodology() -> Result<(), toml::d
         ),
     ];
 
-    for (source, slug, validates_smeta) in presets {
-        let preset: AgentPreset = toml::from_str(source)?;
+    for (source, slug, has_methodology) in presets {
+        let preset = PresetLoader::parse_toml(source)?;
         assert_eq!(preset.slug, slug);
         assert!(!preset.system_prompt.trim().is_empty(), "{slug}");
         assert_eq!(preset.sandbox_policy, SandboxPolicy::DocRead);
         assert_eq!(preset.reasoning_effort, ReasoningEffort::High);
-        assert_eq!(preset.enable_smeta_validator, validates_smeta);
-        assert_eq!(preset.max_repair_turns, u8::from(validates_smeta));
+        assert_eq!(preset.max_repair_turns, u8::from(has_methodology));
 
-        if validates_smeta {
+        if has_methodology {
             let Some(methodology) = preset.methodology_config else {
                 panic!("missing methodology_config for {slug}");
             };
             assert_eq!(preset.max_reasoning_effort, ReasoningEffort::XHigh);
-            assert_eq!(preset.skills_enabled, ["minstroy-421pr-rules"]);
-            assert_eq!(
-                preset.default_json_schema_path.as_deref(),
-                Some("smeta_audit_result.v1.schema.json")
-            );
-            assert_eq!(methodology.version, "421pr-2024");
+            assert_eq!(preset.skills_enabled, ["document-audit-rules"]);
+            assert_eq!(methodology.version, "v1");
             assert_eq!(methodology.rounding_scale, 2);
             assert_eq!(methodology.line_tolerance, Decimal::new(2, 2));
             assert_eq!(methodology.section_tolerance, Decimal::new(5, 2));
@@ -179,5 +172,17 @@ fn seed_presets_deserialize_with_prompts_and_methodology() -> Result<(), toml::d
             assert_eq!(preset.max_reasoning_effort, ReasoningEffort::Max);
         }
     }
+
+    assert!(BoundedDecimal::parse("100.1234567").is_ok());
+    assert!(BoundedDecimal::parse("100.12345678").is_err());
+
+    let schema = json!({
+        "type": "object",
+        "required": ["total"],
+        "additionalProperties": false,
+        "properties": {"total": {"type": "string", "pattern": "^-?[0-9]{1,15}(\\.[0-9]{1,7})?$"}}
+    });
+    let validator = CompiledJsonSchemaValidator::compile(&schema)?;
+    assert!(validator.validate(r#"{"total":"42.1234567"}"#).is_ok());
     Ok(())
 }

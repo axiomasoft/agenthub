@@ -1,4 +1,7 @@
-use crate::{BwrapProfile, CgroupHandle, CgroupManager, build_bwrap_args, invalid};
+use crate::{
+    BwrapProfile, CgroupHandle, CgroupManager, build_bwrap_args_with_seccomp,
+    ingest_seccomp_bpf_bytes, invalid,
+};
 use nix::{
     errno::Errno,
     libc,
@@ -7,11 +10,12 @@ use nix::{
         signal::{Signal, killpg},
         stat::{Mode, umask},
     },
-    unistd::{Pid, getpid, getppid, setsid},
+    unistd::{Pid, getpid, getppid, pipe, setsid, write},
 };
 use std::{
     fs::{self, File, OpenOptions},
     io,
+    os::fd::AsRawFd,
     path::PathBuf,
     process::Stdio,
     time::Duration,
@@ -137,7 +141,24 @@ impl ManagedChild {
     ) -> io::Result<Self> {
         let mask = opts.umask_077 || matches!(opts.profile, BwrapProfile::Login { .. });
         let mut cmd = Command::new(opts.bwrap_bin);
-        let mut argv = build_bwrap_args(&opts.profile)?;
+        let seccomp_pipe = if matches!(opts.profile, BwrapProfile::Ingest { .. }) {
+            let (read_fd, write_fd) = pipe()?;
+            let filter = ingest_seccomp_bpf_bytes();
+            let mut offset = 0;
+            while offset < filter.len() {
+                let n = write(&write_fd, &filter[offset..])?;
+                if n == 0 {
+                    return Err(io::ErrorKind::WriteZero.into());
+                }
+                offset += n;
+            }
+            drop(write_fd);
+            Some(read_fd)
+        } else {
+            None
+        };
+        let seccomp_raw_fd = seccomp_pipe.as_ref().map(AsRawFd::as_raw_fd);
+        let mut argv = build_bwrap_args_with_seccomp(&opts.profile, seccomp_raw_fd)?;
         if let Some((worker, args)) = probe {
             let separator = argv
                 .iter()
@@ -208,10 +229,16 @@ impl ManagedChild {
                 {
                     return Err(io::Error::last_os_error());
                 }
+                if let Some(fd) = seccomp_raw_fd
+                    && libc::fcntl(fd, libc::F_SETFD, 0) < 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
                 Ok(())
             });
         }
         let child = cmd.spawn()?;
+        drop(seccomp_pipe);
         let pid = child.id().ok_or(invalid("missing child pid"))?;
         let (pgid, start_ticks, _) = proc_stat(pid as i32)?;
         Ok(Self {

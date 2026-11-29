@@ -9,15 +9,17 @@ mod webhooks;
 
 use std::{net::SocketAddr, sync::atomic::Ordering};
 
+use agenthub_core::TraceContext;
 use axum::{
     Json, Router,
     extract::{ConnectInfo, DefaultBodyLimit, Request, State},
-    http::{StatusCode, header},
+    http::{HeaderName, HeaderValue, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Redirect, Response},
     routing::{get, post},
 };
 use serde_json::json;
+use tracing::Instrument as _;
 
 use crate::{
     App, auth_mw,
@@ -33,6 +35,7 @@ pub fn router(app: App) -> Router {
         .route("/v1/documents/analyze", post(documents::analyze))
         .route("/v1/files", post(files::upload).get(files::list))
         .route("/v1/files/{id}", get(files::get).delete(files::delete))
+        .route("/v1/jobs/by-idempotency/{key}", get(jobs::by_idempotency))
         .route("/v1/jobs/{id}", get(jobs::get))
         .route("/v1/jobs/{id}/cancel", post(jobs::cancel))
         .route("/v1/jobs/{id}/result", get(jobs::result))
@@ -88,7 +91,31 @@ pub fn router(app: App) -> Router {
         })
         .layer(DefaultBodyLimit::max(body_limit))
         .layer(middleware::from_fn_with_state(app.clone(), draining))
+        .layer(middleware::from_fn(traceparent_middleware))
         .with_state(app)
+}
+
+async fn traceparent_middleware(request: Request, next: Next) -> Response {
+    let incoming = request
+        .headers()
+        .get("traceparent")
+        .and_then(|value| value.to_str().ok())
+        .and_then(TraceContext::parse);
+    let span = tracing::info_span!(
+        "http_request",
+        method = %request.method(),
+        path = %request.uri().path(),
+        traceparent = incoming.as_ref().map(TraceContext::to_header_value).as_deref().unwrap_or("")
+    );
+    let mut response = next.run(request).instrument(span).await;
+    if let Some(ctx) = incoming
+        && let Ok(val) = HeaderValue::from_str(&ctx.to_header_value())
+    {
+        response
+            .headers_mut()
+            .insert(HeaderName::from_static("traceparent"), val);
+    }
+    response
 }
 
 async fn draining(State(app): State<App>, request: Request, next: Next) -> Result<Response> {
@@ -153,4 +180,46 @@ async fn ready(State(app): State<App>) -> Response {
     body["database_ok"] = json!(db);
     body["shutting_down"] = json!(shutting_down);
     (status, Json(body)).into_response()
+}
+
+#[cfg(test)]
+mod trace_tests {
+    use super::*;
+    use axum::{body::Body, routing::get};
+    use tower::ServiceExt as _;
+
+    #[tokio::test]
+    async fn http_middleware_echoes_valid_traceparent_and_rejects_malformed()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let app = Router::new()
+            .route("/probe", get(|| async { "ok" }))
+            .layer(middleware::from_fn(traceparent_middleware));
+
+        let tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/probe")
+                    .header("traceparent", tp)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers().get("traceparent").and_then(|v| v.to_str().ok()),
+            Some(tp)
+        );
+
+        let bad_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/probe")
+                    .header("traceparent", "invalid-traceparent")
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert!(bad_resp.headers().get("traceparent").is_none());
+        Ok(())
+    }
 }
