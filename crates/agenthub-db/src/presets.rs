@@ -30,11 +30,20 @@ pub async fn seed(pool: &PgPool, p: &AgentPreset) -> Result<(), DbError> {
         .bind(&p.slug)
         .execute(&mut *tx)
         .await?;
-    let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT FROM agent_presets WHERE slug=$1)")
-        .bind(&p.slug)
-        .fetch_one(&mut *tx)
-        .await?;
+    let exists: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT FROM agent_presets WHERE slug=$1 AND version=$2)")
+            .bind(&p.slug)
+            .bind(p.version)
+            .fetch_one(&mut *tx)
+            .await?;
     if !exists {
+        sqlx::query(
+            "UPDATE agent_presets SET is_latest=false WHERE slug=$1 AND is_latest AND version<$2",
+        )
+        .bind(&p.slug)
+        .bind(p.version)
+        .execute(&mut *tx)
+        .await?;
         insert(&mut tx, p, p.version).await?;
     }
     tx.commit().await?;
@@ -42,10 +51,11 @@ pub async fn seed(pool: &PgPool, p: &AgentPreset) -> Result<(), DbError> {
 }
 
 async fn insert(tx: &mut Tx<'_>, p: &AgentPreset, version: i32) -> Result<(), DbError> {
-    let sql = "INSERT INTO agent_presets(slug,version,title,system_prompt,preferred_models,reasoning_effort,
+    let sql = "INSERT INTO agent_presets(slug,version,is_latest,title,system_prompt,preferred_models,reasoning_effort,
         max_reasoning_effort,sandbox_policy,allowed_tools,skills_enabled,mcp_servers,default_json_schema,default_json_schema_path,
         enable_smeta_validator,max_repair_turns,methodology_config)
-        SELECT slug,$2,title,system_prompt,preferred_models,reasoning_effort,max_reasoning_effort,sandbox_policy,
+        SELECT slug,$2,NOT EXISTS (SELECT FROM agent_presets AS existing WHERE existing.slug=p.slug AND existing.is_latest),
+        title,system_prompt,preferred_models,reasoning_effort,max_reasoning_effort,sandbox_policy,
         allowed_tools,skills_enabled,mcp_servers,default_json_schema,default_json_schema_path,enable_smeta_validator,max_repair_turns,
         COALESCE(methodology_config,'{}'::jsonb) FROM jsonb_populate_record(NULL::agent_presets,$1) p";
     sqlx::query(sql)
