@@ -176,6 +176,50 @@ fn seed_presets_deserialize_with_prompts_and_methodology() -> Result<(), Box<dyn
     assert!(BoundedDecimal::parse("100.1234567").is_ok());
     assert!(BoundedDecimal::parse("100.12345678").is_err());
 
+    let result_schema: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../config/schemas/smeta_audit_result.v1.schema.json"
+    ))?;
+    let result_validator = CompiledJsonSchemaValidator::compile(&result_schema)?;
+    let valid_result = json!({
+        "methodology_version": "v1",
+        "sections": [{
+            "section_id": "sec-1",
+            "title": "Section 1",
+            "source_ref": "sheet!A1",
+            "limited_charges_total": "0.0000001",
+            "document_reported_section_total": "100.1234567",
+            "recalculated_section_total": "100.1234567",
+            "source_discrepancy": false,
+            "lines": [{
+                "position_no": "1",
+                "code": "C-1",
+                "name": "Item 1",
+                "unit": "unit",
+                "source_ref": "sheet!B2",
+                "qty": "2.1234567",
+                "unit_price": "47.1510345",
+                "combined_coeff": "1.0000000",
+                "price_index": "1.0000000",
+                "document_reported_total": "100.1234567",
+                "recalculated_total": "100.1234567",
+                "source_discrepancy": false,
+                "discrepancy_delta": "0.0000000"
+            }]
+        }],
+        "summary": {
+            "recalculated_subtotal": "100.1234567",
+            "recalculated_vat": "20.0246913",
+            "recalculated_grand_total": "120.1481480",
+            "document_reported_grand_total": "120.1481480",
+            "source_discrepancy": false
+        },
+        "findings": []
+    });
+    assert!(result_validator.validate(&valid_result.to_string()).is_ok());
+    let mut too_precise = valid_result;
+    too_precise["summary"]["recalculated_vat"] = json!("20.02469134");
+    assert!(result_validator.validate(&too_precise.to_string()).is_err());
+
     let schema = json!({
         "type": "object",
         "required": ["total"],

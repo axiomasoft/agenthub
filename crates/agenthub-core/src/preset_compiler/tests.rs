@@ -8,22 +8,24 @@ const PROVIDERS: [ProviderKind; 5] = [
     ProviderKind::Gemini,
     ProviderKind::Grok,
 ];
-const SMETA_PRESET: &str =
-    include_str!("../../../../plan/examples/config/seed_presets/smeta-auditor-421pr.toml");
-const KS2_PRESET: &str =
-    include_str!("../../../../plan/examples/config/seed_presets/ks2-contract-matcher.toml");
+const AUDITOR_PRESET: &str =
+    include_str!("../../../../config/seed_presets/structured-document-auditor.toml");
 const ARCHITECT_PRESET: &str =
-    include_str!("../../../../plan/examples/config/seed_presets/code-architect.toml");
-const SMETA_SCHEMA: &str =
+    include_str!("../../../../config/seed_presets/code-architect.toml");
+const AUDIT_RESULT_SCHEMA: &str =
     include_str!("../../../../config/schemas/smeta_audit_result.v1.schema.json");
 const MANIFEST_SCHEMA: &str =
-    include_str!("../../../../plan/examples/schemas/manifest.v1.schema.json");
+    include_str!("../../../../config/schemas/manifest.v1.schema.json");
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-fn smeta_preset() -> Result<AgentPreset, Box<dyn std::error::Error>> {
-    let mut preset: AgentPreset = toml::from_str(SMETA_PRESET)?;
-    preset.default_json_schema = Some(serde_json::from_str(SMETA_SCHEMA)?);
+fn auditor_preset() -> Result<AgentPreset, Box<dyn std::error::Error>> {
+    let mut preset: AgentPreset = toml::from_str(AUDITOR_PRESET)?;
+    preset
+        .preferred_models
+        .entry(ProviderKind::Gemini)
+        .or_insert_with(|| "gemini-2.5-pro".into());
+    preset.default_json_schema = Some(serde_json::from_str(AUDIT_RESULT_SCHEMA)?);
     Ok(preset)
 }
 
@@ -50,7 +52,7 @@ mod native;
 
 #[test]
 fn only_allowlisted_fields_are_accepted_by_all_cli_compilers() -> TestResult {
-    let preset = smeta_preset()?;
+    let preset = auditor_preset()?;
     let tenant = tenant();
     let attempts = [
         ("sandbox_policy", json!("workspace_compute")),
@@ -99,7 +101,7 @@ fn only_allowlisted_fields_are_accepted_by_all_cli_compilers() -> TestResult {
 
 #[test]
 fn merge_enforces_account_and_preset_limits_and_tenant_route_policy() -> TestResult {
-    let preset = smeta_preset()?;
+    let preset = auditor_preset()?;
     for provider in PROVIDERS {
         let mut account = account(provider);
         let mut tenant = tenant();
@@ -220,7 +222,7 @@ fn compilation_requires_an_eligible_route_and_a_model() -> TestResult {
 
 #[test]
 fn routing_hint_must_satisfy_required_capabilities() -> TestResult {
-    let preset = smeta_preset()?;
+    let preset = auditor_preset()?;
     let account = account(ProviderKind::Agy);
     let mut tenant = tenant();
     tenant.routing_policy.allowed_providers = vec![
@@ -276,7 +278,8 @@ fn routing_hint_must_satisfy_required_capabilities() -> TestResult {
 
 #[test]
 fn declared_schema_must_be_loaded_or_supplied_before_compilation() -> TestResult {
-    let preset: AgentPreset = toml::from_str(SMETA_PRESET)?;
+    let mut preset: AgentPreset = toml::from_str(AUDITOR_PRESET)?;
+    preset.default_json_schema_path = Some("smeta_audit_result.v1.schema.json".into());
     let account = account(ProviderKind::Agy);
     let tenant = tenant();
     assert!(matches!(
@@ -300,7 +303,7 @@ fn declared_schema_must_be_loaded_or_supplied_before_compilation() -> TestResult
 
 #[test]
 fn requested_schema_size_is_checked_before_schema_compilation() -> TestResult {
-    let preset = smeta_preset()?;
+    let preset = auditor_preset()?;
     let account = account(ProviderKind::Agy);
     let tenant = tenant();
     let limit = IngestLimits::default().max_schema_bytes as usize;
@@ -325,7 +328,7 @@ fn requested_schema_size_is_checked_before_schema_compilation() -> TestResult {
 
 #[test]
 fn schema_override_must_be_an_object_schema_with_only_local_references() -> TestResult {
-    let mut preset = smeta_preset()?;
+    let mut preset = auditor_preset()?;
     preset.default_json_schema = Some(json!({"type": "object", "title": "Default"}));
     let local_schema = json!({
         "type": "object",
@@ -397,7 +400,7 @@ fn schema_override_must_be_an_object_schema_with_only_local_references() -> Test
 
 #[test]
 fn schema_root_type_must_apply_alongside_references_in_its_dialect() -> TestResult {
-    let preset = smeta_preset()?;
+    let preset = auditor_preset()?;
     let account = account(ProviderKind::Agy);
     let tenant = tenant();
     for (dialect, supports_siblings) in [
@@ -462,7 +465,7 @@ fn schema_root_type_must_apply_alongside_references_in_its_dialect() -> TestResu
 
 #[test]
 fn claude_inlines_up_to_32_kib_and_always_stages_schema() -> TestResult {
-    let preset = smeta_preset()?;
+    let preset = auditor_preset()?;
     let account = account(ProviderKind::Claude);
     let tenant = tenant();
     let overhead = json!({"type": "object", "description": ""})
@@ -497,7 +500,7 @@ fn claude_inlines_up_to_32_kib_and_always_stages_schema() -> TestResult {
 
 #[test]
 fn hashes_are_canonical_and_reflect_effective_changes_for_every_cli() -> TestResult {
-    let mut preset = smeta_preset()?;
+    let mut preset = auditor_preset()?;
     let tenant = tenant();
     let schema_a: Value = serde_json::from_str(
         r#"{"type":"object","properties":{"a":{"type":"integer"},"b":{"type":"boolean"}}}"#,

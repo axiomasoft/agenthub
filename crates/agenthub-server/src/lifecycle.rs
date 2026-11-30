@@ -9,12 +9,13 @@ use std::{
 
 use agenthub_auth::secrets::{RedactedString, resolve_secret_ref};
 use agenthub_core::{
+    PresetLoader,
     config::{AgentHubConfig, CgroupMode},
     models::{
         AccountPolicy, AccountStatus, AgentPreset, ContractTier, ProviderKind, RoutingPolicy,
         SandboxPolicy,
     },
-    preset_compiler::{PresetCompiler, TenantContext},
+    preset_compiler::{PresetCompiler, TenantContext, is_slug},
     validation::validate_json_schema,
 };
 use agenthub_db::{
@@ -63,16 +64,29 @@ pub async fn prepare_storage(cfg: &AgentHubConfig) -> io::Result<()> {
     Ok(())
 }
 
-pub async fn seed(cfg: &AgentHubConfig, db: &PgPool) -> ServerResult<()> {
-    let mut entries = fs::read_dir(&cfg.storage.seed_presets_dir).await?;
-    while let Some(entry) = entries.next_entry().await? {
-        if !entry.file_type().await?.is_file()
-            || entry.path().extension().is_none_or(|ext| ext != "toml")
-        {
-            continue;
+pub async fn load_seed_presets(cfg: &AgentHubConfig) -> ServerResult<Vec<AgentPreset>> {
+    let dir = cfg.storage.seed_presets_dir.clone();
+    let mut presets = tokio::task::spawn_blocking(move || PresetLoader::load_dir(&dir)).await??;
+    for preset in &mut presets {
+        load_preset_schema(cfg, preset).await?;
+        PresetLoader::validate(preset)?;
+        for skill in &preset.skills_enabled {
+            if !is_slug(skill) {
+                return Err(io::Error::other(format!("invalid preset skill slug: {skill}")).into());
+            }
+            let rel = Path::new(skill).join("SKILL.md");
+            let _ = agenthub_sandbox::workspace::read_artifact(
+                &cfg.storage.skills_root_dir,
+                &rel,
+                1 << 20,
+            )?;
         }
-        let mut preset: AgentPreset = toml::from_str(&fs::read_to_string(entry.path()).await?)?;
-        load_preset_schema(cfg, &mut preset).await?;
+    }
+    Ok(presets)
+}
+
+pub async fn seed(cfg: &AgentHubConfig, db: &PgPool) -> ServerResult<()> {
+    for preset in load_seed_presets(cfg).await? {
         agenthub_db::presets::seed(db, &preset).await?;
     }
     Ok(())

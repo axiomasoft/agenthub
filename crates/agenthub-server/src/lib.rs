@@ -248,12 +248,7 @@ async fn start(
     .map(Arc::new)
     .collect();
 
-    let manifest_schema: serde_json::Value = serde_json::from_str(include_str!(
-        "../../../config/schemas/request_manifest.v1.schema.json"
-    ))?;
-    let manifest_validator = jsonschema::options()
-        .should_validate_formats(true)
-        .build(&manifest_schema)?;
+    let manifest_validator = manifest_validator()?;
     let app = App(Arc::new(Server {
         cfg,
         owner,
@@ -275,4 +270,60 @@ async fn start(
     }));
     let listener = TcpListener::bind(app.cfg.server.bind_addr).await?;
     Ok((app, listener, leader, lock))
+}
+
+fn manifest_validator() -> ServerResult<jsonschema::Validator> {
+    let manifest_schema: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../config/schemas/request_manifest.v1.schema.json"
+    ))?;
+    Ok(jsonschema::options()
+        .should_validate_formats(true)
+        .build(&manifest_schema)?)
+}
+
+pub async fn load_validated_seed_presets(
+    cfg: &AgentHubConfig,
+) -> ServerResult<Vec<agenthub_core::models::AgentPreset>> {
+    lifecycle::load_seed_presets(cfg).await
+}
+
+pub fn resolve_worker_trace(
+    upload: &Path,
+    id: Uuid,
+    generation: i64,
+) -> agenthub_core::TraceContext {
+    execution::resolve_worker_trace(upload, id, generation)
+}
+
+pub fn parse_idempotency_key(headers: &axum::http::HeaderMap) -> Result<Option<String>, String> {
+    routes::documents::idempotency(headers).map_err(|err| err.message)
+}
+
+pub fn router_for_config(cfg: AgentHubConfig, db: PgPool) -> ServerResult<axum::Router> {
+    let app = App(Arc::new(Server {
+        cfg: Arc::new(cfg),
+        db,
+        owner: "router".into(),
+        bin: PathBuf::from("agenthub-server"),
+        cgroups: None,
+        auth: None,
+        pepper: RedactedString::new(String::new()),
+        admin_token: RedactedString::new(String::new()),
+        preflight: PreflightReport {
+            checked_at: chrono::Utc::now(),
+            bwrap_ok: false,
+            ingest_sandbox_ok: false,
+            cgroup_v2_ok: false,
+            routes: Vec::new(),
+        },
+        manifest_validator: manifest_validator()?,
+        http_routes: Vec::new(),
+        stop: CancellationToken::new(),
+        stopping: AtomicBool::new(false),
+        wake_jobs: Notify::new(),
+        active: DashMap::new(),
+        upload_slots: DashMap::new(),
+        streams: DashMap::new(),
+    }));
+    Ok(routes::router(app))
 }

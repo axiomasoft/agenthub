@@ -23,7 +23,7 @@ impl PresetLoader {
         Ok(preset)
     }
 
-    /// Validate preset metadata, optional inline JSON schema, and methodology bounds.
+    /// Validate preset metadata, skills, optional inline JSON schema, and methodology bounds.
     pub fn validate(preset: &AgentPreset) -> Result<(), DomainError> {
         if !is_slug(&preset.slug) {
             return Err(DomainError::InvalidRequest("invalid preset slug".into()));
@@ -33,10 +33,37 @@ impl PresetLoader {
                 "preset version must be >= 1".into(),
             ));
         }
+        if preset.title.trim().is_empty() {
+            return Err(DomainError::InvalidRequest(
+                "preset title must not be empty".into(),
+            ));
+        }
         if preset.system_prompt.trim().is_empty() {
             return Err(DomainError::InvalidRequest(
                 "preset system_prompt must not be empty".into(),
             ));
+        }
+        if preset.reasoning_effort > preset.max_reasoning_effort {
+            return Err(DomainError::InvalidRequest(
+                "preset reasoning_effort exceeds max_reasoning_effort".into(),
+            ));
+        }
+        if preset.max_repair_turns > 2 {
+            return Err(DomainError::InvalidRequest(
+                "preset max_repair_turns must be <= 2".into(),
+            ));
+        }
+        if preset.enable_smeta_validator && preset.methodology_config.is_none() {
+            return Err(DomainError::InvalidRequest(
+                "preset methodology_config is required when validator is enabled".into(),
+            ));
+        }
+        for skill in &preset.skills_enabled {
+            if !is_slug(skill) {
+                return Err(DomainError::InvalidRequest(
+                    "invalid preset skill slug".into(),
+                ));
+            }
         }
         if let Some(schema) = &preset.default_json_schema {
             validate_json_schema(schema)?;
@@ -137,6 +164,14 @@ vat_rate = "0.20"
 
         fs::write(dir.join("dup.toml"), v1)?;
         assert!(PresetLoader::load_dir(&dir).is_err());
+
+        let bad_precision = v1.replace("line_tolerance = \"0.02\"", "line_tolerance = \"0.12345678\"");
+        assert!(PresetLoader::parse_toml(&bad_precision).is_err());
+        let bad_effort = v1
+            .replace("reasoning_effort = \"high\"", "reasoning_effort = \"max\"")
+            .replace("max_reasoning_effort = \"xhigh\"", "max_reasoning_effort = \"high\"");
+        assert!(PresetLoader::parse_toml(&bad_effort).is_err());
+
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }

@@ -150,7 +150,7 @@ pub fn extract_traceparent(headers: &axum::http::HeaderMap) -> Option<TraceConte
         .and_then(TraceContext::parse)
 }
 
-fn resolve_worker_trace(upload: &Path, id: Uuid, generation: i64) -> TraceContext {
+pub fn resolve_worker_trace(upload: &Path, id: Uuid, generation: i64) -> TraceContext {
     let root = match read_artifact(upload, Path::new(TRACEPARENT_FILE), 128) {
         Ok(bytes) => std::str::from_utf8(&bytes)
             .ok()

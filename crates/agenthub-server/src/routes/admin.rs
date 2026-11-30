@@ -259,20 +259,12 @@ pub async fn publish_preset(
     dto.insert("version".into(), json!(1));
     let mut preset: AgentPreset =
         serde_json::from_value(body).map_err(|_| ApiError::invalid("Invalid preset parameters"))?;
-    if preset.title.trim().is_empty()
-        || preset.system_prompt.trim().is_empty()
-        || preset.reasoning_effort > preset.max_reasoning_effort
-        || preset.max_repair_turns > 2
-        || (preset.enable_smeta_validator && preset.methodology_config.is_none())
+    if let Some(schema) = &preset.default_json_schema
+        && schema.to_string().len() as u64 > app.cfg.ingest_limits.max_schema_bytes
     {
-        return Err(ApiError::invalid("Invalid preset policy"));
+        return Err(storage::too_large());
     }
-    if let Some(schema) = &preset.default_json_schema {
-        if schema.to_string().len() as u64 > app.cfg.ingest_limits.max_schema_bytes {
-            return Err(storage::too_large());
-        }
-        agenthub_core::validation::validate_json_schema(schema)?;
-    }
+    agenthub_core::PresetLoader::validate(&preset)?;
     let version = presets::publish(&app.db, &preset).await?;
     preset.version = version;
     let hash =

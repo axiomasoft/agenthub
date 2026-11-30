@@ -1,5 +1,5 @@
 mod admin;
-mod documents;
+pub(crate) mod documents;
 mod files;
 mod jobs;
 mod mcp;

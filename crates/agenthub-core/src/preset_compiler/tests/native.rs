@@ -2,7 +2,7 @@ use super::*;
 
 #[test]
 fn doc_read_artifacts_and_exact_argv_for_all_four_clis() -> TestResult {
-    let mut preset = smeta_preset()?;
+    let mut preset = auditor_preset()?;
     preset
         .allowed_tools
         .extend(["run_command".into(), "replace_file_content".into()]);
@@ -28,7 +28,7 @@ fn doc_read_artifacts_and_exact_argv_for_all_four_clis() -> TestResult {
         assert_eq!(compiled.reasoning_effort, ReasoningEffort::XHigh);
         assert_eq!(compiled.allowed_tools, ["view_file", "grep_search"]);
         assert_eq!(compiled.mcp_servers, json!({}));
-        assert_eq!(compiled.skills_enabled, ["minstroy-421pr-rules"]);
+        assert_eq!(compiled.skills_enabled, ["document-audit-rules"]);
         assert_eq!(
             file(&compiled, "task_instructions.md"),
             "Inspect all source documents."
@@ -50,7 +50,7 @@ fn doc_read_artifacts_and_exact_argv_for_all_four_clis() -> TestResult {
                 assert_eq!(
                     agent,
                     format!(
-                        "---\nname: \"smeta-auditor-421pr\"\ndescription: {}\ntools:\n  - view_file\n  - grep_search\nmainAgent: true\nsubagent: false\ncommandExecutionPolicy: none\nskills:\n  - skills/minstroy-421pr-rules\n---\n\n# System Prompt\n\n{system}\n",
+                        "---\nname: \"structured-document-auditor\"\ndescription: {}\ntools:\n  - view_file\n  - grep_search\nmainAgent: true\nsubagent: false\ncommandExecutionPolicy: none\nskills:\n  - skills/document-audit-rules\n---\n\n# System Prompt\n\n{system}\n",
                         serde_json::to_string(&preset.title)?,
                     )
                 );
@@ -61,7 +61,7 @@ fn doc_read_artifacts_and_exact_argv_for_all_four_clis() -> TestResult {
                         "-p",
                         BOOTSTRAP_PROMPT,
                         "--agent",
-                        "smeta-auditor-421pr",
+                        "structured-document-auditor",
                         "--model",
                         model,
                         "--effort",
@@ -229,7 +229,7 @@ fn doc_read_artifacts_and_exact_argv_for_all_four_clis() -> TestResult {
 
 #[test]
 fn doc_read_preserves_native_read_tools_and_filters_exec_tools() -> TestResult {
-    let mut preset = smeta_preset()?;
+    let mut preset = auditor_preset()?;
     for (provider, read, exec) in [
         (ProviderKind::Claude, "Read", "Bash"),
         (ProviderKind::Gemini, "read_file", "run_shell_command"),
@@ -250,7 +250,7 @@ fn doc_read_preserves_native_read_tools_and_filters_exec_tools() -> TestResult {
 
 #[test]
 fn codex_workspace_compute_enforces_shell_and_write_permissions() -> TestResult {
-    let mut preset = smeta_preset()?;
+    let mut preset = auditor_preset()?;
     preset.sandbox_policy = SandboxPolicy::WorkspaceCompute;
     let account = account(ProviderKind::Codex);
     let tenant = tenant();
@@ -293,7 +293,7 @@ fn codex_workspace_compute_enforces_shell_and_write_permissions() -> TestResult 
 #[test]
 fn gemini_writes_the_effective_thinking_budget_and_rejects_unmapped_models() -> TestResult {
     const BUDGET_PATH: &str = "/modelConfigs/customOverrides/0/modelConfig/generateContentConfig/thinkingConfig/thinkingBudget";
-    let mut preset = smeta_preset()?;
+    let mut preset = auditor_preset()?;
     let mut account = account(ProviderKind::Gemini);
     let mut tenant = tenant();
     let budget = |compiled: &CompiledPreset| -> Result<Value, serde_json::Error> {
@@ -334,12 +334,12 @@ fn gemini_writes_the_effective_thinking_budget_and_rejects_unmapped_models() -> 
 
 #[test]
 fn remaining_seed_presets_compile_for_their_routes_and_for_explicit_gemini_models() -> TestResult {
-    for source in [KS2_PRESET, ARCHITECT_PRESET] {
+    for source in [ARCHITECT_PRESET] {
         let mut preset: AgentPreset = toml::from_str(source)?;
         preset.default_json_schema = preset
             .default_json_schema_path
             .as_ref()
-            .map(|_| serde_json::from_str(SMETA_SCHEMA))
+            .map(|_| serde_json::from_str(AUDIT_RESULT_SCHEMA))
             .transpose()?;
         for provider in PROVIDERS {
             let mut tenant = tenant();
@@ -370,7 +370,7 @@ fn remaining_seed_presets_compile_for_their_routes_and_for_explicit_gemini_model
 
 #[test]
 fn workspace_compute_native_flags_and_tools_allow_explicit_compute() -> TestResult {
-    let mut preset = smeta_preset()?;
+    let mut preset = auditor_preset()?;
     preset.sandbox_policy = SandboxPolicy::WorkspaceCompute;
     preset
         .allowed_tools
@@ -440,7 +440,7 @@ fn workspace_compute_native_flags_and_tools_allow_explicit_compute() -> TestResu
 
 #[test]
 fn agy_rejects_unknown_tools_in_both_sandbox_modes_and_quotes_front_matter() -> TestResult {
-    let mut preset = smeta_preset()?;
+    let mut preset = auditor_preset()?;
     let agy = account(ProviderKind::Agy);
     let tenant = tenant();
     preset.allowed_tools.push("view_flie".into());

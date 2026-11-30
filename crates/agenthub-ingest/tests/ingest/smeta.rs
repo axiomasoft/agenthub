@@ -141,7 +141,7 @@ fn response_schema_source_membership_and_arithmetic_diagnostics_point_to_fields(
         ),
         (
             "/sections/0/lines/0/unit_price",
-            json!("1.1234567"),
+            json!("1.12345678"),
             "schema_validation",
         ),
         ("/sections/0/lines/0/qty", json!(10), "schema_validation"),
