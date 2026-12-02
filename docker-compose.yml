@@ -10,7 +10,7 @@
 services:
   postgres:
     image: ${POSTGRES_IMAGE:-postgres:17}
-    restart: unless-stopped
+    restart: "no"
     environment:
       POSTGRES_DB: agenthub
       POSTGRES_USER: agenthub
@@ -27,7 +27,7 @@ services:
     build:
       context: .
       dockerfile: deploy/Dockerfile
-    restart: unless-stopped
+    restart: "no"
     stop_signal: SIGTERM
     stop_grace_period: 45s
     depends_on:
@@ -63,7 +63,7 @@ services:
     build:
       context: ./deploy/docling-ocr
       dockerfile: Dockerfile
-    restart: unless-stopped
+    restart: "no"
     read_only: true
     tmpfs:
       - /tmp:size=512M
