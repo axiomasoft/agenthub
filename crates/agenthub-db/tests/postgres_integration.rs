@@ -106,6 +106,7 @@ fn context(tenant: TenantId) -> JobContext {
         allow_external_egress: true,
         idempotency_key: None,
         allow_retry_on_unknown_outcome: false,
+        traceparent: None,
         enable_smeta_validator: false,
         max_repair_turns: 0,
         methodology_config: None,
@@ -1088,6 +1089,37 @@ async fn job_replay_precedes_limit_and_ticket_has_one_winner() -> TestResult {
         ws_tickets::redeem_ticket_once(&db.pool, "token-hash", "admin", session)
     );
     assert_eq!(a?.into_iter().chain(b?).collect::<Vec<_>>(), vec![ticket]);
+    db.close().await
+}
+
+#[tokio::test]
+async fn seed_preserves_existing_versions_and_keeps_the_newest_latest() -> TestResult {
+    let db = Database::open().await?;
+    let mut preset: AgentPreset = serde_json::from_value(serde_json::json!({
+        "slug":"seeded","title":"Seeded","system_prompt":"original","version":1,
+        "preferred_models":{},"reasoning_effort":"high","max_reasoning_effort":"high",
+        "sandbox_policy":"doc_read","allowed_tools":[],"enable_smeta_validator":false,"max_repair_turns":0
+    }))?;
+    presets::seed(&db.pool, &preset).await?;
+    preset.version = 3;
+    preset.system_prompt = "newest".into();
+    presets::seed(&db.pool, &preset).await?;
+    preset.version = 2;
+    preset.system_prompt = "backfill".into();
+    presets::seed(&db.pool, &preset).await?;
+    preset.system_prompt = "replacement".into();
+    presets::seed(&db.pool, &preset).await?;
+
+    for (version, prompt) in [(1, "original"), (2, "backfill"), (3, "newest")] {
+        let stored = presets::get(&db.pool, "seeded", Some(version))
+            .await?
+            .ok_or("missing seeded version")?;
+        assert_eq!(stored.system_prompt, prompt);
+    }
+    let latest = presets::get(&db.pool, "seeded", None)
+        .await?
+        .ok_or("missing latest version")?;
+    assert_eq!(latest.version, 3);
     db.close().await
 }
 

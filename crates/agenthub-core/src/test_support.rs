@@ -77,6 +77,7 @@ pub fn job() -> JobContext {
         allow_external_egress: true,
         idempotency_key: None,
         allow_retry_on_unknown_outcome: false,
+        traceparent: None,
         enable_smeta_validator: false,
         max_repair_turns: 0,
         methodology_config: None,

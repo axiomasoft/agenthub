@@ -345,6 +345,8 @@ pub struct JobContext {
     pub idempotency_key: Option<String>,
     #[serde(default)]
     pub allow_retry_on_unknown_outcome: bool,
+    #[serde(default)]
+    pub traceparent: Option<String>,
     pub enable_smeta_validator: bool,
     pub max_repair_turns: u8,
     pub methodology_config: Option<MethodologyConfig>,

@@ -119,7 +119,15 @@ fn validate_mount_root(path: &Path) -> std::io::Result<()> {
 
 /// Строит полный список аргументов для `/usr/bin/bwrap` (без самого пути `bwrap`).
 pub fn build_bwrap_args(profile: &BwrapProfile) -> std::io::Result<Vec<OsString>> {
-    let mut argv: Vec<OsString> = Vec::with_capacity(72);
+    build_bwrap_args_with_seccomp(profile, None)
+}
+
+/// Строит полный список аргументов для `/usr/bin/bwrap` с опциональным fd seccomp-фильтра (`Ingest`).
+pub fn build_bwrap_args_with_seccomp(
+    profile: &BwrapProfile,
+    seccomp_fd: Option<i32>,
+) -> std::io::Result<Vec<OsString>> {
+    let mut argv: Vec<OsString> = Vec::with_capacity(80);
 
     for (src, dst, optional) in [
         ("/usr", "/usr", false),
@@ -140,17 +148,31 @@ pub fn build_bwrap_args(profile: &BwrapProfile) -> std::io::Result<Vec<OsString>
     }
 
     argv.extend(["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"].map(OsString::from));
-    argv.extend(
-        [
-            "--unshare-pid",
-            "--unshare-ipc",
-            "--die-with-parent",
-            "--cap-drop",
-            "ALL",
-            "--clearenv",
-        ]
-        .map(OsString::from),
-    );
+    if matches!(profile, BwrapProfile::Ingest { .. }) {
+        argv.extend(
+            [
+                "--unshare-all",
+                "--new-session",
+                "--die-with-parent",
+                "--cap-drop",
+                "ALL",
+                "--clearenv",
+            ]
+            .map(OsString::from),
+        );
+    } else {
+        argv.extend(
+            [
+                "--unshare-pid",
+                "--unshare-ipc",
+                "--die-with-parent",
+                "--cap-drop",
+                "ALL",
+                "--clearenv",
+            ]
+            .map(OsString::from),
+        );
+    }
 
     match profile {
         BwrapProfile::Ingest {
@@ -200,6 +222,13 @@ pub fn build_bwrap_args(profile: &BwrapProfile) -> std::io::Result<Vec<OsString>
             args,
         } => {
             argv.push("--unshare-net".into());
+            if let Some(fd) = seccomp_fd {
+                if fd < 3 {
+                    return Err(crate::invalid("seccomp fd must be >= 3"));
+                }
+                argv.push("--seccomp".into());
+                argv.push(fd.to_string().into());
+            }
             let canonical_bin = std::fs::canonicalize(server_bin)?;
             push_ro_bind(&mut argv, &canonical_bin, "/opt/bin/agenthub-server");
             push_ro_bind(&mut argv, raw_upload_dir, "/in");
@@ -396,6 +425,7 @@ fn add_network_and_cli_common(
                 | "NO_BROWSER"
                 | "CLAUDE_CONFIG_DIR"
                 | "GEMINI_SYSTEM_MD"
+                | "TRACEPARENT"
         ) {
             return Err(crate::invalid(
                 "unsupported credential environment variable",
@@ -405,6 +435,87 @@ fn add_network_and_cli_common(
     }
 
     Ok(container_entry.into_os_string())
+}
+
+/// Returns classic BPF bytecode (`sock_filter[]`) blocking high-risk kernel/escape syscalls for `BwrapProfile::Ingest`.
+pub fn ingest_seccomp_bpf_bytes() -> Vec<u8> {
+    const BPF_LD: u16 = 0x00;
+    const BPF_W: u16 = 0x00;
+    const BPF_ABS: u16 = 0x20;
+    const BPF_JMP: u16 = 0x05;
+    const BPF_JEQ: u16 = 0x10;
+    const BPF_K: u16 = 0x00;
+    const BPF_RET: u16 = 0x06;
+    const SECCOMP_RET_KILL_PROCESS: u32 = 0x8000_0000;
+    const SECCOMP_RET_ERRNO: u32 = 0x0005_0000;
+    const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
+
+    #[cfg(target_arch = "x86_64")]
+    const EXPECTED_AUDIT_ARCH: u32 = 0xc000_003e;
+    #[cfg(target_arch = "aarch64")]
+    const EXPECTED_AUDIT_ARCH: u32 = 0xc000_00b7;
+
+    let denied_syscalls: &[i64] = &[
+        nix::libc::SYS_ptrace,
+        nix::libc::SYS_mount,
+        nix::libc::SYS_umount2,
+        nix::libc::SYS_pivot_root,
+        nix::libc::SYS_chroot,
+        nix::libc::SYS_init_module,
+        nix::libc::SYS_finit_module,
+        nix::libc::SYS_delete_module,
+        nix::libc::SYS_kexec_load,
+        nix::libc::SYS_bpf,
+        nix::libc::SYS_perf_event_open,
+        nix::libc::SYS_userfaultfd,
+        nix::libc::SYS_io_uring_setup,
+        nix::libc::SYS_io_uring_enter,
+        nix::libc::SYS_io_uring_register,
+        nix::libc::SYS_keyctl,
+        nix::libc::SYS_add_key,
+        nix::libc::SYS_request_key,
+        nix::libc::SYS_unshare,
+        nix::libc::SYS_setns,
+        nix::libc::SYS_open_by_handle_at,
+        nix::libc::SYS_name_to_handle_at,
+        nix::libc::SYS_swapon,
+        nix::libc::SYS_swapoff,
+        nix::libc::SYS_reboot,
+        nix::libc::SYS_sethostname,
+        nix::libc::SYS_setdomainname,
+        nix::libc::SYS_process_vm_readv,
+        nix::libc::SYS_process_vm_writev,
+    ];
+
+    let mut insns: Vec<(u16, u8, u8, u32)> = Vec::with_capacity(4 + denied_syscalls.len() + 2);
+    // Validate arch == host 64-bit arch before inspecting syscall number.
+    insns.push((BPF_LD | BPF_W | BPF_ABS, 0, 0, 4));
+    insns.push((BPF_JMP | BPF_JEQ | BPF_K, 1, 0, EXPECTED_AUDIT_ARCH));
+    insns.push((BPF_RET | BPF_K, 0, 0, SECCOMP_RET_KILL_PROCESS));
+    // Load syscall number (`offsetof(seccomp_data, nr) == 0`).
+    insns.push((BPF_LD | BPF_W | BPF_ABS, 0, 0, 0));
+
+    let total = denied_syscalls.len();
+    for (idx, &nr) in denied_syscalls.iter().enumerate() {
+        let jt = (total - idx) as u8;
+        insns.push((BPF_JMP | BPF_JEQ | BPF_K, jt, 0, nr as u32));
+    }
+    insns.push((BPF_RET | BPF_K, 0, 0, SECCOMP_RET_ALLOW));
+    insns.push((
+        BPF_RET | BPF_K,
+        0,
+        0,
+        SECCOMP_RET_ERRNO | (nix::libc::EPERM as u32),
+    ));
+
+    let mut out = Vec::with_capacity(insns.len() * 8);
+    for (code, jt, jf, k) in insns {
+        out.extend_from_slice(&code.to_ne_bytes());
+        out.push(jt);
+        out.push(jf);
+        out.extend_from_slice(&k.to_ne_bytes());
+    }
+    out
 }
 
 /// Resolve a standalone installation or a conventional bundle/bin/entry.

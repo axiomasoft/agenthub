@@ -131,6 +131,7 @@ exec bash "$dir/bundle/cli" "$@"
             allow_external_egress: true,
             idempotency_key: None,
             allow_retry_on_unknown_outcome: false,
+            traceparent: None,
             enable_smeta_validator: true,
             max_repair_turns: 1,
             methodology_config: None,

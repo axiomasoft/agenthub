@@ -6,7 +6,6 @@ max_reasoning_effort = "max"
 sandbox_policy = "doc_read"
 allowed_tools = ["view_file", "grep_search"]
 skills_enabled = []
-enable_smeta_validator = false
 max_repair_turns = 0
 
 system_prompt = """
