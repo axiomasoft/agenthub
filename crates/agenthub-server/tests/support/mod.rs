@@ -423,6 +423,7 @@ impl Harness {
                     input_per_million_usd: Decimal::ONE,
                     cached_input_per_million_usd: Decimal::ONE,
                     output_per_million_usd: Decimal::ONE,
+                    ..HttpPricing::default()
                 },
             );
         }

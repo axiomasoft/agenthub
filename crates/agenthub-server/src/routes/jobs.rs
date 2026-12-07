@@ -683,19 +683,16 @@ pub(super) async fn enqueue_dialogue_inputs(
         .map_or(0, |s| s.to_string().len());
     let mut usable = Vec::new();
     for t in matching {
-        if t.kind == "api" {
-            let paid = policy.requested_account_id.is_some()
-                || (req.allow_paid_fallback
-                    && requested.failover_policy == FailoverPolicy::PoolThenHttp);
-            if !paid
-                || !policy.allow_external_egress
-                || policy.requires_local_tools
-                || policy.requires_raw_pdf_vision
-                || policy.max_cost_usd <= rust_decimal::Decimal::ZERO
-                || (has_files && !t.capabilities.normalized_files)
-            {
-                continue;
-            }
+        if t.kind == "api"
+            && !api_target_allowed(
+                t,
+                policy,
+                req.allow_paid_fallback,
+                requested.failover_policy,
+                has_files,
+            )
+        {
+            continue;
         }
         if agenthub_core::eligibility::check_model_effort(t, model, effort).is_err()
             || (has_files && !t.capabilities.supports_attachments)
@@ -732,9 +729,7 @@ pub(super) async fn enqueue_dialogue_inputs(
         }
     }
     if req.allow_paid_fallback && requested.failover_policy == FailoverPolicy::PoolThenHttp {
-        policy
-            .allowed_providers
-            .push(agenthub_core::models::ProviderKind::OpenAiCompatible);
+        append_pool_then_http_providers(&mut policy.allowed_providers);
     }
     let dialogue = DialogueManifest {
         requested_target: req.target,
@@ -773,6 +768,36 @@ pub(super) async fn enqueue_dialogue_inputs(
     )
     .await?;
     Ok((submitted, mode))
+}
+
+fn api_target_allowed(
+    target: &agenthub_core::models::CatalogTarget,
+    policy: &agenthub_core::models::RoutingPolicy,
+    allow_paid_fallback: bool,
+    failover_policy: FailoverPolicy,
+    has_files: bool,
+) -> bool {
+    let paid = policy.requested_account_id.is_some()
+        || (allow_paid_fallback && failover_policy == FailoverPolicy::PoolThenHttp);
+    paid && policy.allow_external_egress
+        && !policy.requires_local_tools
+        && (!policy.requires_raw_pdf_vision || target.capabilities.raw_pdf_vision)
+        && policy.max_cost_usd > rust_decimal::Decimal::ZERO
+        && (!has_files || target.capabilities.normalized_files)
+}
+
+fn append_pool_then_http_providers(
+    allowed_providers: &mut Vec<agenthub_core::models::ProviderKind>,
+) {
+    for provider in [
+        agenthub_core::models::ProviderKind::OpenAi,
+        agenthub_core::models::ProviderKind::Gemini,
+        agenthub_core::models::ProviderKind::OpenAiCompatible,
+    ] {
+        if !allowed_providers.contains(&provider) {
+            allowed_providers.push(provider);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1015,5 +1040,86 @@ mod tests {
         assert!(result.is_ok_and(|job| job.finished));
         assert!(started.elapsed() < Duration::from_secs(1));
         Ok(())
+    }
+
+    #[test]
+    fn pool_then_http_includes_openai_gemini_and_openai_compatible_without_duplicates() {
+        use agenthub_core::models::ProviderKind;
+
+        let mut allowed = vec![ProviderKind::Agy, ProviderKind::Gemini];
+        append_pool_then_http_providers(&mut allowed);
+        assert_eq!(
+            allowed,
+            vec![
+                ProviderKind::Agy,
+                ProviderKind::Gemini,
+                ProviderKind::OpenAi,
+                ProviderKind::OpenAiCompatible,
+            ]
+        );
+    }
+
+    #[test]
+    fn api_target_allowed_respects_raw_pdf_vision_capability() {
+        use agenthub_core::models::{
+            AccountId, CatalogTarget, ModelCapabilities, ProviderKind, RoutingPolicy, SchemaMode,
+        };
+        use rust_decimal::Decimal;
+
+        let make_target = |raw_pdf_vision: bool| CatalogTarget {
+            account_id: AccountId::new_v4(),
+            kind: "api".into(),
+            provider: ProviderKind::Gemini,
+            label: "paid-gemini".into(),
+            model_id: "gemini-4-hydrogen".into(),
+            display_name: "Gemini 4".into(),
+            allowed_efforts: vec![],
+            default_effort: None,
+            capabilities: ModelCapabilities {
+                schema_mode: SchemaMode::NativeInline,
+                max_native_schema_bytes: None,
+                fallback_schema_mode: None,
+                normalized_files: true,
+                supports_attachments: true,
+                raw_pdf_vision,
+                enforces_output_token_cap: true,
+                context_window_tokens: Some(1_048_576),
+                max_output_tokens: Some(65_536),
+            },
+            pricing: None,
+            quota_group: "gemini".into(),
+            billing_mode: "metered_api".into(),
+            availability: "ready".into(),
+            cooldown_until: None,
+        };
+
+        let policy = RoutingPolicy {
+            requested_account_id: None,
+            requested_effort: None,
+            failover_policy: FailoverPolicy::PoolThenHttp,
+            require_native_schema: false,
+            allowed_providers: vec![ProviderKind::Gemini],
+            explicit_model: None,
+            requires_local_tools: false,
+            requires_raw_pdf_vision: true,
+            allow_external_egress: true,
+            allow_paid_fallback: true,
+            max_cost_usd: Decimal::ONE,
+        };
+
+        assert!(api_target_allowed(
+            &make_target(true),
+            &policy,
+            true,
+            FailoverPolicy::PoolThenHttp,
+            true
+        ));
+        assert!(!api_target_allowed(
+            &make_target(false),
+            &policy,
+            true,
+            FailoverPolicy::PoolThenHttp,
+            true
+        ));
     }
 }

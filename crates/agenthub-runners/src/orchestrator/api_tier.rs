@@ -9,16 +9,96 @@ use agenthub_core::{
     config::HttpPricing,
     eligibility::check_model_effort,
     errors::DomainError,
-    models::{CatalogTarget, FailoverPolicy, ProviderKind, ReasoningEffort, TargetSelector},
+    models::{
+        CatalogTarget, FailoverPolicy, JobContext, ProviderKind, ReasoningEffort, TargetSelector,
+    },
 };
 use agenthub_db::{DbError, api_accounts, catalog, lease::AttemptResult};
 use async_trait::async_trait;
 use embacle::types::*;
-use rust_decimal::RoundingStrategy;
+use rust_decimal::{Decimal, RoundingStrategy};
 use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
+
+pub(crate) fn target_context_window(target: &CatalogTarget) -> u64 {
+    target.capabilities.context_window_tokens.unwrap_or(
+        if target.provider == ProviderKind::Gemini {
+            900_000
+        } else {
+            240_000
+        },
+    )
+}
+
+pub(crate) fn filter_targets(
+    job: &JobContext,
+    has_attachments: bool,
+    selector: Option<&TargetSelector>,
+    mut targets: Vec<CatalogTarget>,
+) -> Vec<CatalogTarget> {
+    let p = &job.routing_policy;
+    if !job.allow_external_egress
+        || !p.allow_external_egress
+        || p.requires_local_tools
+        || (p.requested_account_id.is_none()
+            && !(p.allow_paid_fallback && p.failover_policy == FailoverPolicy::PoolThenHttp))
+    {
+        return Vec::new();
+    }
+    targets.retain(|target| {
+        target.kind == "api"
+            && (!p.requires_raw_pdf_vision || target.capabilities.raw_pdf_vision)
+            && (!has_attachments
+                || (target.capabilities.supports_attachments
+                    && target.capabilities.normalized_files))
+            && p.requested_account_id
+                .is_none_or(|id| id == target.account_id)
+            && (p.requested_account_id.is_none() || p.failover_policy == FailoverPolicy::None)
+            && p.explicit_model
+                .as_ref()
+                .is_none_or(|model| model == &target.model_id)
+            && p.allows_provider(target.provider)
+            && check_model_effort(target, &target.model_id, p.requested_effort).is_ok()
+            && selector.is_none_or(|selector| {
+                selector.matches(
+                    target.account_id,
+                    provider_name(target.provider),
+                    &target.model_id,
+                )
+            })
+    });
+    targets
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SettlementDecision {
+    Confirmed {
+        cost_usd: Decimal,
+        exceeded_upper_bound: bool,
+    },
+    UnknownOutcome,
+}
+
+pub(crate) fn evaluate_settlement(
+    target: &CatalogTarget,
+    reported_model: &str,
+    usage: Option<&TokenUsage>,
+    price: &HttpPricing,
+    upper_bound: Decimal,
+) -> SettlementDecision {
+    let priced_model =
+        api_http::matches_tariff_model(target.provider, &target.model_id, reported_model);
+    let Some(usage) = usage.filter(|_| priced_model) else {
+        return SettlementDecision::UnknownOutcome;
+    };
+    let actual_cost = cost(usage, price).round_dp_with_strategy(6, RoundingStrategy::AwayFromZero);
+    SettlementDecision::Confirmed {
+        cost_usd: actual_cost,
+        exceeded_upper_bound: actual_cost > upper_bound,
+    }
+}
 
 pub(super) struct ApiTier {
     pub repair: Arc<SmetaRepairExecutor>,
@@ -37,49 +117,33 @@ impl ApiTier {
         if !job.allow_external_egress
             || !p.allow_external_egress
             || p.requires_local_tools
-            || p.requires_raw_pdf_vision
             || (p.requested_account_id.is_none()
                 && !(p.allow_paid_fallback && p.failover_policy == FailoverPolicy::PoolThenHttp))
         {
             return Ok((0, Vec::new()));
         }
-        let (revision, mut targets) =
+        let (revision, targets) =
             catalog::list_tenant_catalog(&self.database.pool, job.tenant_id, &self.database.node)
                 .await
                 .map_err(|err| self.repair.abort.record(db_error(err)))?;
-        targets.retain(|target| {
-            target.kind == "api"
-                && (!self.has_attachments
-                    || (target.capabilities.supports_attachments
-                        && target.capabilities.normalized_files))
-                && p.requested_account_id
-                    .is_none_or(|id| id == target.account_id)
-                && (p.requested_account_id.is_none() || p.failover_policy == FailoverPolicy::None)
-                && p.explicit_model
-                    .as_ref()
-                    .is_none_or(|model| model == &target.model_id)
-                && p.allows_provider(target.provider)
-                && check_model_effort(target, &target.model_id, p.requested_effort).is_ok()
-                && self.selector.as_ref().is_none_or(|selector| {
-                    selector.matches(
-                        target.account_id,
-                        provider_name(target.provider),
-                        &target.model_id,
-                    )
-                })
-        });
+        let targets = filter_targets(job, self.has_attachments, self.selector.as_ref(), targets);
         Ok((revision, targets))
     }
 
     async fn run_account(
         &self,
-        account: AccountId,
-        model: &str,
+        target: &CatalogTarget,
         request: &ChatRequest,
     ) -> Result<ChatResponse, RunnerError> {
-        let mut request = self
-            .context
-            .build_for_api(&self.repair.job, request, model, 128_000)?;
+        let context_window = target_context_window(target);
+        let mut request = self.context.build_for_api(
+            &self.repair.job,
+            request,
+            &target.model_id,
+            context_window,
+        )?;
+        let account = target.account_id;
+        let model = target.model_id.as_str();
         for turn in 0..=self.repair.job.max_repair_turns {
             self.repair.check_request(&request)?;
             let authorized = self.authorize(account, model, turn, &request).await;
@@ -154,6 +218,40 @@ impl ApiTier {
                     };
                     (Err(error), status, next)
                 }
+                CallOutcome::TransientRateLimit {
+                    error,
+                    retry_after_secs,
+                } => {
+                    tracing::warn!(
+                        job_id = %self.repair.job.job_id,
+                        account_id = %target.account_id,
+                        model = %target.model_id,
+                        retry_after_secs,
+                        "api_transient_rate_limit"
+                    );
+                    record.cost_confirmed = true;
+                    let status = AttemptResult::RateLimited;
+                    let next = if turn == 0
+                        && self
+                            .repair
+                            .job
+                            .routing_policy
+                            .requested_account_id
+                            .is_none()
+                    {
+                        Next::Route
+                    } else {
+                        Next::Terminal
+                    };
+                    let error = if turn == 0 {
+                        error
+                    } else {
+                        self.repair
+                            .abort
+                            .record(DomainError::RepairRouteFault(error.message))
+                    };
+                    (Err(error), status, next)
+                }
                 CallOutcome::Unknown => (
                     Err(unknown()),
                     AttemptResult::UnknownOutcome,
@@ -161,30 +259,40 @@ impl ApiTier {
                 ),
                 CallOutcome::Response(response) => {
                     record.usage = response.usage.clone();
-                    let priced_model = api_http::matches_tariff_model(
-                        target.provider,
-                        &target.model_id,
-                        &response.model,
-                    );
-                    if priced_model && let Some(usage) = &record.usage {
-                        record.cost_usd = cost(usage, &price)
-                            .round_dp_with_strategy(6, RoundingStrategy::AwayFromZero);
-                    }
                     self.database
                         .report_model(Some(response.model.clone()))
                         .await;
-                    if !priced_model
-                        || record.usage.is_none()
-                        || record.cost_usd > prepared.upper_bound
-                    {
-                        (
+                    match evaluate_settlement(
+                        &target,
+                        &response.model,
+                        record.usage.as_ref(),
+                        &price,
+                        prepared.upper_bound,
+                    ) {
+                        SettlementDecision::UnknownOutcome => (
                             Err(unknown()),
                             AttemptResult::UnknownOutcome,
                             Next::Terminal,
-                        )
-                    } else {
-                        record.cost_confirmed = true;
-                        self.validate(response, &mut request, turn)
+                        ),
+                        SettlementDecision::Confirmed {
+                            cost_usd,
+                            exceeded_upper_bound,
+                        } => {
+                            record.cost_usd = cost_usd;
+                            if exceeded_upper_bound {
+                                tracing::warn!(
+                                    job_id = %self.repair.job.job_id,
+                                    account_id = %target.account_id,
+                                    model = %target.model_id,
+                                    reported_model = %response.model,
+                                    actual_cost_usd = %record.cost_usd,
+                                    upper_bound_usd = %prepared.upper_bound,
+                                    "api_cost_exceeded_upper_bound"
+                                );
+                            }
+                            record.cost_confirmed = true;
+                            self.validate(response, &mut request, turn)
+                        }
                     }
                 }
             };
@@ -405,9 +513,7 @@ impl LlmProvider for ApiTier {
     async fn complete(&self, request: &ChatRequest) -> Result<ChatResponse, RunnerError> {
         let mut error = RunnerError::model_unavailable("No eligible API account");
         for target in self.targets().await?.1 {
-            let next = self
-                .run_account(target.account_id, &target.model_id, request)
-                .await;
+            let next = self.run_account(&target, request).await;
             match next {
                 Err(err)
                     if err.kind.is_provider_fault()
@@ -449,5 +555,167 @@ fn provider_name(provider: ProviderKind) -> &'static str {
         ProviderKind::OpenAi => "openai",
         ProviderKind::OpenAiCompatible => "openai_compatible",
         _ => "",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agenthub_core::{
+        JobId, TenantId,
+        models::{ExecutionMode, ModelCapabilities, RoutingPolicy, SandboxPolicy, SchemaMode},
+    };
+    use chrono::Utc;
+    use std::path::PathBuf;
+    use std::str::FromStr;
+
+    fn make_target(
+        provider: ProviderKind,
+        model_id: &str,
+        raw_pdf_vision: bool,
+        context_window_tokens: Option<u64>,
+    ) -> CatalogTarget {
+        CatalogTarget {
+            account_id: AccountId::new_v4(),
+            kind: "api".into(),
+            provider,
+            label: format!("{model_id}-label"),
+            model_id: model_id.into(),
+            display_name: model_id.into(),
+            allowed_efforts: vec![],
+            default_effort: None,
+            capabilities: ModelCapabilities {
+                schema_mode: SchemaMode::NativeInline,
+                max_native_schema_bytes: None,
+                fallback_schema_mode: None,
+                normalized_files: true,
+                supports_attachments: true,
+                raw_pdf_vision,
+                enforces_output_token_cap: true,
+                context_window_tokens,
+                max_output_tokens: None,
+            },
+            pricing: None,
+            quota_group: "test".into(),
+            billing_mode: "metered_api".into(),
+            availability: "ready".into(),
+            cooldown_until: None,
+        }
+    }
+
+    fn make_job(requires_raw_pdf_vision: bool) -> JobContext {
+        JobContext {
+            tenant_id: TenantId::new_v4(),
+            job_id: JobId::new_v4(),
+            caller_project: "test".into(),
+            execution_mode: ExecutionMode::Sync,
+            preset_slug: None,
+            preset_version: None,
+            snapshot_dir: PathBuf::from("/tmp/snapshot"),
+            snapshot_sha256: "abc".into(),
+            schema_path: None,
+            schema_sha256: None,
+            out_dir: PathBuf::from("/tmp/out"),
+            scratch_dir: None,
+            sandbox_policy: SandboxPolicy::DocRead,
+            routing_policy: RoutingPolicy {
+                requested_account_id: None,
+                requested_effort: None,
+                failover_policy: FailoverPolicy::PoolThenHttp,
+                require_native_schema: false,
+                allowed_providers: vec![ProviderKind::OpenAi, ProviderKind::Gemini],
+                explicit_model: None,
+                requires_local_tools: false,
+                requires_raw_pdf_vision,
+                allow_external_egress: true,
+                allow_paid_fallback: true,
+                max_cost_usd: Decimal::ONE,
+            },
+            request_body_sha256: None,
+            previous_job_id: None,
+            session_affinity: None,
+            deadline_at: Utc::now() + chrono::TimeDelta::minutes(5),
+            max_cost_usd: Decimal::ONE,
+            allow_external_egress: true,
+            idempotency_key: None,
+            allow_retry_on_unknown_outcome: false,
+            traceparent: None,
+            enable_smeta_validator: false,
+            max_repair_turns: 0,
+            methodology_config: None,
+        }
+    }
+
+    #[test]
+    fn target_context_window_uses_capability_or_provider_default() {
+        let gem_default = make_target(ProviderKind::Gemini, "gemini-4-hydrogen", true, None);
+        assert_eq!(target_context_window(&gem_default), 900_000);
+
+        let openai_default = make_target(ProviderKind::OpenAi, "gpt-6.2-sol", true, None);
+        assert_eq!(target_context_window(&openai_default), 240_000);
+
+        let explicit = make_target(ProviderKind::OpenAi, "gpt-6.2-sol", true, Some(400_000));
+        assert_eq!(target_context_window(&explicit), 400_000);
+    }
+
+    #[test]
+    fn filter_targets_allows_raw_pdf_vision_only_when_capability_is_true() {
+        let vision_ok = make_target(ProviderKind::Gemini, "gemini-4-hydrogen", true, None);
+        let vision_no = make_target(ProviderKind::OpenAi, "gpt-4.1-mini", false, None);
+        let job = make_job(true);
+        let filtered = filter_targets(&job, true, None, vec![vision_ok.clone(), vision_no]);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].account_id, vision_ok.account_id);
+    }
+
+    #[test]
+    fn evaluate_settlement_settles_actual_cost_when_exceeding_upper_bound()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let target = make_target(ProviderKind::OpenAi, "gpt-6.2-sol", true, None);
+        let price = HttpPricing {
+            input_per_million_usd: Decimal::from_str("2.00")?,
+            cached_input_per_million_usd: Decimal::from_str("0.20")?,
+            output_per_million_usd: Decimal::from_str("10.00")?,
+            ..HttpPricing::default()
+        };
+        // Actual cost = (100_000 * 2 + 10_000 * 10) / 1_000_000 = $0.30 > upper_bound ($0.10)
+        let usage = TokenUsage::new(100_000, 10_000, 110_000);
+        let decision = evaluate_settlement(
+            &target,
+            "gpt-6.2-sol-2026-11-17",
+            Some(&usage),
+            &price,
+            Decimal::from_str("0.10")?,
+        );
+        assert_eq!(
+            decision,
+            SettlementDecision::Confirmed {
+                cost_usd: Decimal::from_str("0.300000")?,
+                exceeded_upper_bound: true,
+            }
+        );
+
+        // Missing usage or mismatched/blacklisted model still returns UnknownOutcome
+        assert_eq!(
+            evaluate_settlement(
+                &target,
+                "gpt-6.2-sol",
+                None,
+                &price,
+                Decimal::from_str("1.00")?
+            ),
+            SettlementDecision::UnknownOutcome
+        );
+        assert_eq!(
+            evaluate_settlement(
+                &target,
+                "gpt-6.2-sol-latest",
+                Some(&usage),
+                &price,
+                Decimal::from_str("1.00")?
+            ),
+            SettlementDecision::UnknownOutcome
+        );
+        Ok(())
     }
 }

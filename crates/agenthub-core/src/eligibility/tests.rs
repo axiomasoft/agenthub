@@ -286,7 +286,7 @@ fn capability_requirements_are_evaluated_for_every_provider() {
                 let expected = if requires_local_tools && provider == ProviderKind::OpenAiCompatible
                 {
                     Err(PolicyDenyReason::LocalToolsRequireCli)
-                } else if requires_raw_pdf_vision && provider != ProviderKind::Agy {
+                } else if requires_raw_pdf_vision && !provider.supports_raw_pdf_vision() {
                     Err(PolicyDenyReason::RawPdfVisionRequiresAgy)
                 } else {
                     Ok(())

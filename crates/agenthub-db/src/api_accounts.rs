@@ -282,7 +282,6 @@ pub async fn dispatch(pool: &PgPool, p: &ApiDispatch<'_>) -> Result<i64, DbError
         || !p.job.allow_external_egress
         || !routing.allow_external_egress
         || routing.requires_local_tools
-        || routing.requires_raw_pdf_vision
         || p.upper_bound <= Decimal::ZERO
     {
         return Err(DbError::ApiAccountUnavailable);
@@ -327,12 +326,14 @@ pub async fn dispatch(pool: &PgPool, p: &ApiDispatch<'_>) -> Result<i64, DbError
         FROM effective_api_models e JOIN api_accounts h ON h.account_id=e.account_id
         WHERE e.account_id=$1 AND e.model_id=$2 AND e.availability IN ('ready','busy')
         AND (e.owner_tenant_id=$3 OR e.allowed_tenants ? ($3::uuid)::text OR e.shared)
-        AND (($4::text IS NULL AND cardinality(e.allowed_efforts)=0) OR $4=ANY(e.allowed_efforts))",
+        AND (($4::text IS NULL AND cardinality(e.allowed_efforts)=0) OR $4=ANY(e.allowed_efforts))
+        AND (NOT $5::boolean OR e.capabilities @> '{\"raw_pdf_vision\":true}'::jsonb)",
     )
     .bind(p.account.0)
     .bind(&p.attempt.resolved_model)
     .bind(p.job.tenant_id.0)
     .bind(p.attempt.resolved_effort.map(|e| e.as_str()))
+    .bind(routing.requires_raw_pdf_vision)
     .fetch_optional(&mut *tx)
     .await?;
     let account_limit = price_limit.ok_or(DbError::ApiAccountUnavailable)?;

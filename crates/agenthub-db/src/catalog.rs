@@ -76,6 +76,8 @@ pub async fn put_model(pool: &PgPool, model: &ProviderModel) -> Result<(), DbErr
             "gemini" | "openai" | "openai_compatible"
         ))
         || model.capabilities.max_native_schema_bytes == Some(0)
+        || model.capabilities.context_window_tokens == Some(0)
+        || model.capabilities.max_output_tokens == Some(0)
         || model
             .capabilities
             .fallback_schema_mode

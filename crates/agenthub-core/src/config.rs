@@ -350,7 +350,7 @@ fn default_quota_scope() -> String {
     "default".into()
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HttpPricing {
     #[serde(with = "rust_decimal::serde::str")]
     pub input_per_million_usd: Decimal,
@@ -358,6 +358,32 @@ pub struct HttpPricing {
     pub cached_input_per_million_usd: Decimal,
     #[serde(with = "rust_decimal::serde::str")]
     pub output_per_million_usd: Decimal,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "rust_decimal::serde::str_option"
+    )]
+    pub cache_write_30m_per_million_usd: Option<Decimal>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "rust_decimal::serde::str_option"
+    )]
+    pub cache_write_12h_per_million_usd: Option<Decimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub long_context_threshold_tokens: Option<u64>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "rust_decimal::serde::str_option"
+    )]
+    pub long_context_input_multiplier: Option<Decimal>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "rust_decimal::serde::str_option"
+    )]
+    pub long_context_output_multiplier: Option<Decimal>,
 }
 
 impl HttpPricing {
@@ -367,14 +393,70 @@ impl HttpPricing {
             return None;
         }
         let rate = |key| parse_catalog_rate(value.get(key)?.as_str()?);
+        let optional_rate = |key| -> Option<Option<Decimal>> {
+            match value.get(key) {
+                None | Some(serde_json::Value::Null) => Some(None),
+                Some(v) => Some(Some(parse_catalog_rate(v.as_str()?)?)),
+            }
+        };
+        let optional_multiplier = |key| -> Option<Option<Decimal>> {
+            match value.get(key) {
+                None | Some(serde_json::Value::Null) => Some(None),
+                Some(v) => {
+                    let mult = parse_catalog_rate(v.as_str()?)?;
+                    (mult > Decimal::ZERO).then_some(Some(mult))
+                }
+            }
+        };
+        let long_context_threshold_tokens = match value.get("long_context_threshold_tokens") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(v) => Some(v.as_u64().filter(|&n| n > 0)?),
+        };
         let pricing = Self {
             input_per_million_usd: rate("input_per_million_usd")?,
             cached_input_per_million_usd: rate("cached_input_per_million_usd")?,
             output_per_million_usd: rate("output_per_million_usd")?,
+            cache_write_30m_per_million_usd: optional_rate("cache_write_30m_per_million_usd")?,
+            cache_write_12h_per_million_usd: optional_rate("cache_write_12h_per_million_usd")?,
+            long_context_threshold_tokens,
+            long_context_input_multiplier: optional_multiplier("long_context_input_multiplier")?,
+            long_context_output_multiplier: optional_multiplier("long_context_output_multiplier")?,
         };
         (pricing.input_per_million_usd > Decimal::ZERO
             || pricing.output_per_million_usd > Decimal::ZERO)
             .then_some(pricing)
+    }
+
+    pub fn effective_cache_write_30m_rate(&self) -> Decimal {
+        self.cache_write_30m_per_million_usd
+            .unwrap_or(self.input_per_million_usd)
+    }
+
+    pub fn effective_cache_write_12h_rate(&self) -> Decimal {
+        self.cache_write_12h_per_million_usd
+            .unwrap_or(self.input_per_million_usd)
+    }
+
+    pub fn input_multiplier_for(&self, input_tokens: u64) -> Decimal {
+        if self
+            .long_context_threshold_tokens
+            .is_some_and(|threshold| input_tokens > threshold)
+        {
+            self.long_context_input_multiplier.unwrap_or(Decimal::ONE)
+        } else {
+            Decimal::ONE
+        }
+    }
+
+    pub fn output_multiplier_for(&self, input_tokens: u64) -> Decimal {
+        if self
+            .long_context_threshold_tokens
+            .is_some_and(|threshold| input_tokens > threshold)
+        {
+            self.long_context_output_multiplier.unwrap_or(Decimal::ONE)
+        } else {
+            Decimal::ONE
+        }
     }
 }
 
@@ -413,4 +495,70 @@ pub struct HttpFallbackConfig {
 impl CgroupMode {
     #[allow(non_upper_case_globals)]
     pub const FallbackPgroup: Self = Self::FallbackProcessGroup;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn http_pricing_v2_parses_optional_cache_write_and_long_context_multipliers()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let catalog = json!({
+            "currency": "USD",
+            "input_per_million_usd": "2.00",
+            "cached_input_per_million_usd": "0.20",
+            "output_per_million_usd": "10.00",
+            "cache_write_30m_per_million_usd": "2.50",
+            "cache_write_12h_per_million_usd": "4.00",
+            "long_context_threshold_tokens": 272_000,
+            "long_context_input_multiplier": "2.0",
+            "long_context_output_multiplier": "1.5"
+        });
+        let pricing = HttpPricing::from_catalog(&catalog).ok_or("expected valid v2 pricing")?;
+        assert_eq!(pricing.input_per_million_usd, Decimal::new(2, 0));
+        assert_eq!(pricing.cached_input_per_million_usd, Decimal::new(2, 1));
+        assert_eq!(pricing.output_per_million_usd, Decimal::new(10, 0));
+        assert_eq!(
+            pricing.cache_write_30m_per_million_usd,
+            Some(Decimal::new(25, 1))
+        );
+        assert_eq!(
+            pricing.cache_write_12h_per_million_usd,
+            Some(Decimal::new(4, 0))
+        );
+        assert_eq!(pricing.long_context_threshold_tokens, Some(272_000));
+        assert_eq!(pricing.input_multiplier_for(272_000), Decimal::ONE);
+        assert_eq!(pricing.output_multiplier_for(272_000), Decimal::ONE);
+        assert_eq!(pricing.input_multiplier_for(272_001), Decimal::new(2, 0));
+        assert_eq!(pricing.output_multiplier_for(272_001), Decimal::new(15, 1));
+
+        // Invalid optional fields must reject the tariff rather than silently zeroing out.
+        let mut zero_threshold = catalog.clone();
+        zero_threshold["long_context_threshold_tokens"] = json!(0);
+        assert!(HttpPricing::from_catalog(&zero_threshold).is_none());
+
+        let mut zero_mult = catalog.clone();
+        zero_mult["long_context_input_multiplier"] = json!("0");
+        assert!(HttpPricing::from_catalog(&zero_mult).is_none());
+
+        let mut numeric_write = catalog.clone();
+        numeric_write["cache_write_30m_per_million_usd"] = json!(2.5);
+        assert!(HttpPricing::from_catalog(&numeric_write).is_none());
+
+        // Legacy v1 tariff falls back to input rate for cache writes and 1x multipliers.
+        let v1 = json!({
+            "currency": "USD",
+            "input_per_million_usd": "2.00",
+            "cached_input_per_million_usd": "0.20",
+            "output_per_million_usd": "10.00"
+        });
+        let legacy = HttpPricing::from_catalog(&v1).ok_or("expected valid v1 pricing")?;
+        assert_eq!(legacy.effective_cache_write_30m_rate(), Decimal::new(2, 0));
+        assert_eq!(legacy.effective_cache_write_12h_rate(), Decimal::new(2, 0));
+        assert_eq!(legacy.input_multiplier_for(500_000), Decimal::ONE);
+        assert_eq!(legacy.output_multiplier_for(500_000), Decimal::ONE);
+        Ok(())
+    }
 }

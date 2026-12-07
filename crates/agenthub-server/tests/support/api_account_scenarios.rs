@@ -88,7 +88,7 @@ async fn metered_api_rejects_inconsistent_usage_and_clamps_the_gemini_25_default
         axum::serve(
             gemini_listener,
             Router::new().route(
-                "/v1beta/models/gemini-2.5-fixture:generateContent",
+                "/v1/models/gemini-2.5-fixture:generateContent",
                 post(|Json(body): Json<Value>| async move {
                     assert_eq!(
                         body["generationConfig"]["thinkingConfig"],
@@ -134,7 +134,7 @@ async fn metered_api_rejects_inconsistent_usage_and_clamps_the_gemini_25_default
             .json(&json!({
                 "display_name":model, "allowed_efforts":[],
                 "capabilities":{"schema_mode":"native_inline","enforces_output_token_cap":true,
-                    "normalized_files":false,"supports_attachments":false},
+                    "normalized_files":false,"supports_attachments":false,"max_output_tokens":4096},
                 "pricing":{"input_per_million_usd":"1","cached_input_per_million_usd":"0.2","output_per_million_usd":"10"},
                 "quota_group":"fixture"
             }))
@@ -259,7 +259,7 @@ async fn s16_metered_gemini_accounts_fence_two_tenants_and_every_physical_attemp
         axum::serve(
             listener,
             Router::new().route(
-                "/v1beta/models/gemini-4-fixture:generateContent",
+                "/v1/models/gemini-4-fixture:generateContent",
                 post(callback),
             ),
         )
@@ -272,7 +272,7 @@ async fn s16_metered_gemini_accounts_fence_two_tenants_and_every_physical_attemp
             .json(&json!({
                 "display_name": "Fixture", "allowed_efforts":["low","high"], "default_effort":"high",
                 "capabilities": if provider == "gemini" {
-                    json!({"schema_mode":"native_inline","enforces_output_token_cap":true,"normalized_files":false,"supports_attachments":false})
+                    json!({"schema_mode":"native_inline","enforces_output_token_cap":true,"normalized_files":false,"supports_attachments":false,"max_output_tokens":4096})
                 } else { json!({"schema_mode":"native_file","normalized_files":true,"supports_attachments":true}) },
                 "pricing": if provider == "gemini" {
                     json!({"currency":"USD","input_per_million_usd":"1","cached_input_per_million_usd":"0.2","output_per_million_usd":"10"})

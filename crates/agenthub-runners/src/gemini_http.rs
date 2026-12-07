@@ -25,12 +25,16 @@ pub(crate) fn request(
             }
         }
     }
+    let normalized_model = model.strip_prefix("models/").unwrap_or(model);
+    let is_gemini_4 = normalized_model.starts_with("gemini-4-");
     let mut config = json!({"maxOutputTokens":req.max_tokens});
-    if let Some(value) = req.temperature {
-        config["temperature"] = json!(value);
-    }
-    if let Some(value) = req.top_p {
-        config["topP"] = json!(value);
+    if !is_gemini_4 {
+        if let Some(value) = req.temperature {
+            config["temperature"] = json!(value);
+        }
+        if let Some(value) = req.top_p {
+            config["topP"] = json!(value);
+        }
     }
     if let Some(value) = &req.stop {
         config["stopSequences"] = json!(value);
@@ -43,13 +47,13 @@ pub(crate) fn request(
         Some(ResponseFormat::JsonObject) => config["responseMimeType"] = json!("application/json"),
         _ => {}
     }
-    if model.starts_with("gemini-2.5-") {
+    if normalized_model.starts_with("gemini-2.5-") {
         // Gemini 2.5 uses an explicit token budget. Bound it even when no effort is pinned.
         let budget = match effort.unwrap_or(ReasoningEffort::High) {
             ReasoningEffort::Low => 512,
             ReasoningEffort::Medium => 1024,
             ReasoningEffort::High => 4096,
-            ReasoningEffort::XHigh | ReasoningEffort::Max => {
+            ReasoningEffort::None | ReasoningEffort::XHigh | ReasoningEffort::Max => {
                 return Err(RunnerError::invalid_request(
                     "Unsupported Gemini thinking effort",
                 ));
@@ -61,7 +65,7 @@ pub(crate) fn request(
             ReasoningEffort::Low => "LOW",
             ReasoningEffort::Medium => "MEDIUM",
             ReasoningEffort::High => "HIGH",
-            ReasoningEffort::XHigh | ReasoningEffort::Max => {
+            ReasoningEffort::None | ReasoningEffort::XHigh | ReasoningEffort::Max => {
                 return Err(RunnerError::invalid_request(
                     "Unsupported Gemini thinking effort",
                 ));
@@ -212,5 +216,28 @@ mod tests {
         assert!(response(&body, true).is_some());
         body["modelVersion"] = Value::Null;
         assert!(response(&body, true).is_none());
+    }
+
+    #[test]
+    fn gemini_4_omits_temperature_and_top_p_while_gemini_25_keeps_them()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut req = ChatRequest::new(vec![ChatMessage::user("hello")]);
+        req.max_tokens = Some(1024);
+        req.temperature = Some(0.4);
+        req.top_p = Some(0.9);
+
+        let g4 = request(&req, "gemini-4-hydrogen", Some(ReasoningEffort::Medium))?;
+        assert!(g4["generationConfig"].get("temperature").is_none());
+        assert!(g4["generationConfig"].get("topP").is_none());
+        assert_eq!(g4["generationConfig"]["maxOutputTokens"], 1024);
+
+        let g4_prefixed = request(&req, "models/gemini-4-neon", Some(ReasoningEffort::High))?;
+        assert!(g4_prefixed["generationConfig"].get("temperature").is_none());
+        assert!(g4_prefixed["generationConfig"].get("topP").is_none());
+
+        let g25 = request(&req, "gemini-2.5-pro", Some(ReasoningEffort::Low))?;
+        assert!(g25["generationConfig"].get("temperature").is_some());
+        assert!(g25["generationConfig"].get("topP").is_some());
+        Ok(())
     }
 }

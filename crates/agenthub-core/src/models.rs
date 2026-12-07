@@ -25,8 +25,8 @@ impl ProviderKind {
         !matches!(self, Self::OpenAi | Self::OpenAiCompatible)
     }
 
-    pub(crate) fn supports_raw_pdf_vision(self) -> bool {
-        self == Self::Agy
+    pub fn supports_raw_pdf_vision(self) -> bool {
+        matches!(self, Self::Agy | Self::Gemini | Self::OpenAi)
     }
 }
 
@@ -42,6 +42,7 @@ pub enum ContractTier {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReasoningEffort {
+    None,
     Low,
     Medium,
     High,
@@ -53,6 +54,7 @@ pub enum ReasoningEffort {
 impl ReasoningEffort {
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::None => "none",
             Self::Low => "low",
             Self::Medium => "medium",
             Self::High => "high",
@@ -179,6 +181,10 @@ pub struct ModelCapabilities {
     pub raw_pdf_vision: bool,
     #[serde(default)]
     pub enforces_output_token_cap: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -437,6 +443,16 @@ mod tests {
                 ProviderKind::OpenAiCompatible
             );
         }
+        assert_eq!(serde_json::to_value(ReasoningEffort::None)?, json!("none"));
+        assert_eq!(
+            serde_json::from_value::<Option<ReasoningEffort>>(json!("none"))?,
+            Some(ReasoningEffort::None)
+        );
+        assert_eq!(
+            serde_json::from_value::<Option<ReasoningEffort>>(json!(null))?,
+            None
+        );
+        assert!(ReasoningEffort::None < ReasoningEffort::Low);
         assert_eq!(
             serde_json::to_value(ReasoningEffort::XHigh)?,
             json!("xhigh")
@@ -453,6 +469,48 @@ mod tests {
             serde_json::to_value(QuotaWindowState::NotApplicable)?,
             json!({"state": "NOT_APPLICABLE"})
         );
+        Ok(())
+    }
+
+    #[test]
+    fn provider_supports_raw_pdf_vision_allows_agy_gemini_and_openai() {
+        assert!(ProviderKind::Agy.supports_raw_pdf_vision());
+        assert!(ProviderKind::Gemini.supports_raw_pdf_vision());
+        assert!(ProviderKind::OpenAi.supports_raw_pdf_vision());
+        assert!(!ProviderKind::Codex.supports_raw_pdf_vision());
+        assert!(!ProviderKind::Claude.supports_raw_pdf_vision());
+        assert!(!ProviderKind::Grok.supports_raw_pdf_vision());
+        assert!(!ProviderKind::OpenAiCompatible.supports_raw_pdf_vision());
+    }
+
+    #[test]
+    fn model_capabilities_context_and_output_fields_default_to_none_and_roundtrip()
+    -> Result<(), serde_json::Error> {
+        let legacy = json!({
+            "schema_mode": "native_inline",
+            "normalized_files": true,
+            "supports_attachments": true
+        });
+        let parsed: ModelCapabilities = serde_json::from_value(legacy)?;
+        assert_eq!(parsed.context_window_tokens, None);
+        assert_eq!(parsed.max_output_tokens, None);
+        let serialized = serde_json::to_value(&parsed)?;
+        assert!(serialized.get("context_window_tokens").is_none());
+        assert!(serialized.get("max_output_tokens").is_none());
+
+        let v2 = json!({
+            "schema_mode": "native_inline",
+            "normalized_files": true,
+            "supports_attachments": true,
+            "raw_pdf_vision": true,
+            "enforces_output_token_cap": true,
+            "context_window_tokens": 1_048_576,
+            "max_output_tokens": 65_536
+        });
+        let parsed_v2: ModelCapabilities = serde_json::from_value(v2)?;
+        assert_eq!(parsed_v2.context_window_tokens, Some(1_048_576));
+        assert_eq!(parsed_v2.max_output_tokens, Some(65_536));
+        assert!(parsed_v2.raw_pdf_vision);
         Ok(())
     }
 

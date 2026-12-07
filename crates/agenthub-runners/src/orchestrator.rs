@@ -514,8 +514,8 @@ impl Orchestrator {
     async fn domain(&self, e: RunnerError) -> DomainError {
         let error = self.repair.abort.take().unwrap_or_else(|| match e.kind {
             ErrorKind::RateLimit => DomainError::QuotaExhausted {
+                retry_after_secs: crate::api_http::parse_retry_after_hint(&e.message),
                 scope_id: e.message,
-                retry_after_secs: None,
             },
             ErrorKind::AuthFailure => DomainError::AuthRequired,
             ErrorKind::ContextLength | ErrorKind::InvalidRequest => {

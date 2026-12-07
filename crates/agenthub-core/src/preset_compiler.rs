@@ -335,13 +335,7 @@ impl PresetCompiler {
             files.insert("schema.json".into(), text.clone());
         }
         let mut cli_env = BTreeMap::new();
-        let effort_arg = effort.map(|effort| match effort {
-            ReasoningEffort::Low => "low",
-            ReasoningEffort::Medium => "medium",
-            ReasoningEffort::High => "high",
-            ReasoningEffort::XHigh => "xhigh",
-            ReasoningEffort::Max => "max",
-        });
+        let effort_arg = effort.map(ReasoningEffort::as_str);
         let cli_args = match provider {
             ProviderKind::Agy => {
                 files.insert(
@@ -752,6 +746,7 @@ fn gemini_settings(
         )));
     }
     let thinking_budget = effort.map(|effort| match effort {
+        ReasoningEffort::None => 0,
         ReasoningEffort::Low => 128,
         ReasoningEffort::Medium => 4_096,
         ReasoningEffort::High => 8_192,

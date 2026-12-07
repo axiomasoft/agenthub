@@ -72,13 +72,30 @@ impl JobLedger {
     }
 }
 pub(crate) fn cost(usage: &TokenUsage, price: &HttpPricing) -> Decimal {
-    let cached = usage.cached_read_tokens.unwrap_or(0);
-    (Decimal::from(usage.prompt_tokens.saturating_sub(cached)) * price.input_per_million_usd
-        + Decimal::from(cached) * price.cached_input_per_million_usd
-        + (Decimal::from(usage.completion_tokens)
-            + Decimal::from(usage.reasoning_tokens.unwrap_or(0)))
-            * price.output_per_million_usd)
-        / Decimal::from(1_000_000)
+    let input_tokens = u64::from(usage.prompt_tokens);
+    let cached_tokens = u64::from(usage.cached_read_tokens.unwrap_or(0)).min(input_tokens);
+    let total_write = u64::from(usage.cached_write_tokens.unwrap_or(0))
+        .max(u64::from(usage.cached_write_1h_tokens.unwrap_or(0)))
+        .min(input_tokens.saturating_sub(cached_tokens));
+    let cache_write_12h = u64::from(usage.cached_write_1h_tokens.unwrap_or(0)).min(total_write);
+    let cache_write_30m = total_write.saturating_sub(cache_write_12h);
+    let plain_input =
+        input_tokens.saturating_sub(cached_tokens + cache_write_30m + cache_write_12h);
+
+    let input_mult = price.input_multiplier_for(input_tokens);
+    let output_mult = price.output_multiplier_for(input_tokens);
+
+    let input_subtotal = (Decimal::from(plain_input) * price.input_per_million_usd
+        + Decimal::from(cached_tokens) * price.cached_input_per_million_usd
+        + Decimal::from(cache_write_30m) * price.effective_cache_write_30m_rate()
+        + Decimal::from(cache_write_12h) * price.effective_cache_write_12h_rate())
+        * input_mult;
+
+    let output_tokens =
+        u64::from(usage.completion_tokens) + u64::from(usage.reasoning_tokens.unwrap_or(0));
+    let output_subtotal = Decimal::from(output_tokens) * price.output_per_million_usd * output_mult;
+
+    (input_subtotal + output_subtotal) / Decimal::from(1_000_000)
 }
 
 pub struct SmetaRepairExecutor {
@@ -184,6 +201,18 @@ impl SmetaRepairExecutor {
             ]
             .iter()
             .all(|v| !v.is_sign_negative())
+                && price
+                    .cache_write_30m_per_million_usd
+                    .is_none_or(|v| !v.is_sign_negative())
+                && price
+                    .cache_write_12h_per_million_usd
+                    .is_none_or(|v| !v.is_sign_negative())
+                && price
+                    .long_context_input_multiplier
+                    .is_none_or(|v| v > Decimal::ZERO)
+                && price
+                    .long_context_output_multiplier
+                    .is_none_or(|v| v > Decimal::ZERO)
         })
     }
     pub(crate) fn paid_bound(
@@ -197,28 +226,13 @@ impl SmetaRepairExecutor {
                 "missing or invalid http_pricing for {model}"
             )))
         })?;
-        let max = *req.max_tokens.get_or_insert(4096);
-        let bytes = serde_json::to_vec(req)
-            .map_err(|e| {
-                self.abort
-                    .record(DomainError::InvalidRequest(e.to_string()))
-            })?
-            .len();
-        let prompt = u32::try_from(
-            bytes
-                .saturating_add(req.messages.len().saturating_mul(16))
-                .saturating_add(256),
-        )
-        .map_err(|_| {
+        let max = *req.max_tokens.get_or_insert(32_768);
+        let estimated = crate::api_http::estimate_input_tokens(req);
+        let prompt = u32::try_from(estimated).map_err(|_| {
             self.abort
                 .record(DomainError::PolicyDenied("oversized HTTP request".into()))
         })?;
-        let upper = (Decimal::from(prompt)
-            * price
-                .input_per_million_usd
-                .max(price.cached_input_per_million_usd)
-            + Decimal::from(max) * price.output_per_million_usd)
-            / Decimal::from(1_000_000);
+        let upper = crate::api_http::estimate_upper_bound(req, price, max, 0);
         let budget = self
             .job
             .max_cost_usd
@@ -410,4 +424,78 @@ pub(crate) fn repair_prompt(diagnostics: &[ValidationDiagnostic]) -> String {
         );
     }
     prompt
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::str::FromStr;
+
+    fn dec(value: &str) -> Result<Decimal, rust_decimal::Error> {
+        Decimal::from_str(value)
+    }
+
+    #[test]
+    fn cost_bills_cache_write_30m_and_12h_and_long_context_multipliers_with_exact_decimal()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let price = HttpPricing {
+            input_per_million_usd: dec("2.00")?,
+            cached_input_per_million_usd: dec("0.20")?,
+            output_per_million_usd: dec("10.00")?,
+            cache_write_30m_per_million_usd: Some(dec("2.50")?),
+            cache_write_12h_per_million_usd: Some(dec("4.00")?),
+            long_context_threshold_tokens: Some(272_000),
+            long_context_input_multiplier: Some(dec("2.0")?),
+            long_context_output_multiplier: Some(dec("1.5")?),
+        };
+
+        // Below threshold (100K <= 272K):
+        // plain = 100K - (40K + 20K + 10K) = 30K * 2.0 = 60_000
+        // cached = 40K * 0.2 = 8_000
+        // write_30m = 20K * 2.5 = 50_000
+        // write_12h = 10K * 4.0 = 40_000
+        // output = (6K + 4K) * 10.0 = 100_000
+        // total = 258_000 / 1_000_000 = $0.258
+        let short_usage = TokenUsage::new(100_000, 6_000, 110_000)
+            .with_cache(Some(40_000), Some(30_000))
+            .with_cache_write_1h(Some(10_000))
+            .with_reasoning(Some(4_000));
+        assert_eq!(cost(&short_usage, &price), dec("0.258")?);
+
+        // Exactly AT threshold (272_000) stays at 1.0x:
+        // plain = 272K * 2.0 = 544_000; output = 10K * 10.0 = 100_000 -> $0.644
+        let boundary_usage = TokenUsage::new(272_000, 10_000, 282_000);
+        assert_eq!(cost(&boundary_usage, &price), dec("0.644")?);
+
+        // Above threshold (300_000 > 272_000): 2.0x on ALL input components + 1.5x on output:
+        // plain = 100K * 2.0 = 200_000
+        // cached = 100K * 0.2 = 20_000
+        // write_30m = 50K * 2.5 = 125_000
+        // write_12h = 50K * 4.0 = 200_000
+        // input_subtotal = 545_000 * 2.0 = 1_090_000
+        // output_subtotal = (7K + 3K) * 10.0 * 1.5 = 150_000
+        // total = 1_240_000 / 1_000_000 = $1.24
+        let long_usage = TokenUsage::new(300_000, 7_000, 310_000)
+            .with_cache(Some(100_000), Some(100_000))
+            .with_cache_write_1h(Some(50_000))
+            .with_reasoning(Some(3_000));
+        assert_eq!(cost(&long_usage, &price), dec("1.24")?);
+
+        // When cache_write_* rates are omitted, cache writes fall back to input_per_million_usd.
+        let legacy_price = HttpPricing {
+            input_per_million_usd: dec("3.00")?,
+            cached_input_per_million_usd: dec("0.30")?,
+            output_per_million_usd: dec("15.00")?,
+            ..HttpPricing::default()
+        };
+        let fallback_usage = TokenUsage::new(100_000, 10_000, 110_000)
+            .with_cache(Some(20_000), Some(30_000))
+            .with_cache_write_1h(Some(10_000));
+        // plain = 50K * 3.0 + write_30m = 20K * 3.0 + write_12h = 10K * 3.0 = 80K * 3.0 = 240_000
+        // cached = 20K * 0.3 = 6_000
+        // output = 10K * 15.0 = 150_000
+        // total = 396_000 / 1_000_000 = $0.396
+        assert_eq!(cost(&fallback_usage, &legacy_price), dec("0.396")?);
+        Ok(())
+    }
 }
