@@ -286,11 +286,14 @@ impl AuthManager {
                 .fetch_one(&self.pool)
                 .await
                 .map_err(fault)?;
-        self.evict_warm(account).await?;
         let lease =
             lease::start_auth_session(&self.pool, &owner, id, user, flow.db(), expires_at, refresh)
                 .await
                 .map_err(db_error)?;
+        if let Err(err) = self.evict_warm(account).await {
+            let _ = auth_sessions::finalize(&self.pool, id, &lease.fence, "FAILED", None).await;
+            return Err(err);
+        }
         let initial = AuthSessionView {
             session_id: id,
             flow_type: flow,

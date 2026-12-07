@@ -8,10 +8,22 @@ use agenthub_core::{AccountId, JobId, TenantId, errors::TimeoutStage, models::Pr
 use agenthub_db::lease::{LeaseFence, heartbeat_lease};
 use agenthub_sandbox::{ManagedChild, StdinMode};
 use dashmap::DashMap;
+use sha2::{Digest, Sha256};
 use sqlx::PgPool;
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::Read,
+    os::unix::fs::{DirBuilderExt, PermissionsExt},
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 use tokio::{
-    sync::Mutex,
+    sync::{Mutex, Notify, OwnedMutexGuard},
     task::JoinHandle,
     time::{Instant, timeout},
 };
@@ -40,9 +52,127 @@ impl WarmOwner {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct WorkspaceIdentity {
-    pub snapshot_dir: PathBuf,
-    pub snapshot_sha256: String,
-    pub out_dir: PathBuf,
+    pub attachment_set_sha256: String,
+}
+
+impl WorkspaceIdentity {
+    pub fn from_job(job: &agenthub_core::models::JobContext) -> Self {
+        if !job.snapshot_dir.exists() {
+            return Self {
+                attachment_set_sha256: job.snapshot_sha256.clone(),
+            };
+        }
+        Self {
+            attachment_set_sha256: hash_verified_attachment_set(&job.snapshot_dir),
+        }
+    }
+}
+
+fn hash_file_sha256(path: &Path) -> std::io::Result<String> {
+    let mut file = fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 65536];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+fn collect_attachment_files(
+    root: &Path,
+    prefix: &Path,
+    out: &mut BTreeMap<PathBuf, String>,
+) -> std::io::Result<()> {
+    let dir = root.join(prefix);
+    let mut entries: Vec<_> = fs::read_dir(dir)?.collect::<Result<Vec<_>, _>>()?;
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let rel = prefix.join(entry.file_name());
+        if rel == Path::new("task_instructions.md")
+            || rel == Path::new("manifest.json")
+            || rel == Path::new("history/previous.json")
+        {
+            continue;
+        }
+        let ft = entry.file_type()?;
+        if ft.is_dir() {
+            collect_attachment_files(root, &rel, out)?;
+        } else if ft.is_file() {
+            out.insert(rel, hash_file_sha256(&entry.path())?);
+        }
+    }
+    Ok(())
+}
+
+fn hash_verified_attachment_set(snapshot_dir: &Path) -> String {
+    let mut hasher = Sha256::new();
+
+    // Hash manifest attachment descriptors while ignoring per-job metadata (job_id, created_at).
+    if let Ok(bytes) = fs::read(snapshot_dir.join("manifest.json"))
+        && let Ok(manifest) = serde_json::from_slice::<serde_json::Value>(&bytes)
+    {
+        let mut raw_entries: Vec<(String, u64, String)> = manifest["files"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|entry| {
+                (
+                    entry["raw_path"].as_str().unwrap_or_default().to_owned(),
+                    entry["size_bytes"].as_u64().unwrap_or_default(),
+                    entry["sha256"].as_str().unwrap_or_default().to_owned(),
+                )
+            })
+            .collect();
+        raw_entries.sort();
+        for (raw_path, size_bytes, sha) in raw_entries {
+            hasher.update(b"manifest-raw:");
+            hasher.update(raw_path.as_bytes());
+            hasher.update(b":");
+            hasher.update(size_bytes.to_le_bytes());
+            hasher.update(b":");
+            hasher.update(sha.as_bytes());
+            hasher.update(b"\n");
+        }
+
+        let mut normalized_entries: Vec<(String, String)> = manifest["normalized_artifacts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|entry| {
+                (
+                    entry["path"].as_str().unwrap_or_default().to_owned(),
+                    entry["sha256"].as_str().unwrap_or_default().to_owned(),
+                )
+            })
+            .collect();
+        normalized_entries.sort();
+        for (path, sha) in normalized_entries {
+            hasher.update(b"manifest-norm:");
+            hasher.update(path.as_bytes());
+            hasher.update(b":");
+            hasher.update(sha.as_bytes());
+            hasher.update(b"\n");
+        }
+    }
+
+    let mut files = BTreeMap::new();
+    if let Err(err) = collect_attachment_files(snapshot_dir, Path::new(""), &mut files) {
+        hasher.update(b"walk-err:");
+        hasher.update(err.to_string().as_bytes());
+        hasher.update(b"\n");
+    }
+    for (rel, digest) in files {
+        hasher.update(b"file:");
+        hasher.update(rel.to_string_lossy().as_bytes());
+        hasher.update(b":");
+        hasher.update(digest.as_bytes());
+        hasher.update(b"\n");
+    }
+    format!("{:x}", hasher.finalize())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -59,22 +189,8 @@ pub struct WarmWorkerKey {
 }
 
 impl WarmWorkerKey {
-    pub fn for_request(r: &CliInvokeRequest, sandbox: &CliSandbox) -> Self {
-        Self {
-            owner: WarmOwner::from_job(&r.job_ctx),
-            account_id: r.account.account_id,
-            auth_generation: r.account.auth_generation,
-            provider: r.account.provider,
-            model: r.compiled_preset.model.clone(),
-            session_compatibility_hash: r.compiled_preset.session_compatibility_hash.clone(),
-            schema_hash: r.job_ctx.schema_sha256.clone(),
-            tool_policy_hash: r.compiled_preset.tool_policy_hash.clone(),
-            workspace_identity: WorkspaceIdentity {
-                snapshot_dir: r.job_ctx.snapshot_dir.clone(),
-                snapshot_sha256: r.job_ctx.snapshot_sha256.clone(),
-                out_dir: sandbox.out_dir.clone(),
-            },
-        }
+    pub fn for_request(r: &CliInvokeRequest, _sandbox: &CliSandbox) -> Self {
+        Self::from(r)
     }
 }
 
@@ -89,11 +205,7 @@ impl From<&CliInvokeRequest> for WarmWorkerKey {
             session_compatibility_hash: r.compiled_preset.session_compatibility_hash.clone(),
             schema_hash: r.job_ctx.schema_sha256.clone(),
             tool_policy_hash: r.compiled_preset.tool_policy_hash.clone(),
-            workspace_identity: WorkspaceIdentity {
-                snapshot_dir: r.job_ctx.snapshot_dir.clone(),
-                snapshot_sha256: r.job_ctx.snapshot_sha256.clone(),
-                out_dir: r.job_ctx.out_dir.clone(),
-            },
+            workspace_identity: WorkspaceIdentity::from_job(&r.job_ctx),
         }
     }
 }
@@ -121,6 +233,13 @@ impl LeaseHeartbeatHandle {
         });
         Self { lost, task }
     }
+    #[cfg(test)]
+    pub(crate) fn dummy() -> Self {
+        Self {
+            lost: CancellationToken::new(),
+            task: tokio::spawn(std::future::pending::<()>()),
+        }
+    }
 }
 impl Drop for LeaseHeartbeatHandle {
     fn drop(&mut self) {
@@ -132,6 +251,7 @@ struct Worker {
     child: ManagedChild,
     wire: Wire,
     sandbox: CliSandbox,
+    _session_dir: Option<tempfile::TempDir>,
     thread: Option<String>,
     fence: LeaseFence,
     session_scoped: bool,
@@ -142,6 +262,42 @@ struct Worker {
 struct Slot {
     worker: Mutex<Option<Worker>>,
     retired: CancellationToken,
+    active_turn: AtomicBool,
+    turn_idle: Notify,
+}
+
+struct ActiveTurnGuard<'a> {
+    slot: &'a Slot,
+}
+
+impl<'a> ActiveTurnGuard<'a> {
+    fn enter(slot: &'a Slot) -> Self {
+        slot.active_turn.store(true, Ordering::Release);
+        Self { slot }
+    }
+}
+
+impl Drop for ActiveTurnGuard<'_> {
+    fn drop(&mut self) {
+        self.slot.active_turn.store(false, Ordering::Release);
+        self.slot.turn_idle.notify_waiters();
+    }
+}
+
+fn resolve_turn_prompt(req: &CliInvokeRequest) -> String {
+    if req.job_ctx.session_affinity.is_some()
+        && req.prompt_turn_text == agenthub_core::preset_compiler::BOOTSTRAP_PROMPT
+        && let Ok(bytes) = agenthub_sandbox::workspace::read_artifact(
+            &req.job_ctx.snapshot_dir,
+            Path::new("task_instructions.md"),
+            1 << 20,
+        )
+        && let Ok(text) = String::from_utf8(bytes)
+        && !text.trim().is_empty()
+    {
+        return text;
+    }
+    req.prompt_turn_text.clone()
 }
 
 #[derive(Clone)]
@@ -150,7 +306,7 @@ pub struct WarmWorkerRegistry {
     idle_ttl: Duration,
     db: Option<(PgPool, i32)>,
     shared_heartbeat: Option<Arc<LeaseHeartbeatHandle>>,
-    policy_change: Arc<Mutex<()>>,
+    account_handoffs: Arc<DashMap<AccountId, Arc<Mutex<()>>>>,
 }
 impl WarmWorkerRegistry {
     pub fn new(idle_ttl: Duration) -> Self {
@@ -159,7 +315,7 @@ impl WarmWorkerRegistry {
             idle_ttl,
             db: None,
             shared_heartbeat: None,
-            policy_change: Arc::default(),
+            account_handoffs: Arc::default(),
         }
     }
     pub fn with_leases(idle_ttl: Duration, db: PgPool, ttl_secs: i32) -> Self {
@@ -173,14 +329,23 @@ impl WarmWorkerRegistry {
         self
     }
 
+    async fn lock_account_handoff(&self, account_id: AccountId) -> OwnedMutexGuard<()> {
+        let mutex = self
+            .account_handoffs
+            .entry(account_id)
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone();
+        mutex.lock_owned().await
+    }
+
     async fn get_or_spawn(
         &self,
         req: &CliInvokeRequest,
         sandbox: &CliSandbox,
         key: &WarmWorkerKey,
     ) -> WireResult<Arc<Slot>> {
-        // Account policy/auth changes retire the old process before using the profile again.
-        let policy_change = self.policy_change.lock().await;
+        // Serialize per-account handoffs so policy/workspace changes retire the old idle process before spawning.
+        let handoff = self.lock_account_handoff(key.account_id).await;
         let stale: Vec<_> = self
             .entries
             .iter()
@@ -199,21 +364,47 @@ impl WarmWorkerRegistry {
                 Arc::new(Slot {
                     worker: Mutex::new(None),
                     retired: CancellationToken::new(),
+                    active_turn: AtomicBool::new(false),
+                    turn_idle: Notify::new(),
                 })
             })
             .clone();
-        drop(policy_change);
+        drop(handoff);
         let mut guard = slot.worker.lock().await;
         if slot.retired.is_cancelled() {
             return Err(fault("worker retired"));
         }
         if guard.is_none() {
+            let session_scoped = req.job_ctx.session_affinity.is_some();
+            let (worker_sandbox, session_dir) = if session_scoped {
+                let dir = tempfile::Builder::new()
+                    .prefix("agenthub-warm-session-")
+                    .permissions(fs::Permissions::from_mode(0o700))
+                    .tempdir()
+                    .map_err(fault)?;
+                let home = dir.path().join("home");
+                let out = dir.path().join("out");
+                fs::DirBuilder::new()
+                    .mode(0o700)
+                    .create(&home)
+                    .map_err(fault)?;
+                fs::DirBuilder::new()
+                    .mode(0o700)
+                    .create(&out)
+                    .map_err(fault)?;
+                let mut cloned = sandbox.clone();
+                cloned.ephemeral_home = home;
+                cloned.out_dir = out;
+                (cloned, Some(dir))
+            } else {
+                (sandbox.clone(), None)
+            };
             let args = req
                 .compiled_preset
                 .warm_args
                 .clone()
                 .ok_or_else(|| fault("provider has no warm protocol"))?;
-            let mut child = match sandbox.spawn(req, args, StdinMode::Piped) {
+            let mut child = match worker_sandbox.spawn(req, args, StdinMode::Piped) {
                 Ok(c) => c,
                 Err(e) => {
                     slot.retired.cancel();
@@ -225,7 +416,7 @@ impl WarmWorkerRegistry {
                 if let Some((db, _)) = &self.db {
                     record_identity(db, &req.lease.fence(), &child).await?;
                 }
-                let mut wire = Wire::attach(&mut child, sandbox.max_result_artifact_bytes)?;
+                let mut wire = Wire::attach(&mut child, worker_sandbox.max_result_artifact_bytes)?;
                 let thread = if req.account.provider == ProviderKind::Codex {
                     Some(codex::start_thread(&mut wire, req).await?)
                 } else {
@@ -242,12 +433,11 @@ impl WarmWorkerRegistry {
                 Ok(parts) => parts,
                 Err(e) => {
                     slot.retired.cancel();
-                    sandbox.stop(&mut child).await?;
+                    worker_sandbox.stop(&mut child).await?;
                     self.entries.remove_if(key, |_, s| Arc::ptr_eq(s, &slot));
                     return Err(e);
                 }
             };
-            let session_scoped = req.job_ctx.session_affinity.is_some();
             let heartbeat = self.shared_heartbeat.clone().or_else(|| {
                 (!session_scoped)
                     .then(|| {
@@ -264,7 +454,8 @@ impl WarmWorkerRegistry {
             *guard = Some(Worker {
                 child,
                 wire,
-                sandbox: sandbox.clone(),
+                sandbox: worker_sandbox,
+                _session_dir: session_dir,
                 thread,
                 fence: req.lease.fence(),
                 session_scoped,
@@ -299,7 +490,7 @@ impl WarmWorkerRegistry {
                         _=tokio::time::sleep_until(wake)=>()
                     }
                     if registry.expired(&watched, Instant::now()).await {
-                        let _ = registry.retire(&watch_key, &watched).await;
+                        let _ = registry.retire_idle(&watch_key, &watched).await;
                         break;
                     }
                 }
@@ -358,9 +549,13 @@ impl WarmWorkerRegistry {
             if worker.session_scoped {
                 worker.deadline = started + remaining(req);
             }
+            let turn_prompt = resolve_turn_prompt(req);
+            let _active_turn = ActiveTurnGuard::enter(&slot);
             let call = async {
                 if let Some(thread) = &worker.thread {
-                    return codex::turn(&mut worker.wire, req, thread).await;
+                    let mut turn_req = req.clone();
+                    turn_req.prompt_turn_text = turn_prompt.clone();
+                    return codex::turn(&mut worker.wire, &turn_req, thread).await;
                 }
                 let read = async {
                     if let Some(classified) =
@@ -370,7 +565,7 @@ impl WarmWorkerRegistry {
                     }
                     if let Err(err) = worker
                         .wire
-                        .send(serde_json::json!({"event":"user","message":{"content":req.prompt_turn_text}}))
+                        .send(serde_json::json!({"event":"user","message":{"content":turn_prompt}}))
                         .await
                     {
                         let stderr = worker.wire.drain_stderr().await;
@@ -429,9 +624,12 @@ impl WarmWorkerRegistry {
             o
         })
     }
-    async fn retire(&self, key: &WarmWorkerKey, slot: &Arc<Slot>) -> WireResult<()> {
-        slot.retired.cancel();
-        let mut guard = slot.worker.lock().await;
+    async fn finish_retire(
+        &self,
+        key: &WarmWorkerKey,
+        slot: &Arc<Slot>,
+        mut guard: tokio::sync::MutexGuard<'_, Option<Worker>>,
+    ) -> WireResult<()> {
         if let Some(worker) = guard.as_mut() {
             let stopped = worker.sandbox.stop(&mut worker.child).await;
             worker.heartbeat.take();
@@ -458,8 +656,37 @@ impl WarmWorkerRegistry {
         self.entries.remove_if(key, |_, s| Arc::ptr_eq(s, slot));
         Ok(())
     }
+    async fn retire(&self, key: &WarmWorkerKey, slot: &Arc<Slot>) -> WireResult<()> {
+        slot.retired.cancel();
+        let guard = slot.worker.lock().await;
+        self.finish_retire(key, slot, guard).await
+    }
+    async fn retire_idle(&self, key: &WarmWorkerKey, slot: &Arc<Slot>) -> WireResult<()> {
+        loop {
+            let notified = slot.turn_idle.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if slot.active_turn.load(Ordering::Acquire) {
+                notified.await;
+                continue;
+            }
+            let guard = slot.worker.lock().await;
+            if slot.active_turn.load(Ordering::Acquire) {
+                drop(guard);
+                continue;
+            }
+            slot.retired.cancel();
+            return self.finish_retire(key, slot, guard).await;
+        }
+    }
     async fn expired(&self, slot: &Slot, now: Instant) -> bool {
-        slot.worker.lock().await.as_ref().is_some_and(|w| {
+        if slot.active_turn.load(Ordering::Acquire) {
+            return false;
+        }
+        let Ok(guard) = slot.worker.try_lock() else {
+            return false;
+        };
+        guard.as_ref().is_some_and(|w| {
             (!w.session_scoped && now >= w.deadline)
                 || now.saturating_duration_since(w.last_used) >= self.idle_ttl
         })
@@ -467,7 +694,7 @@ impl WarmWorkerRegistry {
     pub async fn evict_and_kill(&self, key: &WarmWorkerKey) -> WireResult<()> {
         let slot = self.entries.get(key).map(|v| v.clone());
         if let Some(slot) = slot {
-            self.retire(key, &slot).await?;
+            self.retire_idle(key, &slot).await?;
         }
         Ok(())
     }
@@ -475,6 +702,7 @@ impl WarmWorkerRegistry {
         &self,
         predicate: impl Fn(&WarmWorkerKey) -> bool,
         now: Option<Instant>,
+        idle_only: bool,
     ) -> WireResult<()> {
         let slots: Vec<_> = self
             .entries
@@ -489,15 +717,20 @@ impl WarmWorkerRegistry {
             {
                 continue;
             }
-            if let Err(e) = self.retire(&key, &slot).await {
+            let res = if idle_only {
+                self.retire_idle(&key, &slot).await
+            } else {
+                self.retire(&key, &slot).await
+            };
+            if let Err(e) = res {
                 result = Err(e);
             }
         }
         result
     }
     pub async fn evict_account(&self, account_id: AccountId) -> WireResult<()> {
-        let _guard = self.policy_change.lock().await;
-        self.sweep_matching(|key| key.account_id == account_id, None)
+        let _handoff = self.lock_account_handoff(account_id).await;
+        self.sweep_matching(|key| key.account_id == account_id, None, true)
             .await
     }
     pub async fn evict_account_except(
@@ -505,40 +738,59 @@ impl WarmWorkerRegistry {
         account_id: AccountId,
         owner: &WarmOwner,
     ) -> WireResult<()> {
-        let _guard = self.policy_change.lock().await;
+        let _handoff = self.lock_account_handoff(account_id).await;
         self.sweep_matching(
             |key| key.account_id == account_id && &key.owner != owner,
             None,
+            true,
         )
         .await
     }
     pub async fn evict_job(&self, id: JobId) -> WireResult<()> {
-        let _guard = self.policy_change.lock().await;
-        self.sweep_matching(|key| key.owner == WarmOwner::Job(id), None)
-            .await
+        let slots: Vec<_> = self
+            .entries
+            .iter()
+            .filter(|e| e.key().owner == WarmOwner::Job(id))
+            .map(|e| (e.key().clone(), e.value().clone()))
+            .collect();
+        let mut result = Ok(());
+        for (key, slot) in slots {
+            let _handoff = self.lock_account_handoff(key.account_id).await;
+            if let Err(e) = self.retire_idle(&key, &slot).await {
+                result = Err(e);
+            }
+        }
+        result
     }
     pub async fn evict_session(&self, tenant_id: TenantId, session_id: &str) -> WireResult<()> {
-        let _guard = self.policy_change.lock().await;
-        self.sweep_matching(
-            |key| {
+        let slots: Vec<_> = self
+            .entries
+            .iter()
+            .filter(|e| {
                 matches!(
-                    &key.owner,
+                    &e.key().owner,
                     WarmOwner::Session {
                         tenant_id: owner_tenant,
                         session_id: owner_session,
                     } if *owner_tenant == tenant_id && owner_session == session_id
                 )
-            },
-            None,
-        )
-        .await
+            })
+            .map(|e| (e.key().clone(), e.value().clone()))
+            .collect();
+        let mut result = Ok(());
+        for (key, slot) in slots {
+            let _handoff = self.lock_account_handoff(key.account_id).await;
+            if let Err(e) = self.retire_idle(&key, &slot).await {
+                result = Err(e);
+            }
+        }
+        result
     }
     pub async fn reap_idle_expired(&self, now: Instant) -> WireResult<()> {
-        self.sweep_matching(|_| true, Some(now)).await
+        self.sweep_matching(|_| true, Some(now), true).await
     }
     pub async fn shutdown_all(&self) -> WireResult<()> {
-        let _guard = self.policy_change.lock().await;
-        self.sweep_matching(|_| true, None).await
+        self.sweep_matching(|_| true, None, false).await
     }
 }
 
@@ -944,6 +1196,189 @@ done
             !std::path::Path::new(&format!("/proc/{pid}")).exists(),
             "warm worker child must be confirmed dead before intervening session acquires profile"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn warm_evict_account_waits_for_active_turn_without_cancelling_it_and_retires_once_idle()
+    -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let started_marker = dir.path().join("turn-started");
+        let gate_file = dir.path().join("release-turn");
+        let script = format!(
+            r#"
+while IFS= read -r line; do
+  [ -z "$line" ] && continue
+  touch "{started}"
+  while [ ! -f "{gate}" ]; do
+    sleep 0.01
+  done
+  printf '{{"event":"result","status":"SUCCESS","response":"turn-1-ok","usage":{{"input_tokens":10,"output_tokens":5}}}}\n'
+done
+"#,
+            started = started_marker.display(),
+            gate = gate_file.display(),
+        );
+        let (root, sandbox, req) = test_harness(&script, Some("session-active".into()))?;
+        let registry = Arc::new(WarmWorkerRegistry::new(Duration::from_secs(30)));
+
+        let turn_task = {
+            let registry = registry.clone();
+            let req = req.clone();
+            let sandbox = sandbox.clone();
+            tokio::spawn(async move { registry.invoke(&req, &sandbox).await })
+        };
+
+        timeout(Duration::from_secs(5), async {
+            while !started_marker.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+
+        let pid: u32 = fs::read_to_string(root.path().join("pids"))?
+            .trim()
+            .parse()?;
+        assert!(Path::new(&format!("/proc/{pid}")).exists());
+
+        // Contender arrives during active turn: must NOT cancel active turn, must wait until idle.
+        let evict_task = {
+            let registry = registry.clone();
+            let account_id = req.account.account_id;
+            tokio::spawn(async move {
+                registry
+                    .evict_account_except(
+                        account_id,
+                        &WarmOwner::Session {
+                            tenant_id: TenantId::new_v4(),
+                            session_id: "contender-session".into(),
+                        },
+                    )
+                    .await
+            })
+        };
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(
+            !evict_task.is_finished(),
+            "evict_account_except must wait for active turn to finish"
+        );
+        assert!(
+            !turn_task.is_finished() && Path::new(&format!("/proc/{pid}")).exists(),
+            "active turn must NOT be cancelled by arriving contender"
+        );
+
+        fs::write(&gate_file, "go")?;
+        let turn_out = timeout(Duration::from_secs(5), turn_task).await???;
+        assert_eq!(turn_out.content, "turn-1-ok");
+
+        timeout(Duration::from_secs(5), evict_task).await???;
+        assert!(
+            !Path::new(&format!("/proc/{pid}")).exists(),
+            "worker must be retired with confirmed termination once idle"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn warm_worker_reuses_same_pid_across_separately_submitted_jobs_with_compatible_attachments()
+    -> TestResult {
+        let script = r#"
+python3 -c '
+import json, os, pathlib, sys
+ws = pathlib.Path(os.environ["WORKSPACE_MOUNT"])
+doc = (ws / "raw/doc.txt").read_text()
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    prompt = msg["message"]["content"]
+    print(json.dumps({"event":"result","status":"SUCCESS","response":f"{prompt}|{doc}","usage":{"input_tokens":10,"output_tokens":5}}), flush=True)
+'
+"#;
+        let (root, mut sandbox1, mut req1) =
+            test_harness(script, Some("cross-job-session".into()))?;
+        let job1_root = root.path().join("job1");
+        let job2_root = root.path().join("job2");
+        for job_dir in [&job1_root, &job2_root] {
+            fs::create_dir_all(job_dir.join("snapshot/raw"))?;
+            fs::create_dir_all(job_dir.join("out"))?;
+            fs::write(job_dir.join("snapshot/raw/doc.txt"), "invoice-100")?;
+        }
+        let job1_id = JobId::new_v4();
+        let job2_id = JobId::new_v4();
+        fs::write(
+            job1_root.join("snapshot/task_instructions.md"),
+            "TURN_1_ANSWER",
+        )?;
+        fs::write(
+            job2_root.join("snapshot/task_instructions.md"),
+            "TURN_2_ANSWER",
+        )?;
+        fs::write(
+            job1_root.join("snapshot/manifest.json"),
+            serde_json::json!({
+                "schema_version": "1.0",
+                "job_id": job1_id.0,
+                "created_at": "2026-12-07T00:00:00Z",
+                "files": [{"file_id": uuid::Uuid::new_v4(), "raw_path": "/workspace/raw/doc.txt", "size_bytes": 11, "sha256": "abc"}],
+                "normalized_artifacts": []
+            })
+            .to_string(),
+        )?;
+        fs::write(
+            job2_root.join("snapshot/manifest.json"),
+            serde_json::json!({
+                "schema_version": "1.0",
+                "job_id": job2_id.0,
+                "created_at": "2026-12-07T00:05:00Z",
+                "files": [{"file_id": uuid::Uuid::new_v4(), "raw_path": "/workspace/raw/doc.txt", "size_bytes": 11, "sha256": "abc"}],
+                "normalized_artifacts": []
+            })
+            .to_string(),
+        )?;
+
+        {
+            let ctx1 = Arc::make_mut(&mut req1.job_ctx);
+            ctx1.job_id = job1_id;
+            ctx1.snapshot_dir = job1_root.join("snapshot");
+            ctx1.snapshot_sha256 = "sha-job-1".into();
+            ctx1.out_dir = job1_root.join("out");
+        }
+        sandbox1.out_dir = job1_root.join("out");
+        req1.prompt_turn_text = BOOTSTRAP_PROMPT.into();
+
+        let registry = WarmWorkerRegistry::new(Duration::from_secs(30));
+        let out1 = registry.invoke(&req1, &sandbox1).await?;
+        assert_eq!(out1.content, "TURN_1_ANSWER|invoice-100");
+
+        // Simulate Job 1 attempt directory cleanup before Job 2 arrives.
+        fs::remove_dir_all(job1_root.join("out"))?;
+
+        let mut req2 = req1.clone();
+        {
+            let ctx2 = Arc::make_mut(&mut req2.job_ctx);
+            ctx2.job_id = job2_id;
+            ctx2.snapshot_dir = job2_root.join("snapshot");
+            ctx2.snapshot_sha256 = "sha-job-2".into();
+            ctx2.out_dir = job2_root.join("out");
+        }
+        req2.lease = test_fixtures::lease(req2.account.account_id);
+        req2.prompt_turn_text = BOOTSTRAP_PROMPT.into();
+        let mut sandbox2 = sandbox1.clone();
+        sandbox2.out_dir = job2_root.join("out");
+
+        let out2 = registry.invoke(&req2, &sandbox2).await?;
+        assert_eq!(out2.content, "TURN_2_ANSWER|invoice-100");
+
+        let pids = fs::read_to_string(root.path().join("pids"))?;
+        assert_eq!(
+            pids.lines().count(),
+            1,
+            "separately submitted compatible session jobs must reuse the exact same worker PID"
+        );
+        registry.shutdown_all().await?;
         Ok(())
     }
 }

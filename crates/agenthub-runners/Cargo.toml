@@ -30,8 +30,8 @@ tracing.workspace = true
 sqlx.workspace = true
 reqwest.workspace = true
 sha2.workspace = true
+tempfile = "3"
 
 [dev-dependencies]
 agenthub-ingest.workspace = true
 jsonschema.workspace = true
-tempfile = "3"

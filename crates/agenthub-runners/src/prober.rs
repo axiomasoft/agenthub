@@ -214,11 +214,6 @@ pub async fn probe_cancellable_with_warm(
     if !trigger.eligible(&account, Utc::now()) {
         return Ok(None);
     }
-    if let Some(warm) = warm_workers {
-        warm.evict_account(owner.account_id)
-            .await
-            .map_err(|e| DbError::Io(std::io::Error::other(e)))?;
-    }
     let (args, target, stdin_mode) = match account.provider {
         ProviderKind::Codex => (
             vec!["app-server", "--listen", "stdio://"],
@@ -241,6 +236,14 @@ pub async fn probe_cancellable_with_warm(
         Err(DbError::ProbeNotDue) => return Ok(None),
         lease => lease?,
     };
+    let heartbeat = LeaseHeartbeatHandle::start(db.clone(), lease.fence.clone(), owner.ttl_secs);
+    if let Some(warm) = warm_workers
+        && let Err(e) = warm.evict_account(owner.account_id).await
+    {
+        drop(heartbeat);
+        let _ = lease::release_maintenance_lease(db, &lease.fence).await;
+        return Err(DbError::Io(std::io::Error::other(e)));
+    }
     let profile = BwrapProfile::Login {
         ephemeral_home: sandbox.ephemeral_home.clone(),
         credentials: CredentialsMount {
@@ -253,7 +256,6 @@ pub async fn probe_cancellable_with_warm(
         uid: sandbox.uid,
     };
     let io = |e: CliInvokeError| DbError::Io(std::io::Error::other(e));
-    let heartbeat = LeaseHeartbeatHandle::start(db.clone(), lease.fence.clone(), owner.ttl_secs);
     let probed_at = Utc::now();
     let result = match sandbox.launch(profile, stdin_mode) {
         Ok(mut child) => {

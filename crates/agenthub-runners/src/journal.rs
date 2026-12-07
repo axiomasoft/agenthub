@@ -54,6 +54,57 @@ struct State {
     number: i32,
     current: Option<Current>,
 }
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct TestLeaseTable {
+    active: std::sync::Mutex<
+        std::collections::HashMap<agenthub_core::LeaseId, agenthub_core::AccountId>,
+    >,
+}
+
+#[cfg(test)]
+impl TestLeaseTable {
+    pub(crate) fn acquire(
+        &self,
+        profile: &ProfileOwner,
+        attempt_id: AttemptId,
+        next_job_generation: i64,
+    ) -> Result<AcquiredLease, DbError> {
+        let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        if active.values().any(|&id| id == profile.account_id) {
+            return Err(DbError::LeaseConflict);
+        }
+        let lease_id = agenthub_core::LeaseId::new_v4();
+        active.insert(lease_id, profile.account_id);
+        Ok(AcquiredLease {
+            lease_id,
+            account_id: profile.account_id,
+            slot: 0,
+            owner_instance: profile.owner_instance.clone(),
+            generation: 1,
+            expires_at: chrono::Utc::now()
+                + chrono::TimeDelta::seconds(i64::from(profile.ttl_secs)),
+            attempt_id,
+            job_generation: next_job_generation,
+        })
+    }
+
+    pub(crate) fn release(&self, lease_id: agenthub_core::LeaseId) {
+        self.active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&lease_id);
+    }
+
+    pub(crate) fn is_leased(&self, account_id: agenthub_core::AccountId) -> bool {
+        self.active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .any(|&id| id == account_id)
+    }
+}
+
 pub struct JobDatabase {
     pub pool: PgPool,
     pub(crate) job: Arc<JobContext>,
@@ -61,6 +112,8 @@ pub struct JobDatabase {
     pub owner: String,
     results_dir: PathBuf,
     state: Mutex<State>,
+    #[cfg(test)]
+    test_leases: Option<Arc<TestLeaseTable>>,
 }
 impl JobDatabase {
     pub fn new(
@@ -84,7 +137,18 @@ impl JobDatabase {
                 number: next_attempt,
                 current: None,
             }),
+            #[cfg(test)]
+            test_leases: None,
         }
+    }
+    #[cfg(test)]
+    pub(crate) fn with_test_leases(mut self, leases: Arc<TestLeaseTable>) -> Self {
+        self.test_leases = Some(leases);
+        self
+    }
+    #[cfg(test)]
+    pub(crate) fn is_test_simulated(&self) -> bool {
+        self.test_leases.is_some()
     }
     pub(crate) async fn acquire(
         &self,
@@ -103,6 +167,22 @@ impl JobDatabase {
             resolved_model: preset.model.clone(),
             resolved_effort: preset.reasoning_effort,
         };
+        #[cfg(test)]
+        if let Some(leases) = &self.test_leases {
+            let lease = leases.acquire(profile, attempt.id, s.generation + 1)?;
+            s.generation = lease.job_generation;
+            s.number += 1;
+            s.between_routes = false;
+            s.current = Some(Current {
+                turn: 0,
+                metered_api: false,
+                id: attempt.id,
+                fence: Some(lease.fence()),
+                group: group.into(),
+                reported_model: None,
+            });
+            return Ok(lease);
+        }
         let lease = lease::acquire_job_and_account_lease(
             &self.pool,
             &AcquireLeaseParams {
@@ -214,6 +294,10 @@ impl JobDatabase {
     pub(crate) async fn dispatch(&self) -> Result<(), DomainError> {
         let s = self.state.lock().await;
         let c = s.current.as_ref().ok_or(DomainError::LeaseLost)?;
+        #[cfg(test)]
+        if self.test_leases.is_some() {
+            return Ok(());
+        }
         match &c.fence {
             Some(f) => lease::mark_attempt_dispatched(&self.pool, f, c.id).await,
             None => {
@@ -237,6 +321,24 @@ impl JobDatabase {
         response: Option<&ChatResponse>,
     ) -> Result<(), DomainError> {
         let mut s = self.state.lock().await;
+        #[cfg(test)]
+        if let Some(leases) = &self.test_leases {
+            if let Some(current) = s.current.as_mut() {
+                if matches!(next, Next::Repair) {
+                    current.id = AttemptId::new_v4();
+                    current.reported_model = None;
+                    current.turn += 1;
+                    s.number += 1;
+                } else {
+                    if let Some(fence) = &current.fence {
+                        leases.release(fence.lease_id);
+                    }
+                    s.current = None;
+                    s.between_routes = matches!(next, Next::Route | Next::ApiRepair);
+                }
+            }
+            return Ok(());
+        }
         let c = s.current.as_ref().ok_or(DomainError::LeaseLost)?;
         let t = rec.usage.clone().unwrap_or_default();
         let usage = Usage {
@@ -384,6 +486,11 @@ impl JobDatabase {
         error: &DomainError,
     ) -> Result<(), DomainError> {
         let mut state = self.state.lock().await;
+        #[cfg(test)]
+        if self.test_leases.is_some() {
+            state.between_routes = false;
+            return Ok(());
+        }
         if state.between_routes {
             let retry_after_secs = match error {
                 DomainError::QuotaExhausted {

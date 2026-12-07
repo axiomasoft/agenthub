@@ -9,13 +9,16 @@ const POLICY: &str = "SELECT to_jsonb(a) || jsonb_build_object(
     'max_reasoning_effort', a.metadata->'max_reasoning_effort')
     FROM cli_accounts a WHERE a.id = $1";
 
-pub async fn get(pool: &PgPool, id: AccountId) -> Result<AccountPolicy, DbError> {
-    let policy: Json<AccountPolicy> = sqlx::query_scalar(POLICY)
+pub async fn get_by_id(pool: &PgPool, id: AccountId) -> Result<Option<AccountPolicy>, DbError> {
+    let policy: Option<Json<AccountPolicy>> = sqlx::query_scalar(POLICY)
         .bind(id.0)
         .fetch_optional(pool)
-        .await?
-        .ok_or(DbError::NotFound)?;
-    Ok(policy.0)
+        .await?;
+    Ok(policy.map(|row| row.0))
+}
+
+pub async fn get(pool: &PgPool, id: AccountId) -> Result<AccountPolicy, DbError> {
+    get_by_id(pool, id).await?.ok_or(DbError::NotFound)
 }
 
 pub(crate) async fn lock(tx: &mut Tx<'_>, id: AccountId) -> Result<AccountPolicy, DbError> {

@@ -10,7 +10,7 @@ use tokio::{
 };
 
 const STDERR_CAP_BYTES: usize = 64 * 1024;
-const AGY_ERROR_CHANNEL_CAPACITY: usize = 64;
+const AGY_ERROR_CHANNEL_CAPACITY: usize = 16;
 
 pub(crate) struct Wire {
     stdin: ChildStdin,
@@ -20,7 +20,7 @@ pub(crate) struct Wire {
     line: Vec<u8>,
     stderr: Option<JoinHandle<()>>,
     stderr_buf: Arc<StdMutex<Vec<u8>>>,
-    agy_error_rx: mpsc::Receiver<()>,
+    agy_error_rx: mpsc::Receiver<String>,
 }
 
 impl Wire {
@@ -43,7 +43,7 @@ impl Wire {
             .take()
             .ok_or_else(|| fault("missing stderr"))?;
         let stderr_buf = Arc::new(StdMutex::new(Vec::new()));
-        let (agy_error_tx, agy_error_rx) = mpsc::channel(AGY_ERROR_CHANNEL_CAPACITY);
+        let (agy_error_tx, agy_error_rx) = mpsc::channel::<String>(AGY_ERROR_CHANNEL_CAPACITY);
         let buf_ref = stderr_buf.clone();
         let stderr_task = tokio::spawn(async move {
             let mut reader = BufReader::new(stderr);
@@ -56,9 +56,11 @@ impl Wire {
                 if n == 0 {
                     break;
                 }
-                let has_agy_error = String::from_utf8_lossy(&chunk)
+                let agy_errors: Vec<String> = String::from_utf8_lossy(&chunk)
                     .lines()
-                    .any(|line| line.starts_with("AGY_ERROR:"));
+                    .filter(|line| line.starts_with("AGY_ERROR:"))
+                    .map(str::to_owned)
+                    .collect();
                 {
                     let mut guard = buf_ref.lock().unwrap_or_else(|e| e.into_inner());
                     if guard.len().saturating_add(chunk.len()) > STDERR_CAP_BYTES {
@@ -72,8 +74,8 @@ impl Wire {
                     let take = chunk.len().min(STDERR_CAP_BYTES);
                     guard.extend_from_slice(&chunk[chunk.len() - take..]);
                 }
-                if has_agy_error {
-                    let _ = agy_error_tx.try_send(());
+                for line in agy_errors {
+                    let _ = agy_error_tx.try_send(line);
                 }
             }
         });
@@ -102,7 +104,18 @@ impl Wire {
                 self.stderr = Some(handle);
             }
         }
-        self.stderr_text()
+        let mut preserved = Vec::new();
+        while let Ok(line) = self.agy_error_rx.try_recv() {
+            preserved.push(line);
+        }
+        let tail = self.stderr_text();
+        if preserved.is_empty() {
+            tail
+        } else if tail.is_empty() {
+            preserved.join("\n")
+        } else {
+            format!("{}\n{tail}", preserved.join("\n"))
+        }
     }
     pub(crate) async fn send(&mut self, msg: Value) -> WireResult<()> {
         let mut data = msg.to_string().into_bytes();
@@ -133,7 +146,7 @@ impl Wire {
     pub(crate) async fn read_or_agy_error(&mut self) -> WireResult<Result<Value, String>> {
         tokio::select! {
             biased;
-            Some(()) = self.agy_error_rx.recv() => Ok(Err(self.stderr_text())),
+            Some(agy_error_line) = self.agy_error_rx.recv() => Ok(Err(agy_error_line)),
             frame = Self::read_frame(&mut self.stdout, self.limit, &mut self.line) => frame.map(Ok),
         }
     }
@@ -175,5 +188,157 @@ impl Drop for Wire {
         if let Some(handle) = self.stderr.take() {
             handle.abort();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_fixtures;
+    use agenthub_core::{
+        TenantId,
+        config::CgroupMode,
+        models::{AgentPreset, ProviderKind},
+        preset_compiler::{BOOTSTRAP_PROMPT, PresetCompiler, TenantContext},
+    };
+    use agenthub_sandbox::{
+        BwrapProfile, CgroupManager, CliBundleMount, CredentialsMount, SpawnOptions, StdinMode,
+    };
+    use std::{fs, os::unix::fs::PermissionsExt, time::Duration};
+    use tokio_util::sync::CancellationToken;
+
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+    #[tokio::test]
+    async fn agy_error_payload_survives_more_than_64kib_stderr_noise_while_stdout_open()
+    -> TestResult {
+        let root = tempfile::tempdir()?;
+        let dir = root.path();
+        for sub in ["bundle", "home", "profile", "cg"] {
+            fs::create_dir(dir.join(sub))?;
+        }
+        let ready = dir.join("noise-flushed");
+        let script = format!(
+            r#"#!/bin/bash
+set -eu
+echo 'AGY_ERROR: {{"canonical_status":"RESOURCE_EXHAUSTED","error_code":429,"model_group":"gemini","retry_after_seconds":120}}' >&2
+python3 -c 'import sys; sys.stderr.write(("ordinary-stderr-noise-line-0123456789abcdef\n") * 2048); sys.stderr.flush()'
+touch "{}"
+sleep 30
+"#,
+            ready.display()
+        );
+        fs::write(dir.join("bundle/cli"), script)?;
+        fs::set_permissions(dir.join("bundle/cli"), fs::Permissions::from_mode(0o700))?;
+        let bwrap = dir.join("bwrap");
+        fs::write(
+            &bwrap,
+            "#!/bin/bash\nset -eu\ndir=\"$(dirname \"$0\")\"\nwhile [ \"$1\" != -- ]; do shift; done\nshift 2\nexec bash \"$dir/bundle/cli\" \"$@\"\n",
+        )?;
+        fs::set_permissions(&bwrap, fs::Permissions::from_mode(0o700))?;
+
+        let cgroups = CgroupManager::with_mode(dir.join("cg"), CgroupMode::FallbackPgroup)?;
+        let mut child = ManagedChild::spawn(SpawnOptions {
+            bwrap_bin: bwrap,
+            profile: BwrapProfile::Login {
+                ephemeral_home: dir.join("home"),
+                credentials: CredentialsMount {
+                    host_dir: dir.join("profile"),
+                    container_target: "/home/runner/.gemini".into(),
+                    extra_env: vec![],
+                },
+                cli_bundle: CliBundleMount {
+                    host_bundle_dir: dir.join("bundle"),
+                    entrypoint_rel: "cli".into(),
+                },
+                args: vec![],
+                uid: 1000,
+            },
+            cgroup: None,
+            stdin_mode: StdinMode::Piped,
+            umask_077: true,
+        })?;
+
+        let mut wire = Wire::attach(&mut child, 1 << 20)?;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !ready.exists()
+                || wire.stderr_text().contains("AGY_ERROR:")
+                || wire.stderr_text().is_empty()
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+
+        assert!(
+            !wire.stderr_text().contains("AGY_ERROR:"),
+            "rolling 64 KiB buffer should have evicted the AGY_ERROR line before polling"
+        );
+
+        let delivered = tokio::time::timeout(Duration::from_secs(3), wire.read_or_agy_error())
+            .await?
+            .map_err(|e| format!("expected AGY_ERROR delivery, got error: {e}"))?;
+        let agy_line = match delivered {
+            Err(line) => line,
+            Ok(val) => {
+                return Err(format!("expected AGY_ERROR line, got stdout JSON: {val}").into());
+            }
+        };
+
+        let mut account = test_fixtures::account(ProviderKind::Agy, dir.join("profile"));
+        account.quota_scope_id = "scope-gemini".into();
+        let routing_policy = test_fixtures::routing_policy(vec![ProviderKind::Agy]);
+        let preset: AgentPreset = serde_json::from_value(serde_json::json!({
+            "slug": "test",
+            "version": 1,
+            "title": "Test",
+            "system_prompt": "sys",
+            "preferred_models": {"agy": "gemini-4-hydrogen"},
+            "reasoning_effort": "medium",
+            "max_reasoning_effort": "high",
+            "sandbox_policy": "doc_read",
+            "allowed_tools": [],
+        }))?;
+        let compiled_preset = PresetCompiler::compile(
+            &account,
+            &preset,
+            &TenantContext {
+                routing_policy: routing_policy.clone(),
+                project_instructions: String::new(),
+            },
+            &serde_json::json!({}),
+            60,
+        )?;
+        let job_ctx = test_fixtures::job_context(
+            account.owner_tenant_id.unwrap_or_else(TenantId::new_v4),
+            dir.to_path_buf(),
+            routing_policy,
+        );
+        let req = CliInvokeRequest {
+            lease: test_fixtures::lease(account.account_id),
+            account,
+            job_ctx: Arc::new(job_ctx),
+            compiled_preset,
+            prompt_turn_text: BOOTSTRAP_PROMPT.into(),
+            remaining_deadline: Duration::from_secs(10),
+            cancel_token: CancellationToken::new(),
+            quota_scope_id: "scope-gemini".into(),
+        };
+
+        let classified = classify_agy_stderr(&req, &agy_line, true);
+        assert!(
+            matches!(
+                classified,
+                Some(CliInvokeError::QuotaRefusal {
+                    ref model_group,
+                    retry_after_secs: Some(120),
+                    ..
+                }) if model_group.as_deref() == Some("gemini")
+            ),
+            "expected QuotaRefusal from preserved AGY_ERROR line, got: {classified:?}"
+        );
+
+        child.stop_tree(&cgroups, Duration::from_millis(50)).await?;
+        Ok(())
     }
 }

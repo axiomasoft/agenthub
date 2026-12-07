@@ -80,6 +80,9 @@ impl StrictOpenAiCompatibleProvider {
         stream: bool,
     ) -> Result<reqwest::Response, RunnerError> {
         let model = request.model.as_deref().unwrap_or(&self.default_model);
+        if agenthub_core::models::is_banned_model_id(model) {
+            return Err(RunnerError::model_unavailable(model));
+        }
         let body =
             crate::api_http::encode_chat_completions_body(request, model, None, stream, false);
         let url = format!("{}/chat/completions", self.base_url.trim_end_matches('/'));
@@ -208,6 +211,12 @@ impl HttpRoute {
         configs
             .iter()
             .map(|cfg| {
+                if agenthub_core::models::is_banned_model_id(&cfg.default_model) {
+                    return Err(RunnerError::config(format!(
+                        "HTTP fallback model '{}' is banned",
+                        cfg.default_model
+                    )));
+                }
                 let mut config = OpenAiCompatibleConfig::vllm(&cfg.default_model);
                 config.base_url = cfg.base_url.clone();
                 config.provider_name = cfg.route_name.clone();
@@ -242,7 +251,9 @@ impl HttpRoute {
             .collect()
     }
     pub fn available_model(&self) -> Option<&str> {
-        self.allow_egress.then(|| self.provider.default_model())
+        self.allow_egress
+            .then(|| self.provider.default_model())
+            .filter(|model| !agenthub_core::models::is_banned_model_id(model))
     }
 
     pub fn permits(&self, job: &agenthub_core::models::JobContext) -> bool {
@@ -251,7 +262,9 @@ impl HttpRoute {
                 job.routing_policy
                     .explicit_model
                     .as_deref()
-                    .is_none_or(|requested| requested == model)
+                    .is_none_or(|requested| {
+                        !agenthub_core::models::is_banned_model_id(requested) && requested == model
+                    })
             })
     }
 
@@ -739,5 +752,109 @@ impl Orchestrator {
             return storage;
         }
         error
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+    fn fallback_cfg(route_name: &str, base_url: &str, model: &str) -> HttpFallbackConfig {
+        HttpFallbackConfig {
+            route_name: route_name.into(),
+            display_name: "Fallback".into(),
+            base_url: base_url.into(),
+            secret_ref: "env:UNUSED".into(),
+            default_model: model.into(),
+            max_context_tokens: 65_536,
+            timeout_secs: 10,
+            allow_external_data_egress: true,
+        }
+    }
+
+    #[test]
+    fn configured_http_routes_reject_banned_models() {
+        for banned in ["gemini-4-argon", "models/gemini-4-argon", "gpt-6-latest"] {
+            let cfg = fallback_cfg("fallback_test", "https://api.example.test/v1", banned);
+            let err = HttpRoute::configured(&[cfg], |_| Ok("secret".into()))
+                .err()
+                .map(|e| e.kind);
+            assert_eq!(
+                err,
+                Some(ErrorKind::Config),
+                "expected HttpRoute::configured to reject banned model {banned}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn configured_http_fallback_blocks_banned_models_in_non_streaming_and_streaming()
+    -> TestResult {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let hits = Arc::new(AtomicUsize::new(0));
+        let server_hits = hits.clone();
+        let server = tokio::spawn(async move {
+            while let Ok((_stream, _)) = listener.accept().await {
+                server_hits.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        let base_url = format!("http://{addr}/v1");
+        let routes = HttpRoute::configured(
+            &[fallback_cfg("fallback_safe", &base_url, "gpt-6-luna")],
+            |_| Ok("test-key".into()),
+        )?;
+        let route = &routes[0];
+
+        // Also test a StrictOpenAiCompatibleProvider whose default_model itself is banned.
+        let banned_default_provider = StrictOpenAiCompatibleProvider {
+            inner: OpenAiCompatibleProvider::with_client(
+                OpenAiCompatibleConfig::vllm("gpt-6-latest"),
+                reqwest::Client::new(),
+            ),
+            client: reqwest::Client::new(),
+            base_url: base_url.clone(),
+            api_key: Some("test-key".into()),
+            default_model: "gpt-6-latest".into(),
+            timeout: std::time::Duration::from_secs(5),
+        };
+
+        for banned in ["gemini-4-argon", "gpt-6-latest"] {
+            let req = ChatRequest::new(vec![ChatMessage::user("hello")]).with_model(banned);
+            let non_stream = route.provider.complete(&req).await;
+            assert!(
+                matches!(non_stream, Err(ref e) if e.kind == ErrorKind::ModelUnavailable),
+                "expected ModelUnavailable for non-streaming {banned}, got {non_stream:?}"
+            );
+            let stream = route.provider.complete_stream(&req).await;
+            let stream_err = stream.err();
+            assert!(
+                matches!(stream_err, Some(ref e) if e.kind == ErrorKind::ModelUnavailable),
+                "expected ModelUnavailable for streaming {banned}, got {stream_err:?}"
+            );
+        }
+
+        let default_req = ChatRequest::new(vec![ChatMessage::user("hello")]);
+        assert!(matches!(
+            banned_default_provider.complete(&default_req).await,
+            Err(ref e) if e.kind == ErrorKind::ModelUnavailable
+        ));
+        assert!(matches!(
+            banned_default_provider.complete_stream(&default_req).await,
+            Err(ref e) if e.kind == ErrorKind::ModelUnavailable
+        ));
+
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "banned models must make ZERO upstream HTTP requests"
+        );
+        server.abort();
+        Ok(())
     }
 }

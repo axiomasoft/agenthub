@@ -196,22 +196,37 @@ impl LlmProvider for PinnedCli {
             ))));
         }
         let mut req = self.req.clone();
-        if self.started.swap(true, std::sync::atomic::Ordering::AcqRel)
-            && let Some((last, history)) = chat.messages.split_last()
-            && history
-                .last()
-                .is_some_and(|m| m.role == MessageRole::Assistant)
-        {
-            req.prompt_turn_text = if self.warm.is_some() {
-                last.content.clone()
-            } else {
-                format!(
-                    "{}\nPrevious answer:\n{}\n{}",
-                    BOOTSTRAP_PROMPT,
-                    history.last().map_or("", |m| &m.content),
-                    last.content
-                )
-            };
+        if self.started.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            if let Some((last, history)) = chat.messages.split_last()
+                && history
+                    .last()
+                    .is_some_and(|m| m.role == MessageRole::Assistant)
+            {
+                req.prompt_turn_text = if self.warm.is_some() {
+                    last.content.clone()
+                } else {
+                    format!(
+                        "{}\nPrevious answer:\n{}\n{}",
+                        BOOTSTRAP_PROMPT,
+                        history.last().map_or("", |m| &m.content),
+                        last.content
+                    )
+                };
+            }
+        } else if self.warm.is_some() && req.job_ctx.session_affinity.is_some() {
+            if let Ok(bytes) = agenthub_sandbox::workspace::read_artifact(
+                &req.job_ctx.snapshot_dir,
+                Path::new("task_instructions.md"),
+                1 << 20,
+            ) && let Ok(text) = String::from_utf8(bytes)
+                && !text.trim().is_empty()
+            {
+                req.prompt_turn_text = text;
+            } else if let Some(last) = chat.messages.last()
+                && last.content != BOOTSTRAP_PROMPT
+            {
+                req.prompt_turn_text = last.content.clone();
+            }
         }
         let cancel = req.cancel_token.child_token();
         req.cancel_token = cancel.clone();
@@ -394,20 +409,6 @@ impl LlmProvider for PoolTierProvider {
             else {
                 continue;
             };
-            if let Some(registry) = &self.warm_workers {
-                if !route.warm || self.repair.job.session_affinity.is_none() {
-                    registry
-                        .evict_account(*id)
-                        .await
-                        .map_err(|e| self.repair.abort.record(e.into()))?;
-                } else {
-                    let owner = WarmOwner::from_job(&self.repair.job);
-                    registry
-                        .evict_account_except(*id, &owner)
-                        .await
-                        .map_err(|e| self.repair.abort.record(e.into()))?;
-                }
-            }
             let profile = ProfileOwner {
                 account_id: *id,
                 node_id: db.node.clone(),
@@ -481,11 +482,40 @@ impl LlmProvider for PoolTierProvider {
             let Some(lease) = lease else {
                 continue;
             };
+            #[cfg(test)]
+            let heartbeat = if db.is_test_simulated() {
+                Arc::new(LeaseHeartbeatHandle::dummy())
+            } else {
+                Arc::new(LeaseHeartbeatHandle::start(
+                    db.pool.clone(),
+                    lease.fence(),
+                    self.lease_ttl_secs,
+                ))
+            };
+            #[cfg(not(test))]
             let heartbeat = Arc::new(LeaseHeartbeatHandle::start(
                 db.pool.clone(),
                 lease.fence(),
                 self.lease_ttl_secs,
             ));
+            // Only evict competing warm workers AFTER acquiring the exclusive DB account lease.
+            if let Some(registry) = &self.warm_workers {
+                let evict_result = if !route.warm || self.repair.job.session_affinity.is_none() {
+                    registry.evict_account(*id).await
+                } else {
+                    let owner = WarmOwner::from_job(&self.repair.job);
+                    registry.evict_account_except(*id, &owner).await
+                };
+                if let Err(err) = evict_result {
+                    let error = self.repair.abort.record(err.into());
+                    let result = Err(error);
+                    db.finish_route(&[], &result, false, self.repair.abort.status().as_ref())
+                        .await
+                        .map_err(|e| self.repair.abort.record(e))?;
+                    self.notify_lease_released();
+                    return result;
+                }
+            }
             let warm = route.warm.then(|| {
                 self.warm_workers.clone().unwrap_or_else(|| {
                     Arc::new(
@@ -858,7 +888,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pool_tier_evicts_prior_session_warm_worker_before_acquiring_account_for_new_session()
+    async fn pool_tier_does_not_evict_prior_session_warm_worker_without_account_lease()
     -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         use agenthub_core::{
             TenantId,
@@ -953,7 +983,7 @@ done
         let pid: u32 = fs::read_to_string(dir.join("pids"))?.trim().parse()?;
         assert!(Path::new(&format!("/proc/{pid}")).exists());
 
-        // Now an intervening job from session-2 targets the SAME account via PoolTierProvider.
+        // Without acquiring the DB account lease, session-2 must NOT evict session-1's warm worker.
         let mut job_session_2 = crate::test_fixtures::job_context(
             TenantId::new_v4(),
             dir.join("snapshot"),
@@ -1004,13 +1034,238 @@ done
         )?
         .with_warm_registry(registry.clone());
 
-        let _ = provider
+        let res = provider
             .complete(&ChatRequest::new(vec![ChatMessage::user(BOOTSTRAP_PROMPT)]))
             .await;
+        assert!(res.is_err());
         assert!(
-            !Path::new(&format!("/proc/{pid}")).exists(),
-            "PoolTierProvider must evict and terminate session-1 warm worker BEFORE attempting to acquire account lease for session-2"
+            Path::new(&format!("/proc/{pid}")).exists(),
+            "PoolTierProvider must NOT evict session-1 warm worker before acquiring the account lease"
         );
+        registry.shutdown_all().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pool_tier_serializes_concurrent_pinned_sessions_and_evicts_after_lease()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        use agenthub_core::{
+            TenantId,
+            config::CgroupMode,
+            models::{AgentPreset, ProviderKind, QuotaWindowState},
+            pamws::AccountCandidate,
+            preset_compiler::BOOTSTRAP_PROMPT,
+        };
+        use agenthub_sandbox::{CgroupManager, CliBundleMount};
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir()?;
+        let dir = root.path();
+        for sub in ["bundle", "home", "profile", "snapshot1", "snapshot2", "out"] {
+            fs::create_dir(dir.join(sub))?;
+        }
+        let turn1_started = dir.join("turn1-started");
+        let turn1_gate = dir.join("turn1-gate");
+        let script = format!(
+            r#"
+python3 -c '
+import json, pathlib, sys, time
+started = pathlib.Path("{started}")
+gate = pathlib.Path("{gate}")
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    prompt = msg["message"]["content"]
+    if prompt == "SESSION_1":
+        started.write_text("1")
+        while not gate.exists():
+            time.sleep(0.01)
+    print(json.dumps({{"event":"result","status":"SUCCESS","response":prompt,"usage":{{"input_tokens":10,"output_tokens":5}}}}), flush=True)
+'
+"#,
+            started = turn1_started.display(),
+            gate = turn1_gate.display(),
+        );
+        fs::write(dir.join("bundle/cli"), script)?;
+        fs::set_permissions(dir.join("bundle/cli"), fs::Permissions::from_mode(0o700))?;
+        let bwrap = dir.join("bwrap");
+        fs::write(
+            &bwrap,
+            "#!/bin/bash\nset -eu\ndir=\"$(dirname \"$0\")\"\necho \"$$\" >> \"$dir/pids\"\nwhile [ \"$1\" != -- ]; do shift; done\nshift 2\nexec bash \"$dir/bundle/cli\" \"$@\"\n",
+        )?;
+        fs::set_permissions(&bwrap, fs::Permissions::from_mode(0o700))?;
+
+        let mut account = crate::test_fixtures::account(ProviderKind::Agy, dir.join("profile"));
+        account.node_id = "node".into();
+        account.allow_shared_tenants = true;
+        account.contract_tier = agenthub_core::models::ContractTier::WorkspaceEnterprise;
+        let mut routing_policy = crate::test_fixtures::routing_policy(vec![ProviderKind::Agy]);
+        routing_policy.requested_account_id = Some(account.account_id);
+        routing_policy.failover_policy = agenthub_core::models::FailoverPolicy::None;
+        let preset_model: AgentPreset = serde_json::from_value(serde_json::json!({
+            "slug": "test",
+            "version": 1,
+            "title": "Test",
+            "system_prompt": "sys",
+            "preferred_models": {"agy": "gemini-4-hydrogen"},
+            "reasoning_effort": "medium",
+            "max_reasoning_effort": "high",
+            "sandbox_policy": "doc_read",
+            "allowed_tools": [],
+        }))?;
+        let compiled = agenthub_core::preset_compiler::PresetCompiler::compile(
+            &account,
+            &preset_model,
+            &agenthub_core::preset_compiler::TenantContext {
+                routing_policy: routing_policy.clone(),
+                project_instructions: String::new(),
+            },
+            &serde_json::json!({}),
+            60,
+        )?;
+        let sandbox = CliSandbox {
+            bwrap_bin: bwrap,
+            bundle: CliBundleMount {
+                host_bundle_dir: dir.join("bundle"),
+                entrypoint_rel: "cli".into(),
+            },
+            ephemeral_home: dir.join("home"),
+            out_dir: dir.join("out"),
+            uid: 1000,
+            scratch_size_bytes: 1 << 20,
+            cgroups: CgroupManager::with_mode(dir.join("cg"), CgroupMode::FallbackPgroup)?,
+            leaf: None,
+            termination_grace: Duration::from_millis(50),
+            max_result_artifact_bytes: 1 << 20,
+        };
+
+        fs::write(dir.join("snapshot1/task_instructions.md"), "SESSION_1")?;
+        fs::write(dir.join("snapshot2/task_instructions.md"), "SESSION_2")?;
+
+        let leases = Arc::new(crate::journal::TestLeaseTable::default());
+        let lease_released = Arc::new(Notify::new());
+        let registry = Arc::new(WarmWorkerRegistry::new(Duration::from_secs(30)));
+
+        let make_provider = |snapshot: std::path::PathBuf, session: &str| {
+            let mut job = crate::test_fixtures::job_context(
+                TenantId::new_v4(),
+                snapshot,
+                routing_policy.clone(),
+            );
+            job.session_affinity = Some(session.into());
+            let job = Arc::new(job);
+            let pool = sqlx::postgres::PgPoolOptions::new()
+                .connect_lazy("postgres://localhost/nonexistent")?;
+            let db = Arc::new(
+                crate::journal::JobDatabase::new(
+                    pool,
+                    job.clone(),
+                    "node".into(),
+                    format!("owner-{session}"),
+                    0,
+                    1,
+                    dir.join("out"),
+                )
+                .with_test_leases(leases.clone()),
+            );
+            let repair = Arc::new(
+                SmetaRepairExecutor::new(job, None, Default::default()).with_database(db)?,
+            );
+            let route = Arc::new(CliRoute {
+                name: "agy",
+                account: account.clone(),
+                candidate: AccountCandidate {
+                    account_id: account.account_id,
+                    is_active: true,
+                    is_allowed: true,
+                    cooldown_until: None,
+                    has_free_slot: true,
+                    owns_warm_lease_for_job: false,
+                    window_5h: QuotaWindowState::Unknown,
+                    window_7d: QuotaWindowState::Unknown,
+                    last_dispatched_at: None,
+                },
+                model_group: "gemini".into(),
+                quota_scope_id: "scope".into(),
+                preset: compiled.clone(),
+                sandbox: sandbox.clone(),
+                warm: true,
+            });
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(
+                PoolTierProvider::new(
+                    repair,
+                    vec![route],
+                    Default::default(),
+                    30,
+                    CancellationToken::new(),
+                )?
+                .with_lease_notifier(lease_released.clone())
+                .with_warm_registry(registry.clone()),
+            )
+        };
+
+        let p1 = make_provider(dir.join("snapshot1"), "session-1")?;
+        let p2 = make_provider(dir.join("snapshot2"), "session-2")?;
+
+        let t1 = tokio::spawn(async move {
+            p1.complete(&ChatRequest::new(vec![ChatMessage::user(BOOTSTRAP_PROMPT)]))
+                .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !turn1_started.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+
+        assert!(leases.is_leased(account.account_id));
+        let pid1: u32 = fs::read_to_string(dir.join("pids"))?.trim().parse()?;
+        assert!(Path::new(&format!("/proc/{pid1}")).exists());
+
+        // Session 2 arrives while session 1 holds the lease and is mid-turn.
+        let t2 = tokio::spawn(async move {
+            p2.complete(&ChatRequest::new(vec![ChatMessage::user(BOOTSTRAP_PROMPT)]))
+                .await
+        });
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(
+            !t1.is_finished() && !t2.is_finished(),
+            "session-2 must wait on session-1's lease without cancelling session-1's active turn"
+        );
+        assert!(
+            Path::new(&format!("/proc/{pid1}")).exists(),
+            "session-1 worker must remain alive while active turn executes"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("pids"))?.lines().count(),
+            1,
+            "session-2 must NOT spawn before acquiring lease and evicting session-1"
+        );
+
+        // Release session 1's active turn: it completes cleanly, leaves worker idle, releases lease.
+        fs::write(&turn1_gate, "go")?;
+        let resp1 = tokio::time::timeout(Duration::from_secs(5), t1).await???;
+        assert_eq!(resp1.content, "SESSION_1");
+
+        // Session 2 wakes up, acquires the exclusive lease, evicts session 1's idle worker, spawns its own.
+        let resp2 = tokio::time::timeout(Duration::from_secs(5), t2).await???;
+        assert_eq!(resp2.content, "SESSION_2");
+
+        let pids: Vec<u32> = fs::read_to_string(dir.join("pids"))?
+            .lines()
+            .map(str::parse)
+            .collect::<Result<_, _>>()?;
+        assert_eq!(pids.len(), 2);
+        assert!(
+            !Path::new(&format!("/proc/{}", pids[0])).exists(),
+            "session-1 idle warm worker must be confirmed terminated before session-2 runs"
+        );
+        assert!(!leases.is_leased(account.account_id));
+        registry.shutdown_all().await?;
         Ok(())
     }
 }

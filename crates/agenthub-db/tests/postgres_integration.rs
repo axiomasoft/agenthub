@@ -2043,24 +2043,16 @@ async fn round2_mixed_windows_20m_slot_hold_banned_models_and_six_api_seed() -> 
     );
 
     // Finding 8: release_api_slot holds UNKNOWN_OUTCOME slots for 20 minutes.
-    let api_acc = Uuid::new_v4();
-    sqlx::query(
-        "INSERT INTO accounts(id, kind, provider, contract_tier, label)
-         VALUES ($1, 'api', 'openai', 'api_key_paid', 'api-20m-hold')",
+    let (api_acc, _model) = api_fixture(&db.pool, tenant).await?;
+    api_accounts::write(
+        &db.pool,
+        Some(api_acc.0),
+        serde_json::json!({"timeout_secs": 1200}),
     )
-    .bind(api_acc)
-    .execute(&db.pool)
-    .await?;
-    sqlx::query(
-        "INSERT INTO api_accounts(account_id, adapter, origin, secret_ref, timeout_secs)
-         VALUES ($1, 'openai', 'https://api.openai.com', 'env:KEY', 1200)",
-    )
-    .bind(api_acc)
-    .execute(&db.pool)
     .await?;
     let job = new_api_job(&db.pool, tenant).await?;
     let att = attempt();
-    let generation = dispatch_api(&db.pool, &job, api_acc.into(), &att, Decimal::new(5, 2)).await?;
+    let generation = dispatch_api(&db.pool, &job, api_acc, &att, Decimal::new(5, 2)).await?;
     let zero_usage = Usage::default();
     let mut params = publication(job.job_id, att.id, "api-worker", generation, &zero_usage);
     params.result = AttemptResult::UnknownOutcome;

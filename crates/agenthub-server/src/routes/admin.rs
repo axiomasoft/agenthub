@@ -89,6 +89,48 @@ pub struct AccountBody {
     denied_models: Vec<String>,
 }
 
+fn is_definitive_db_rejection(err: &agenthub_db::DbError) -> bool {
+    match err {
+        agenthub_db::DbError::Invalid(_)
+        | agenthub_db::DbError::ApiAccountLabelConflict
+        | agenthub_db::DbError::IdempotencyConflict => true,
+        agenthub_db::DbError::Sql(sqlx::Error::Database(db_err)) => db_err
+            .code()
+            .is_some_and(|code| code.starts_with("22") || code.starts_with("23")),
+        _ => false,
+    }
+}
+
+async fn reconcile_create_account_error<F, Fut>(
+    err: agenthub_db::DbError,
+    created_dir: bool,
+    profile_dir: &std::path::Path,
+    lookup: F,
+) -> std::result::Result<AccountPolicy, agenthub_db::DbError>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<
+            Output = std::result::Result<Option<AccountPolicy>, agenthub_db::DbError>,
+        >,
+{
+    if is_definitive_db_rejection(&err) {
+        if created_dir {
+            let _ = crate::storage::remove_dir(profile_dir).await;
+        }
+        return Err(err);
+    }
+    match lookup().await {
+        Ok(Some(committed)) => Ok(committed),
+        Ok(None) => {
+            if created_dir {
+                let _ = crate::storage::remove_dir(profile_dir).await;
+            }
+            Err(err)
+        }
+        Err(_) => Err(err),
+    }
+}
+
 pub async fn create_account(
     State(app): State<App>,
     body: std::result::Result<Json<AccountBody>, JsonRejection>,
@@ -146,12 +188,15 @@ pub async fn create_account(
     } else {
         false
     };
-    if let Err(err) = accounts::create(&app.db, &policy, &body.email_label).await {
-        if created_dir {
-            let _ = crate::storage::remove_dir(&policy.profile_dir).await;
+    let policy = match accounts::create(&app.db, &policy, &body.email_label).await {
+        Ok(()) => policy,
+        Err(err) => {
+            reconcile_create_account_error(err, created_dir, &policy.profile_dir, || {
+                accounts::get_by_id(&app.db, policy.account_id)
+            })
+            .await?
         }
-        return Err(err.into());
-    }
+    };
     let created_at: chrono::DateTime<Utc> =
         sqlx::query_scalar("SELECT created_at FROM cli_accounts WHERE id=$1")
             .bind(account_id)
@@ -670,7 +715,8 @@ mod tests {
         // Failed on filesystem profile initialization, NOT on the closed database pool.
         assert_ne!(err.code, "storage_unavailable");
 
-        // When profile init succeeds but DB insert fails, the created profile directory is cleaned up.
+        // When profile init succeeds and DB insert + reconciliation lookup both fail (outcome unknown),
+        // the created profile directory must be preserved.
         let mut cfg2 = cfg;
         cfg2.storage.profiles_dir = dir.path().join("profiles-ok");
         std::fs::create_dir(&cfg2.storage.profiles_dir)?;
@@ -682,9 +728,134 @@ mod tests {
         assert!(resp2.is_err());
         assert_eq!(
             std::fs::read_dir(&cfg2.storage.profiles_dir)?.count(),
-            0,
-            "profile directory must be cleaned up when DB insert fails"
+            1,
+            "profile directory must be preserved when DB outcome is unknown"
         );
+        Ok(())
+    }
+
+    #[derive(Debug)]
+    struct StubDbError {
+        code: &'static str,
+    }
+    impl std::fmt::Display for StubDbError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "stub db error {}", self.code)
+        }
+    }
+    impl std::error::Error for StubDbError {}
+    impl sqlx::error::DatabaseError for StubDbError {
+        fn message(&self) -> &str {
+            "duplicate key"
+        }
+        fn code(&self) -> Option<std::borrow::Cow<'_, str>> {
+            Some(std::borrow::Cow::Borrowed(self.code))
+        }
+        fn as_error(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+        fn as_error_mut(&mut self) -> &mut (dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+        fn into_error(self: Box<Self>) -> Box<dyn std::error::Error + Send + Sync> {
+            self
+        }
+        fn kind(&self) -> sqlx::error::ErrorKind {
+            sqlx::error::ErrorKind::UniqueViolation
+        }
+    }
+
+    fn sample_policy(profile_dir: std::path::PathBuf) -> AccountPolicy {
+        AccountPolicy {
+            account_id: Uuid::new_v4().into(),
+            provider: ProviderKind::Agy,
+            contract_tier: ContractTier::PersonalSubscription,
+            node_id: "node-test".into(),
+            profile_dir,
+            secret_ref: None,
+            status: AccountStatus::PendingAuth,
+            owner_tenant_id: Some(Uuid::new_v4().into()),
+            allowed_tenants: vec![],
+            allow_shared_tenants: false,
+            allow_auto_failover_on_429: false,
+            allow_background_probe: false,
+            allow_external_data_egress: false,
+            quota_scope_id: "scope-gemini".into(),
+            allowed_models: vec![],
+            denied_models: vec![],
+            max_reasoning_effort: None,
+            max_concurrency: 1,
+            lease_generation: 0,
+            auth_generation: 0,
+            cooldown_until: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn reconcile_create_account_error_preserves_or_deletes_profile_dir_correctly()
+    -> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let root = tempfile::tempdir()?;
+
+        // 1. Definitive rejection (e.g. unique violation 23505) deletes the profile dir without lookup.
+        let p1 = root.path().join("definitive");
+        std::fs::create_dir(&p1)?;
+        let definitive = agenthub_db::DbError::Sql(sqlx::Error::Database(Box::new(StubDbError {
+            code: "23505",
+        })));
+        let res1 = reconcile_create_account_error(definitive, true, &p1, || async {
+            panic!("lookup must not run on definitive constraint rejection")
+        })
+        .await;
+        assert!(res1.is_err());
+        assert!(
+            !p1.exists(),
+            "definitive rejection must delete created profile dir"
+        );
+
+        // 2. Ambiguous DB error where row IS found in DB: return committed account and preserve dir.
+        let p2 = root.path().join("committed");
+        std::fs::create_dir(&p2)?;
+        let committed = sample_policy(p2.clone());
+        let expected_id = committed.account_id;
+        let res2 = reconcile_create_account_error(
+            agenthub_db::DbError::Sql(sqlx::Error::PoolTimedOut),
+            true,
+            &p2,
+            || async { Ok(Some(committed)) },
+        )
+        .await?;
+        assert_eq!(res2.account_id, expected_id);
+        assert!(p2.exists(), "committed account must preserve profile dir");
+
+        // 3. Ambiguous DB error where row is confirmed NOT to exist in DB: delete profile dir.
+        let p3 = root.path().join("absent");
+        std::fs::create_dir(&p3)?;
+        let res3 = reconcile_create_account_error(
+            agenthub_db::DbError::Sql(sqlx::Error::PoolTimedOut),
+            true,
+            &p3,
+            || async { Ok(None) },
+        )
+        .await;
+        assert!(res3.is_err());
+        assert!(
+            !p3.exists(),
+            "confirmed absent row must delete created profile dir"
+        );
+
+        // 4. Ambiguous DB error where lookup itself fails: preserve profile dir and return error.
+        let p4 = root.path().join("unknown-lookup-failed");
+        std::fs::create_dir(&p4)?;
+        let res4 = reconcile_create_account_error(
+            agenthub_db::DbError::Sql(sqlx::Error::PoolTimedOut),
+            true,
+            &p4,
+            || async { Err(agenthub_db::DbError::Sql(sqlx::Error::PoolClosed)) },
+        )
+        .await;
+        assert!(res4.is_err());
+        assert!(p4.exists(), "failed lookup must preserve profile dir");
+
         Ok(())
     }
 }
