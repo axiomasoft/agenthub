@@ -673,8 +673,8 @@ fn s10_source_discrepancy_is_valid_and_fabrications_have_diagnostics() -> TestRe
         .as_array_mut()
         .ok_or("lines missing")?
         .push(line);
-    report["summary"] = json!({"recalculated_subtotal":"13000.00","recalculated_vat":"2600.00",
-        "recalculated_grand_total":"15600.00","document_reported_grand_total":"15601.20","source_discrepancy":true});
+    report["summary"] = json!({"recalculated_subtotal":"13000.00","recalculated_vat":"2860.00",
+        "recalculated_grand_total":"15860.00","document_reported_grand_total":"15601.20","source_discrepancy":true});
     assert!(validator.validate(&report.to_string()).is_ok());
     for (path, value) in [
         ("/sections", json!([])),
