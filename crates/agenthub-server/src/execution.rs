@@ -18,7 +18,7 @@ use agenthub_core::{
     validation::ResponseValidator,
 };
 use agenthub_db::{
-    DbError, jobs,
+    DbError, DedicatedPgListener, jobs,
     lease::{self, TerminalNoAttempt},
 };
 use agenthub_ingest::worker::{
@@ -41,7 +41,6 @@ use embacle::types::{ChatMessage, ChatRequest, ResponseFormat, StreamChunk};
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sqlx::postgres::PgListener;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument as _;
@@ -149,15 +148,10 @@ pub enum JobEvent {
     Updated(Uuid),
     CancelRequested(Uuid),
     Finished(Uuid),
+    Resync,
 }
 
 impl JobEvent {
-    pub fn job_id(self) -> Uuid {
-        match self {
-            Self::Updated(id) | Self::CancelRequested(id) | Self::Finished(id) => id,
-        }
-    }
-
     pub fn parse_pg_payload(payload: &str) -> Option<Self> {
         let (kind, id) = payload.split_once(':')?;
         let id = Uuid::parse_str(id).ok()?;
@@ -337,32 +331,93 @@ pub fn default_preset() -> AgentPreset {
 }
 
 const FALLBACK_POLL_INTERVAL: Duration = Duration::from_secs(5);
+const CONTENTION_BASE_BACKOFF: Duration = Duration::from_millis(250);
+const CONTENTION_MAX_BACKOFF: Duration = Duration::from_secs(1);
+const CONTENTION_STALE_TTL: Duration = Duration::from_secs(60);
 
-async fn connect_job_events_listener(db: &sqlx::PgPool) -> Option<PgListener> {
-    let mut listener = match PgListener::connect_with(db).await {
-        Ok(listener) => listener,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WorkerOutcome {
+    Completed(Uuid),
+    Contended(Uuid),
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ContentionEntry {
+    retry_at: tokio::time::Instant,
+    attempts: u32,
+}
+
+#[derive(Default)]
+struct ContentionTracker {
+    entries: HashMap<Uuid, ContentionEntry>,
+}
+
+impl ContentionTracker {
+    fn record_contended(&mut self, job_id: Uuid, now: tokio::time::Instant) -> Duration {
+        let attempts = self
+            .entries
+            .get(&job_id)
+            .map_or(1, |entry| entry.attempts.saturating_add(1));
+        let shift = attempts.saturating_sub(1).min(4);
+        let delay = CONTENTION_BASE_BACKOFF
+            .saturating_mul(1u32 << shift)
+            .min(CONTENTION_MAX_BACKOFF);
+        self.entries.insert(
+            job_id,
+            ContentionEntry {
+                retry_at: now + delay,
+                attempts,
+            },
+        );
+        delay
+    }
+
+    fn clear(&mut self, job_id: Uuid) {
+        self.entries.remove(&job_id);
+    }
+
+    fn excluded_ids(&mut self, now: tokio::time::Instant) -> Vec<Uuid> {
+        self.entries
+            .retain(|_, entry| entry.retry_at + CONTENTION_STALE_TTL > now);
+        self.entries
+            .iter()
+            .filter_map(|(&id, entry)| (entry.retry_at > now).then_some(id))
+            .collect()
+    }
+
+    fn next_wakeup(&self, now: tokio::time::Instant) -> Option<tokio::time::Instant> {
+        self.entries
+            .values()
+            .filter(|entry| entry.retry_at > now)
+            .map(|entry| entry.retry_at)
+            .min()
+    }
+}
+
+async fn connect_job_events_listener(db: &sqlx::PgPool) -> Option<DedicatedPgListener> {
+    match DedicatedPgListener::connect(db, jobs::JOB_EVENTS_CHANNEL).await {
+        Ok(listener) => Some(listener),
         Err(err) => {
             tracing::warn!(
                 channel = jobs::JOB_EVENTS_CHANNEL,
                 error = %err,
                 "failed to connect job events PG listener; falling back to periodic poll"
             );
-            return None;
+            None
         }
-    };
-    if let Err(err) = listener.listen(jobs::JOB_EVENTS_CHANNEL).await {
-        tracing::warn!(
-            channel = jobs::JOB_EVENTS_CHANNEL,
-            error = %err,
-            "failed to listen on job events PG channel; falling back to periodic poll"
-        );
-        return None;
     }
-    Some(listener)
+}
+
+fn emit_resync(app: &App) {
+    app.wake_jobs.notify_one();
+    app.notify_job_event(JobEvent::Resync);
 }
 
 pub async fn listen_job_events(app: App) {
     let mut listener = connect_job_events_listener(&app.db).await;
+    if listener.is_some() {
+        emit_resync(&app);
+    }
     let mut reconnect = tokio::time::interval(FALLBACK_POLL_INTERVAL);
     reconnect.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     reconnect.tick().await;
@@ -375,35 +430,34 @@ pub async fn listen_job_events(app: App) {
                     Ok(Some(note)) => {
                         if let Some(event) = JobEvent::parse_pg_payload(note.payload()) {
                             match event {
-                                JobEvent::CancelRequested(id) => {
-                                    if let Some(token) = app.active.get(&id) {
-                                        token.cancel();
-                                    }
-                                    app.notify_job_event(event);
-                                }
-                                JobEvent::Finished(_) => {
+                                JobEvent::CancelRequested(_) | JobEvent::Finished(_) => {
+                                    // PG NOTIFY is strictly a wake hint; cancellation watchers
+                                    // verify cancel_requested_at on the tenant-scoped DB row.
                                     app.notify_job_event(event);
                                 }
                                 JobEvent::Updated(_) => {
                                     app.notify_job_event(event);
                                     app.wake_jobs.notify_one();
                                 }
+                                JobEvent::Resync => {}
                             }
                         }
                     }
                     Ok(None) => {
                         tracing::info!(
                             channel = jobs::JOB_EVENTS_CHANNEL,
-                            "job events PG listener reconnected; waking dispatcher"
+                            "job events PG listener reconnected; emitting resync"
                         );
-                        app.wake_jobs.notify_one();
+                        emit_resync(&app);
                     }
                     Err(err) => {
                         tracing::warn!(
                             error = %err,
                             "job events PG listener disconnected; will reconnect on fallback tick"
                         );
-                        listener = None;
+                        if let Some(dead) = listener.take() {
+                            dead.close().await;
+                        }
                     }
                 }
             }
@@ -413,32 +467,65 @@ pub async fn listen_job_events(app: App) {
                 () = app.stop.cancelled() => break,
                 _ = reconnect.tick() => {
                     listener = connect_job_events_listener(&app.db).await;
+                    if listener.is_some() {
+                        emit_resync(&app);
+                    }
                 }
             }
         }
     }
+    if let Some(active_listener) = listener {
+        active_listener.close().await;
+    }
 }
 
 pub async fn dispatch(app: App) {
-    let mut workers = JoinSet::new();
+    let mut workers: JoinSet<WorkerOutcome> = JoinSet::new();
+    let mut contended = ContentionTracker::default();
     let mut interval = tokio::time::interval(FALLBACK_POLL_INTERVAL);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
+        let next_retry = contended.next_wakeup(tokio::time::Instant::now());
         tokio::select! {
             biased;
             () = app.stop.cancelled() => break,
             Some(result) = workers.join_next(), if !workers.is_empty() => {
-                if result.is_err() { tracing::error!("job worker stopped unexpectedly"); }
-                schedule(&app, &mut workers).await;
+                match result {
+                    Ok(WorkerOutcome::Completed(job_id)) => {
+                        contended.clear(job_id);
+                        schedule(&app, &mut workers, &mut contended).await;
+                    }
+                    Ok(WorkerOutcome::Contended(job_id)) => {
+                        contended.record_contended(job_id, tokio::time::Instant::now());
+                        schedule(&app, &mut workers, &mut contended).await;
+                    }
+                    Err(_) => {
+                        tracing::error!("job worker stopped unexpectedly");
+                        schedule(&app, &mut workers, &mut contended).await;
+                    }
+                }
             },
-            _ = interval.tick() => schedule(&app, &mut workers).await,
-            () = app.wake_jobs.notified() => schedule(&app, &mut workers).await,
+            _ = async {
+                if let Some(deadline) = next_retry {
+                    tokio::time::sleep_until(deadline).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            }, if next_retry.is_some() => {
+                schedule(&app, &mut workers, &mut contended).await;
+            }
+            _ = interval.tick() => schedule(&app, &mut workers, &mut contended).await,
+            () = app.wake_jobs.notified() => schedule(&app, &mut workers, &mut contended).await,
         }
     }
     while workers.join_next().await.is_some() {}
 }
 
-async fn schedule(app: &App, workers: &mut JoinSet<()>) {
+async fn schedule(
+    app: &App,
+    workers: &mut JoinSet<WorkerOutcome>,
+    contended: &mut ContentionTracker,
+) {
     let slots = app
         .cfg
         .server
@@ -448,9 +535,14 @@ async fn schedule(app: &App, workers: &mut JoinSet<()>) {
     if slots == 0 || app.stop.is_cancelled() {
         return;
     }
-    let active: Vec<Uuid> = app.active.iter().map(|entry| *entry.key()).collect();
+    let mut excluded: Vec<Uuid> = app.active.iter().map(|entry| *entry.key()).collect();
+    for id in contended.excluded_ids(tokio::time::Instant::now()) {
+        if !excluded.contains(&id) {
+            excluded.push(id);
+        }
+    }
     let jobs =
-        jobs::dispatch_candidates(&app.db, &app.cfg.server.node_id, &active, slots as i64).await;
+        jobs::dispatch_candidates(&app.db, &app.cfg.server.node_id, &excluded, slots as i64).await;
     let Ok(jobs) = jobs else {
         tracing::warn!("could not read job queue");
         return;
@@ -468,10 +560,14 @@ async fn schedule(app: &App, workers: &mut JoinSet<()>) {
         workers.spawn(async move {
             let id = job.id;
             let _active = ActiveJob { app: &app, id };
-            if process(&app, job, &cancel).await.is_err() {
-                tracing::warn!(job_id=%id, "job worker failed");
-                if let Some(updates) = app.streams.get(&id) {
-                    let _ = updates.send(StreamUpdate::Failed);
+            match process(&app, job, &cancel).await {
+                Ok(outcome) => outcome,
+                Err(_) => {
+                    tracing::warn!(job_id=%id, "job worker failed");
+                    if let Some(updates) = app.streams.get(&id) {
+                        let _ = updates.send(StreamUpdate::Failed);
+                    }
+                    WorkerOutcome::Completed(id)
                 }
             }
         });
@@ -547,8 +643,16 @@ pub(crate) async fn watch_cancel_signal<F, Fut>(
             () = cancel.cancelled() => break,
             event = events.recv() => match event {
                 Ok(JobEvent::CancelRequested(event_id)) if event_id == job_id => {
-                    cancel.cancel();
-                    break;
+                    if check_db_cancelled().await {
+                        cancel.cancel();
+                        break;
+                    }
+                }
+                Ok(JobEvent::Resync) => {
+                    if check_db_cancelled().await {
+                        cancel.cancel();
+                        break;
+                    }
                 }
                 Ok(_) => {}
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
@@ -569,9 +673,13 @@ pub(crate) async fn watch_cancel_signal<F, Fut>(
     }
 }
 
-async fn process(app: &App, job: jobs::QueueEntry, cancel: &CancellationToken) -> ServerResult<()> {
+async fn process(
+    app: &App,
+    job: jobs::QueueEntry,
+    cancel: &CancellationToken,
+) -> ServerResult<WorkerOutcome> {
     if cancel.is_cancelled() {
-        return Ok(());
+        return Ok(WorkerOutcome::Completed(job.id));
     }
     let id = JobId(job.id);
     let node = &app.cfg.server.node_id;
@@ -587,7 +695,8 @@ async fn process(app: &App, job: jobs::QueueEntry, cancel: &CancellationToken) -
     .await
     {
         Ok(value) => value,
-        Err(DbError::LeaseLost | DbError::LeaseConflict) => return Ok(()),
+        Err(DbError::LeaseConflict) => return Ok(WorkerOutcome::Contended(job.id)),
+        Err(DbError::LeaseLost) => return Ok(WorkerOutcome::Completed(job.id)),
         Err(DbError::DeadlineExceeded) => {
             let finalized = lease::finalize_job_terminal_no_attempt(
                 &app.db,
@@ -684,7 +793,7 @@ async fn process(app: &App, job: jobs::QueueEntry, cancel: &CancellationToken) -
     {
         tracing::warn!(job_id=%id, error=%cleanup_err, "post-job artifact cleanup deferred");
     }
-    Ok(())
+    Ok(WorkerOutcome::Completed(job.id))
 }
 
 async fn execute(
@@ -1418,7 +1527,7 @@ pub fn schema_format(request: &ChatRequest) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -1442,42 +1551,119 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn watch_cancel_signal_wakes_immediately_on_broadcast_without_5s_poll() -> TestResult {
+    async fn watch_cancel_signal_verifies_db_before_cancelling_and_handles_resync() -> TestResult {
         let (tx, rx) = tokio::sync::broadcast::channel(16);
         let target_id = Uuid::new_v4();
         let other_id = Uuid::new_v4();
         let cancel = CancellationToken::new();
+        let cancelled_in_db = Arc::new(AtomicBool::new(false));
         let checks = Arc::new(AtomicUsize::new(0));
 
         let watcher = tokio::spawn({
             let cancel = cancel.clone();
+            let cancelled_in_db = cancelled_in_db.clone();
             let checks = checks.clone();
             async move {
                 watch_cancel_signal(target_id, &cancel, rx, Duration::from_secs(5), || {
+                    let cancelled_in_db = cancelled_in_db.clone();
                     let checks = checks.clone();
                     async move {
                         checks.fetch_add(1, Ordering::SeqCst);
-                        false
+                        cancelled_in_db.load(Ordering::SeqCst)
                     }
                 })
                 .await;
             }
         });
 
-        // Give the watcher a brief moment to complete its initial check and enter select!
+        // Initial check runs on entry.
         tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(checks.load(Ordering::SeqCst), 1);
+
+        // Spoofed CancelRequested without cancel_requested_at in DB must NOT cancel the token.
         let _ = tx.send(JobEvent::CancelRequested(other_id));
         let _ = tx.send(JobEvent::Updated(target_id));
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        let _ = tx.send(JobEvent::CancelRequested(target_id));
+        tokio::time::sleep(Duration::from_millis(30)).await;
         assert!(!cancel.is_cancelled());
+        assert_eq!(checks.load(Ordering::SeqCst), 2);
 
+        // Once DB row has cancel_requested_at set, CancelRequested cancels immediately.
         let started = tokio::time::Instant::now();
+        cancelled_in_db.store(true, Ordering::SeqCst);
         let _ = tx.send(JobEvent::CancelRequested(target_id));
         tokio::time::timeout(Duration::from_millis(500), watcher).await??;
 
         assert!(cancel.is_cancelled());
         assert!(started.elapsed() < Duration::from_secs(1));
-        assert_eq!(checks.load(Ordering::SeqCst), 1);
+        assert_eq!(checks.load(Ordering::SeqCst), 3);
+
+        // Resync also triggers immediate DB verification and cancellation.
+        let (tx2, rx2) = tokio::sync::broadcast::channel(16);
+        let cancel2 = CancellationToken::new();
+        let db2 = Arc::new(AtomicBool::new(false));
+        let watcher2 = tokio::spawn({
+            let cancel2 = cancel2.clone();
+            let db2 = db2.clone();
+            async move {
+                watch_cancel_signal(target_id, &cancel2, rx2, Duration::from_secs(5), || {
+                    let db2 = db2.clone();
+                    async move { db2.load(Ordering::SeqCst) }
+                })
+                .await;
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        db2.store(true, Ordering::SeqCst);
+        let _ = tx2.send(JobEvent::Resync);
+        tokio::time::timeout(Duration::from_millis(500), watcher2).await??;
+        assert!(cancel2.is_cancelled());
         Ok(())
+    }
+
+    #[test]
+    fn contention_tracker_applies_bounded_per_job_backoff_and_clears_on_complete() {
+        let mut tracker = ContentionTracker::default();
+        let job_a = Uuid::new_v4();
+        let job_b = Uuid::new_v4();
+        let t0 = tokio::time::Instant::now();
+
+        assert_eq!(
+            tracker.record_contended(job_a, t0),
+            Duration::from_millis(250)
+        );
+        assert_eq!(tracker.excluded_ids(t0), vec![job_a]);
+        assert_eq!(
+            tracker.next_wakeup(t0),
+            Some(t0 + Duration::from_millis(250))
+        );
+
+        // After 250ms expires, job_a is eligible again while job_b is not excluded.
+        let t1 = t0 + Duration::from_millis(250);
+        assert!(tracker.excluded_ids(t1).is_empty());
+        assert_eq!(tracker.next_wakeup(t1), None);
+
+        // Repeated contention backs off 500ms -> 1000ms -> capped at 1000ms.
+        assert_eq!(
+            tracker.record_contended(job_a, t1),
+            Duration::from_millis(500)
+        );
+        let t2 = t1 + Duration::from_millis(500);
+        assert_eq!(
+            tracker.record_contended(job_a, t2),
+            Duration::from_millis(1000)
+        );
+        let t3 = t2 + Duration::from_millis(1000);
+        assert_eq!(
+            tracker.record_contended(job_a, t3),
+            Duration::from_millis(1000)
+        );
+        assert!(tracker.excluded_ids(t3).contains(&job_a));
+        assert!(!tracker.excluded_ids(t3).contains(&job_b));
+
+        // Completing job_a clears its contention state immediately.
+        tracker.clear(job_a);
+        assert!(tracker.excluded_ids(t3).is_empty());
+        assert_eq!(tracker.next_wakeup(t3), None);
     }
 }

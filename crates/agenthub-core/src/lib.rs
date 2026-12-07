@@ -9,6 +9,7 @@ pub mod models;
 pub mod pamws;
 pub mod preset_compiler;
 pub mod preset_loader;
+pub mod ssrf;
 pub mod trace;
 pub mod validation;
 

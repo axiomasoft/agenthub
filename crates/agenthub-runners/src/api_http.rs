@@ -2,15 +2,25 @@
 use agenthub_core::{
     config::HttpPricing,
     models::{CatalogTarget, ProviderKind, ReasoningEffort, SchemaMode},
+    ssrf::is_private_ip,
 };
 use agenthub_db::api_accounts::{ApiConnection, parse_origin};
 use embacle::types::{
     ChatRequest, ChatResponse, MessageRole, ResponseFormat, RunnerError, TokenUsage,
 };
-use reqwest::{Client, Request, StatusCode, header};
+use reqwest::{
+    Client, Request, StatusCode,
+    dns::{Addrs, Name, Resolve, Resolving},
+    header,
+};
 use rust_decimal::{Decimal, RoundingStrategy};
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::{
+    fmt,
+    net::{IpAddr, SocketAddr},
+    sync::Arc,
+    time::Duration,
+};
 
 pub(crate) struct ApiHttp {
     pub request: Request,
@@ -24,17 +34,85 @@ pub(crate) enum CallOutcome {
     Unknown,
 }
 
-pub(crate) fn client() -> Result<Client, RunnerError> {
+#[derive(Debug)]
+struct BlockedCleartextOrigin;
+
+impl fmt::Display for BlockedCleartextOrigin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("cleartext HTTP API origin resolved to a non-private IP")
+    }
+}
+
+impl std::error::Error for BlockedCleartextOrigin {}
+
+fn validate_private_addrs(addrs: &[SocketAddr]) -> Result<(), BlockedCleartextOrigin> {
+    if addrs.is_empty() || !addrs.iter().all(|addr| is_private_ip(addr.ip())) {
+        return Err(BlockedCleartextOrigin);
+    }
+    Ok(())
+}
+
+struct PrivateOnlyDnsResolver;
+
+impl Resolve for PrivateOnlyDnsResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let host = name.as_str().to_owned();
+        Box::pin(async move {
+            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
+                .await
+                .map_err(|err| Box::new(err) as Box<dyn std::error::Error + Send + Sync>)?
+                .collect();
+            validate_private_addrs(&addrs)
+                .map_err(|err| Box::new(err) as Box<dyn std::error::Error + Send + Sync>)?;
+            Ok(Box::new(addrs.into_iter()) as Addrs)
+        })
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct ApiClients {
+    pub https: Client,
+    pub http_private: Client,
+}
+
+impl ApiClients {
+    fn for_scheme(&self, scheme: &str) -> &Client {
+        if scheme == "http" {
+            &self.http_private
+        } else {
+            &self.https
+        }
+    }
+}
+
+fn build_http_private_client<R: Resolve + 'static>(
+    resolver: Arc<R>,
+) -> Result<Client, RunnerError> {
     Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
         .no_proxy()
+        .dns_resolver(resolver)
         .build()
-        .map_err(|_| RunnerError::config("API transport could not initialize"))
+        .map_err(|_| RunnerError::config("API HTTP transport could not initialize"))
+}
+
+pub(crate) fn client() -> Result<ApiClients, RunnerError> {
+    let https = Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .no_proxy()
+        .build()
+        .map_err(|_| RunnerError::config("API transport could not initialize"))?;
+    let http_private = build_http_private_client(Arc::new(PrivateOnlyDnsResolver))?;
+    Ok(ApiClients {
+        https,
+        http_private,
+    })
 }
 
 pub(crate) fn prepare(
-    client: &Client,
+    clients: &ApiClients,
     conn: &ApiConnection,
     target: &CatalogTarget,
     price: &HttpPricing,
@@ -84,6 +162,17 @@ pub(crate) fn prepare(
         .map_err(|_| RunnerError::auth_failure("API credential unavailable"))?;
     let mut origin =
         parse_origin(&conn.origin).map_err(|_| RunnerError::config("Invalid API origin"))?;
+    if origin.scheme() == "http"
+        && let Some(ip) = origin.host_str().and_then(|host| {
+            host.trim_start_matches('[')
+                .trim_end_matches(']')
+                .parse::<IpAddr>()
+                .ok()
+        })
+        && !is_private_ip(ip)
+    {
+        return Err(RunnerError::config("Invalid cleartext HTTP API origin"));
+    }
     let gemini = target.provider == ProviderKind::Gemini;
     let has_version =
         origin
@@ -137,7 +226,8 @@ pub(crate) fn prepare(
     }
     .map_err(|_| RunnerError::auth_failure("Invalid API credential"))?;
     auth.set_sensitive(true);
-    let request = client
+    let request = clients
+        .for_scheme(origin.scheme())
         .post(origin)
         .header(header::CONTENT_TYPE, "application/json")
         .header(
@@ -203,14 +293,34 @@ fn openai_request(
     body
 }
 
+fn is_blocked_error(err: &reqwest::Error) -> bool {
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(source) = current {
+        if source.is::<BlockedCleartextOrigin>() {
+            return true;
+        }
+        current = source.source();
+    }
+    false
+}
+
 pub(crate) async fn send(
-    client: &Client,
+    clients: &ApiClients,
     request: Request,
     target: &CatalogTarget,
     has_prompt: bool,
 ) -> CallOutcome {
-    let Ok(mut response) = client.execute(request).await else {
-        return CallOutcome::Unknown;
+    let client = clients.for_scheme(request.url().scheme());
+    let mut response = match client.execute(request).await {
+        Ok(response) => response,
+        Err(err) => {
+            if is_blocked_error(&err) {
+                return CallOutcome::Rejected(RunnerError::config(
+                    "Cleartext HTTP API origin resolved to a non-private IP",
+                ));
+            }
+            return CallOutcome::Unknown;
+        }
     };
     match response.status() {
         StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
@@ -416,5 +526,143 @@ mod tests {
             "gemini-2.5-pro",
             "gemini-2.5-flash"
         ));
+    }
+
+    struct StaticPrivateCheckedResolver(SocketAddr);
+
+    impl Resolve for StaticPrivateCheckedResolver {
+        fn resolve(&self, _name: Name) -> Resolving {
+            let addr = self.0;
+            Box::pin(async move {
+                let addrs = vec![addr];
+                validate_private_addrs(&addrs)
+                    .map_err(|err| Box::new(err) as Box<dyn std::error::Error + Send + Sync>)?;
+                Ok(Box::new(addrs.into_iter()) as Addrs)
+            })
+        }
+    }
+
+    #[test]
+    fn cleartext_http_api_dns_policy_allows_only_private_and_loopback_ips()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        for allowed in [
+            "127.0.0.1:8000",
+            "[::1]:8000",
+            "172.18.0.5:8000",
+            "10.0.0.5:8000",
+            "192.168.1.5:8000",
+        ] {
+            let addr: SocketAddr = allowed.parse()?;
+            assert!(
+                validate_private_addrs(&[addr]).is_ok(),
+                "expected allowed: {allowed}"
+            );
+        }
+        for rejected in [
+            "93.184.216.34:8000",
+            "169.254.169.254:8000",
+            "100.100.100.200:8000",
+            "[fd00:ec2::254]:8000",
+            "[fe80::1]:8000",
+        ] {
+            let addr: SocketAddr = rejected.parse()?;
+            assert!(
+                validate_private_addrs(&[addr]).is_err(),
+                "expected rejected: {rejected}"
+            );
+        }
+        let mixed = vec![
+            "172.18.0.5:8000".parse::<SocketAddr>()?,
+            "93.184.216.34:8000".parse::<SocketAddr>()?,
+        ];
+        assert!(validate_private_addrs(&mixed).is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cleartext_single_label_http_origin_blocks_public_ip_and_allows_loopback()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        use agenthub_core::models::ModelCapabilities;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let target = CatalogTarget {
+            account_id: agenthub_core::AccountId::new_v4(),
+            kind: "api".into(),
+            provider: ProviderKind::OpenAiCompatible,
+            label: "vllm".into(),
+            model_id: "qwen2.5".into(),
+            display_name: "Qwen 2.5".into(),
+            allowed_efforts: Vec::new(),
+            default_effort: None,
+            capabilities: ModelCapabilities {
+                schema_mode: SchemaMode::PostValidate,
+                max_native_schema_bytes: None,
+                fallback_schema_mode: None,
+                normalized_files: false,
+                supports_attachments: false,
+                raw_pdf_vision: false,
+                enforces_output_token_cap: false,
+            },
+            pricing: None,
+            quota_group: "default".into(),
+            billing_mode: "metered_api".into(),
+            availability: "available".into(),
+            cooldown_until: None,
+        };
+
+        // 1. Single-label http://vllm:8000 resolving to a public IP must be rejected before connect.
+        let public_client = build_http_private_client(Arc::new(StaticPrivateCheckedResolver(
+            "93.184.216.34:8000".parse()?,
+        )))?;
+        let clients = ApiClients {
+            https: public_client.clone(),
+            http_private: public_client,
+        };
+        let req = clients
+            .http_private
+            .post("http://vllm:8000/v1/chat/completions")
+            .body("{}")
+            .build()?;
+        match send(&clients, req, &target, true).await {
+            CallOutcome::Rejected(err) => assert_eq!(err.kind, embacle::types::ErrorKind::Config),
+            CallOutcome::Response(_) => return Err("public IP should not succeed".into()),
+            CallOutcome::Unknown => {
+                return Err("blocked DNS should return Rejected, not Unknown".into());
+            }
+        }
+
+        // 2. Real loopback connection via http://localhost:<port> using production client() succeeds.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let body = r#"{"model":"qwen2.5","choices":[{"message":{"content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":2,"total_tokens":7}}"#;
+        let server = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let prod_clients = client()?;
+        let ok_req = prod_clients
+            .http_private
+            .post(format!("http://localhost:{port}/v1/chat/completions"))
+            .body("{}")
+            .build()?;
+        match send(&prod_clients, ok_req, &target, true).await {
+            CallOutcome::Response(resp) => assert_eq!(resp.content, "ok"),
+            CallOutcome::Rejected(err) => {
+                return Err(format!("loopback should be allowed: {}", err.message).into());
+            }
+            CallOutcome::Unknown => return Err("loopback request returned Unknown".into()),
+        }
+        let _ = server.await;
+        Ok(())
     }
 }

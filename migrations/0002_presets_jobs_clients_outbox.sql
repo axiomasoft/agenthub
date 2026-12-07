@@ -177,11 +177,11 @@ ALTER TABLE attempt_usage_log
     ADD CONSTRAINT fk_attempt_usage_attempt_job
     FOREIGN KEY (attempt_id, job_id) REFERENCES execution_attempts(id, job_id) ON DELETE RESTRICT;
 
--- 11. Зарегистрированные HTTPS webhook-эндпоинты на tenant (секрет генерируется сервером!)
+-- 11. Зарегистрированные webhook-эндпоинты на tenant (секрет генерируется сервером; HTTP разрешён только для Docker/private режима на уровне приложения)
 CREATE TABLE webhook_endpoints (
     id                  UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     tenant_id           UUID NOT NULL,
-    url                 TEXT NOT NULL CHECK (url LIKE 'https://%'),
+    url                 TEXT NOT NULL CHECK (url LIKE 'https://%' OR url LIKE 'http://%'),
     signing_secret_ref  TEXT NOT NULL,
     enabled             BOOLEAN NOT NULL DEFAULT true,
     created_at          TIMESTAMPTZ NOT NULL DEFAULT now(),

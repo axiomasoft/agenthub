@@ -425,34 +425,42 @@ pub async fn reclaim_expired_slots(pool: &PgPool) -> Result<(), DbError> {
 mod tests {
     use super::*;
 
-    fn matches_docker_http_regex(origin: &str) -> bool {
-        // Exact equivalent of PostgreSQL CHECK regex: ^http://[a-zA-Z0-9_-]+(:[0-9]+)?(/.*)?$
+    fn matches_sql_origin_check(origin: &str) -> bool {
+        if origin.starts_with("https://") {
+            return true;
+        }
+        // Exact equivalent of PostgreSQL CHECK regex:
+        // ^http://(127\.0\.0\.1|localhost|\[::1\]|[a-zA-Z0-9_-]+)(:[0-9]+)?(/.*)?$
         let Some(rest) = origin.strip_prefix("http://") else {
             return false;
         };
-        let (authority, path_rest) = match rest.find('/') {
-            Some(idx) => (&rest[..idx], Some(&rest[idx..])),
-            None => (rest, None),
+        let authority = match rest.find('/') {
+            Some(idx) => &rest[..idx],
+            None => rest,
         };
-        let _ = path_rest; // (/.*)? allows any characters after the first '/'
-        let (host, port) = match authority.split_once(':') {
-            Some((h, p)) => (h, Some(p)),
-            None => (authority, None),
+        let (host_ok, port) = if let Some(after_v6) = authority.strip_prefix("[::1]") {
+            if after_v6.is_empty() {
+                (true, None)
+            } else if let Some(port) = after_v6.strip_prefix(':') {
+                (true, Some(port))
+            } else {
+                (false, None)
+            }
+        } else {
+            let (host, port) = match authority.split_once(':') {
+                Some((h, p)) => (h, Some(p)),
+                None => (authority, None),
+            };
+            let ok = host == "127.0.0.1"
+                || host == "localhost"
+                || (!host.is_empty()
+                    && host
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'));
+            (ok, port)
         };
-        let host_ok = !host.is_empty()
-            && host
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
         let port_ok = port.is_none_or(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
         host_ok && port_ok
-    }
-
-    fn matches_sql_origin_check(origin: &str) -> bool {
-        origin.starts_with("https://")
-            || origin.starts_with("http://127.0.0.1")
-            || origin.starts_with("http://localhost")
-            || origin.starts_with("http://[::1]")
-            || matches_docker_http_regex(origin)
     }
 
     #[test]
@@ -481,7 +489,11 @@ mod tests {
             "http://example.com",
             "http://example.com:8000/v1",
             "http://api.openai.com/v1",
+            "http://localhost.evil.com",
+            "http://localhost.evil.com:8080/v1",
             "http://127.0.0.1.evil.com",
+            "http://127.0.0.1.evil.com:8080/v1",
+            "http://[::1].evil.com",
             "http://10.0.0.1:8000",
             "http://app@example.com",
             "http://vllm:8000?key=1",
@@ -498,6 +510,11 @@ mod tests {
             "http://example.com",
             "http://example.com:8000/v1",
             "http://api.openai.com",
+            "http://localhost.evil.com",
+            "http://localhost.evil.com:8080/v1",
+            "http://127.0.0.1.evil.com",
+            "http://127.0.0.1.evil.com:8080/v1",
+            "http://[::1].evil.com",
             "http://10.0.0.1:8000",
             "http://app@example.com",
             "ftp://vllm:8000",
@@ -518,7 +535,11 @@ mod tests {
         assert!(sql.contains("CHECK (length(provider) BETWEEN 1 AND 64)"));
         assert!(sql.contains("CHECK (length(status) BETWEEN 1 AND 64)"));
         assert!(sql.contains("CHECK (length(adapter) BETWEEN 1 AND 64)"));
-        assert!(sql.contains("origin LIKE 'http://[::1]%'"));
-        assert!(sql.contains("origin ~ '^http://[a-zA-Z0-9_-]+(:[0-9]+)?(/.*)?$'"));
+        assert!(!sql.contains("origin LIKE 'http://localhost%'"));
+        assert!(!sql.contains("origin LIKE 'http://127.0.0.1%'"));
+        assert!(!sql.contains("origin LIKE 'http://[::1]%'"));
+        assert!(sql.contains(
+            r"origin ~ '^http://(127\.0\.0\.1|localhost|\[::1\]|[a-zA-Z0-9_-]+)(:[0-9]+)?(/.*)?$'"
+        ));
     }
 }

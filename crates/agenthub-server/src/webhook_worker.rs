@@ -1,15 +1,10 @@
-use std::{
-    fmt, io,
-    net::{IpAddr, SocketAddr},
-    path::Path,
-    sync::Arc,
-    time::Duration,
-};
+use std::{fmt, io, net::SocketAddr, path::Path, sync::Arc, time::Duration};
 
 use agenthub_auth::secrets::{RedactedString, resolve_secret_ref};
 use agenthub_core::config::WebhookConfig;
+pub use agenthub_core::ssrf::{ip_allowed, is_metadata_ip, is_private_ip, public_ip};
 use agenthub_db::{
-    DbError,
+    DbError, DedicatedPgListener,
     outbox::{self, Delivery, DeliveryResult, WEBHOOK_OUTBOX_CHANNEL},
 };
 use async_trait::async_trait;
@@ -21,7 +16,7 @@ use reqwest::{
 };
 use serde::Serialize;
 use sha2::Sha256;
-use sqlx::{PgPool, postgres::PgListener};
+use sqlx::PgPool;
 use tokio_util::sync::CancellationToken;
 use url::{Host, Url};
 use uuid::Uuid;
@@ -227,57 +222,6 @@ pub fn validate_url(value: &str, config: &WebhookConfig) -> Result<Url, Delivery
     Ok(url)
 }
 
-pub fn public_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(ip) => {
-            let [a, b, c, _] = ip.octets();
-            !(ip.is_loopback()
-                || ip.is_private()
-                || ip.is_link_local()
-                || ip.is_documentation()
-                || a == 0
-                || a >= 224
-                || (a == 100 && (64..=127).contains(&b))
-                || (a == 192 && b == 0 && c == 0)
-                || (a == 192 && b == 88 && c == 99)
-                || (a == 198 && (b == 18 || b == 19)))
-        }
-        IpAddr::V6(ip) => {
-            let parts = ip.segments();
-            // Accept global unicast only. Exclude special assignments, tunnels and documentation.
-            parts[0] & 0xe000 == 0x2000
-                && !(parts[0] == 0x2001 && (parts[1] < 0x0200 || parts[1] == 0x0db8))
-                && parts[0] != 0x2002
-                && parts[0] != 0x3fff
-        }
-    }
-}
-
-pub fn is_private_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => {
-            let [a, b, _, _] = v4.octets();
-            v4.is_loopback() || v4.is_private() || (a == 100 && (64..=127).contains(&b))
-        }
-        IpAddr::V6(v6) => {
-            if let Some(v4) = v6.to_ipv4_mapped() {
-                return is_private_ip(IpAddr::V4(v4));
-            }
-            v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00
-        }
-    }
-}
-
-fn ip_allowed(ip: IpAddr, allow_private: bool, require_private: bool) -> bool {
-    if require_private {
-        allow_private && is_private_ip(ip)
-    } else if allow_private {
-        public_ip(ip) || is_private_ip(ip)
-    } else {
-        public_ip(ip)
-    }
-}
-
 fn validate_resolved_addrs(
     url: &Url,
     addrs: &[SocketAddr],
@@ -380,27 +324,18 @@ pub struct WebhookOutboxWorker {
     pub transport: Arc<dyn WebhookTransport>,
 }
 
-async fn connect_outbox_listener(db: &PgPool) -> Option<PgListener> {
-    let mut listener = match PgListener::connect_with(db).await {
-        Ok(listener) => listener,
+async fn connect_outbox_listener(db: &PgPool) -> Option<DedicatedPgListener> {
+    match DedicatedPgListener::connect(db, WEBHOOK_OUTBOX_CHANNEL).await {
+        Ok(listener) => Some(listener),
         Err(err) => {
             tracing::warn!(
                 channel = WEBHOOK_OUTBOX_CHANNEL,
                 error = %err,
                 "failed to connect webhook PG listener; falling back to periodic poll"
             );
-            return None;
+            None
         }
-    };
-    if let Err(err) = listener.listen(WEBHOOK_OUTBOX_CHANNEL).await {
-        tracing::warn!(
-            channel = WEBHOOK_OUTBOX_CHANNEL,
-            error = %err,
-            "failed to listen on webhook PG channel; falling back to periodic poll"
-        );
-        return None;
     }
-    Some(listener)
 }
 
 impl WebhookOutboxWorker {
@@ -434,7 +369,9 @@ impl WebhookOutboxWorker {
                                     error = %err,
                                     "webhook PG listener disconnected; will reconnect on fallback tick"
                                 );
-                                listener = None;
+                                if let Some(dead) = listener.take() {
+                                    dead.close().await;
+                                }
                                 self.drain_pending(&stop).await;
                             }
                         }
@@ -453,6 +390,9 @@ impl WebhookOutboxWorker {
                     }
                 }
             }
+        }
+        if let Some(active_listener) = listener {
+            active_listener.close().await;
         }
     }
 
@@ -712,6 +652,52 @@ mod tests {
             Err(DeliveryError::Blocked)
         );
         assert!(validate_resolved_addrs(&public_https, &[public_addr], &strict_cfg).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn private_mode_unconditionally_rejects_cloud_metadata_and_link_local_ips() -> TestResult {
+        let cfg = docker_webhook_config();
+        let internal_http = Url::parse("http://app/api/agenthub/v1/webhook")?;
+        let internal_https = Url::parse("https://app/api/agenthub/v1/webhook")?;
+
+        for blocked_ip in [
+            "100.100.100.200",
+            "::ffff:100.100.100.200",
+            "169.254.169.254",
+            "::ffff:169.254.169.254",
+            "fd00:ec2::254",
+            "fe80::1",
+            "0.0.0.1",
+            "::",
+            "224.0.0.1",
+            "255.255.255.255",
+        ] {
+            let ip: std::net::IpAddr = blocked_ip.parse()?;
+            assert!(
+                is_metadata_ip(ip),
+                "expected metadata/blocked: {blocked_ip}"
+            );
+            assert!(
+                !ip_allowed(ip, true, false),
+                "https private allowed {blocked_ip}"
+            );
+            assert!(
+                !ip_allowed(ip, true, true),
+                "http private allowed {blocked_ip}"
+            );
+            let addr = SocketAddr::new(ip, 80);
+            assert_eq!(
+                validate_resolved_addrs(&internal_http, &[addr], &cfg),
+                Err(DeliveryError::Blocked),
+                "http private validate_resolved_addrs must block {blocked_ip}"
+            );
+            assert_eq!(
+                validate_resolved_addrs(&internal_https, &[addr], &cfg),
+                Err(DeliveryError::Blocked),
+                "https private validate_resolved_addrs must block {blocked_ip}"
+            );
+        }
         Ok(())
     }
 

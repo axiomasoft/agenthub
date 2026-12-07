@@ -196,3 +196,13 @@ pub async fn managed_secret(pool: &PgPool, endpoint: Uuid) -> Result<Option<Stri
             .await?,
     )
 }
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn migration_0002_webhook_endpoints_allows_http_and_https_schemes() {
+        let sql = include_str!("../../../migrations/0002_presets_jobs_clients_outbox.sql");
+        assert!(sql.contains("CHECK (url LIKE 'https://%' OR url LIKE 'http://%')"));
+        assert!(!sql.contains("CHECK (url LIKE 'https://%'),"));
+    }
+}

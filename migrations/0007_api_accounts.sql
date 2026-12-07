@@ -34,10 +34,7 @@ CREATE TABLE api_accounts (
     adapter                     TEXT NOT NULL CHECK (length(adapter) BETWEEN 1 AND 64),
     origin                      TEXT NOT NULL CHECK (
                                     origin LIKE 'https://%'
-                                    OR origin LIKE 'http://127.0.0.1%'
-                                    OR origin LIKE 'http://localhost%'
-                                    OR origin LIKE 'http://[::1]%'
-                                    OR origin ~ '^http://[a-zA-Z0-9_-]+(:[0-9]+)?(/.*)?$'
+                                    OR origin ~ '^http://(127\.0\.0\.1|localhost|\[::1\]|[a-zA-Z0-9_-]+)(:[0-9]+)?(/.*)?$'
                                 ),
     secret_ref                  TEXT NOT NULL CHECK (secret_ref LIKE 'env:%' OR secret_ref LIKE 'file:%'),
     max_concurrency             INT NOT NULL DEFAULT 8 CHECK (max_concurrency BETWEEN 1 AND 256),

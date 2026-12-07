@@ -130,6 +130,7 @@ pub async fn find_by_idempotency(app: &App, tenant: TenantId, key: &str) -> Resu
 }
 
 const WAIT_FALLBACK_POLL_INTERVAL: Duration = Duration::from_secs(5);
+const FINAL_WAIT_CHECK_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn wait_for_job_finish<T, E, F, Fut>(
@@ -154,47 +155,66 @@ where
     let remaining = (deadline_at(&first) - Utc::now())
         .to_std()
         .unwrap_or_default();
-    let poll = async {
-        let mut fallback = tokio::time::interval(fallback_interval);
-        fallback.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        fallback.tick().await;
-        let mut channel_open = true;
-        loop {
-            let should_check = if channel_open {
-                tokio::select! {
-                    biased;
-                    event = events.recv() => match event {
-                        Ok(ev) => ev.job_id() == job_id
-                            && matches!(ev, crate::execution::JobEvent::Finished(_)),
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => true,
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                            channel_open = false;
-                            false
-                        }
-                    },
-                    _ = fallback.tick() => true,
+    let timed_out = {
+        let poll = async {
+            let mut fallback = tokio::time::interval(fallback_interval);
+            fallback.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            fallback.tick().await;
+            let mut channel_open = true;
+            loop {
+                let should_check = if channel_open {
+                    tokio::select! {
+                        biased;
+                        event = events.recv() => match event {
+                            Ok(ev) => matches!(
+                                ev,
+                                crate::execution::JobEvent::Finished(id) if id == job_id
+                            ) || matches!(ev, crate::execution::JobEvent::Resync),
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => true,
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                                channel_open = false;
+                                false
+                            }
+                        },
+                        _ = fallback.tick() => true,
+                    }
+                } else {
+                    fallback.tick().await;
+                    true
+                };
+                if !should_check {
+                    continue;
                 }
-            } else {
-                fallback.tick().await;
-                true
-            };
-            if !should_check {
-                continue;
+                let job = fetch().await?;
+                if is_finished(&job) {
+                    return Ok(job);
+                }
             }
-            let job = fetch().await?;
-            if is_finished(&job) {
-                return Ok(job);
-            }
+        };
+        tokio::select! {
+            biased;
+            () = stop.cancelled() => return Err(on_shutdown()),
+            result = tokio::time::timeout(remaining, poll) => match result {
+                Ok(job) => return job,
+                Err(_) => true,
+            },
         }
     };
-    tokio::select! {
-        biased;
-        () = stop.cancelled() => Err(on_shutdown()),
-        result = tokio::time::timeout(remaining, poll) => match result {
-            Ok(job) => job,
-            Err(_) => Err(on_timeout()),
-        },
+    if timed_out {
+        tokio::select! {
+            biased;
+            () = stop.cancelled() => return Err(on_shutdown()),
+            final_check = tokio::time::timeout(FINAL_WAIT_CHECK_TIMEOUT, fetch()) => {
+                if let Ok(job_result) = final_check {
+                    let job = job_result?;
+                    if is_finished(&job) {
+                        return Ok(job);
+                    }
+                }
+            }
+        }
     }
+    Err(on_timeout())
 }
 
 pub async fn wait(app: &App, tenant: TenantId, id: JobId) -> Result<Job> {
@@ -866,6 +886,134 @@ mod tests {
         assert!(result.is_ok_and(|job| job.finished));
         assert!(started.elapsed() < Duration::from_secs(1));
         assert_eq!(fetches.load(Ordering::SeqCst), 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn wait_for_job_finish_checks_db_once_on_deadline_when_no_notification_arrived()
+    -> TestResult {
+        let (_tx, rx) = tokio::sync::broadcast::channel(16);
+        let stop = CancellationToken::new();
+        let target_id = Uuid::new_v4();
+        let finished = Arc::new(AtomicBool::new(false));
+        let fetches = Arc::new(AtomicUsize::new(0));
+        // Deadline is well under the 5s fallback poll interval.
+        let deadline = Utc::now() + chrono::TimeDelta::milliseconds(100);
+
+        let flipper = tokio::spawn({
+            let finished = finished.clone();
+            async move {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                finished.store(true, Ordering::SeqCst);
+            }
+        });
+
+        let result = wait_for_job_finish(
+            target_id,
+            &stop,
+            rx,
+            Duration::from_secs(5),
+            || {
+                let finished = finished.clone();
+                let fetches = fetches.clone();
+                async move {
+                    fetches.fetch_add(1, Ordering::SeqCst);
+                    Ok::<_, &'static str>(FakeJob {
+                        finished: finished.load(Ordering::SeqCst),
+                        deadline_at: deadline,
+                    })
+                }
+            },
+            |job| job.finished,
+            |job| job.deadline_at,
+            || "shutdown",
+            || "timeout",
+        )
+        .await;
+
+        flipper.await?;
+        assert!(result.is_ok_and(|job| job.finished));
+        assert_eq!(fetches.load(Ordering::SeqCst), 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn wait_for_job_finish_returns_timeout_when_final_check_still_unfinished() -> TestResult {
+        let (_tx, rx) = tokio::sync::broadcast::channel(16);
+        let stop = CancellationToken::new();
+        let target_id = Uuid::new_v4();
+        let fetches = Arc::new(AtomicUsize::new(0));
+        let deadline = Utc::now() + chrono::TimeDelta::milliseconds(40);
+
+        let result = wait_for_job_finish(
+            target_id,
+            &stop,
+            rx,
+            Duration::from_secs(5),
+            || {
+                let fetches = fetches.clone();
+                async move {
+                    fetches.fetch_add(1, Ordering::SeqCst);
+                    Ok::<_, &'static str>(FakeJob {
+                        finished: false,
+                        deadline_at: deadline,
+                    })
+                }
+            },
+            |job| job.finished,
+            |job| job.deadline_at,
+            || "shutdown",
+            || "timeout",
+        )
+        .await;
+
+        assert!(matches!(result, Err("timeout")));
+        assert_eq!(fetches.load(Ordering::SeqCst), 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn wait_for_job_finish_wakes_immediately_on_resync_event() -> TestResult {
+        let (tx, rx) = tokio::sync::broadcast::channel(16);
+        let stop = CancellationToken::new();
+        let target_id = Uuid::new_v4();
+        let finished = Arc::new(AtomicBool::new(false));
+        let deadline = Utc::now() + chrono::TimeDelta::seconds(30);
+
+        let waiter = tokio::spawn({
+            let stop = stop.clone();
+            let finished = finished.clone();
+            async move {
+                wait_for_job_finish(
+                    target_id,
+                    &stop,
+                    rx,
+                    Duration::from_secs(5),
+                    || {
+                        let finished = finished.clone();
+                        async move {
+                            Ok::<_, &'static str>(FakeJob {
+                                finished: finished.load(Ordering::SeqCst),
+                                deadline_at: deadline,
+                            })
+                        }
+                    },
+                    |job| job.finished,
+                    |job| job.deadline_at,
+                    || "shutdown",
+                    || "timeout",
+                )
+                .await
+            }
+        });
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        finished.store(true, Ordering::SeqCst);
+        let started = tokio::time::Instant::now();
+        let _ = tx.send(JobEvent::Resync);
+        let result = tokio::time::timeout(Duration::from_millis(500), waiter).await??;
+        assert!(result.is_ok_and(|job| job.finished));
+        assert!(started.elapsed() < Duration::from_secs(1));
         Ok(())
     }
 }

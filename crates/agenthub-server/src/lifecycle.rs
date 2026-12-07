@@ -820,6 +820,18 @@ pub async fn run(
     shutdown: impl Future<Output = ()>,
     mut leader: PgConnection,
 ) -> ServerResult<()> {
+    run_with_lock_monitor(app, listener, shutdown, maintain_node_lock(&mut leader)).await
+}
+
+async fn run_with_lock_monitor(
+    app: App,
+    listener: TcpListener,
+    shutdown: impl Future<Output = ()>,
+    leader_lost: impl Future<Output = ()>,
+) -> ServerResult<()> {
+    // Construct fallible runtime transports BEFORE spawning any background or HTTP tasks
+    // so startup errors (e.g., invalid custom_ca_bundle_path) never leak detached tasks.
+    let webhook_transport = Arc::new(HttpsTransport::new(app.cfg.webhooks.clone())?);
     let http_stop = CancellationToken::new();
     let server_stop = http_stop.clone();
     let router = routes::router(app.clone());
@@ -837,14 +849,14 @@ pub async fn run(
     let worker = WebhookOutboxWorker {
         db: app.db.clone(),
         config: app.cfg.webhooks.clone(),
-        transport: Arc::new(HttpsTransport::new(app.cfg.webhooks.clone())?),
+        transport: webhook_transport,
     };
     let webhooks = tokio::spawn(worker.run(app.stop.clone()));
     let mut http_finished = false;
     let mut failure = None;
     tokio::select! {
         () = shutdown => {},
-        () = maintain_node_lock(&mut leader) => { failure = Some("database node lock connection lost".into()); },
+        () = leader_lost => { failure = Some("database node lock connection lost".into()); },
         result = &mut http => { http_finished = true; failure = result.as_ref().err().map(|e| e.to_string())
             .or_else(|| result.ok().and_then(|result| result.err().map(|e| e.to_string()))); },
     }
@@ -901,4 +913,66 @@ pub async fn run(
         return Err(io::Error::other(failure).into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dashmap::DashMap;
+    use sqlx::postgres::PgPoolOptions;
+    use std::sync::atomic::AtomicBool;
+    use tokio::sync::{Notify, broadcast};
+
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+    #[tokio::test]
+    async fn run_rejects_invalid_custom_ca_bundle_before_spawning_tasks() -> TestResult {
+        let mut cfg: AgentHubConfig =
+            toml::from_str(include_str!("../../../config/agenthub.example.toml"))?;
+        cfg.webhooks.custom_ca_bundle_path = Some("/nonexistent/agenthub-ca-bundle.pem".into());
+        let db = PgPoolOptions::new()
+            .connect_lazy("postgres://postgres:postgres@127.0.0.1:5432/agenthub")?;
+        let app = App(Arc::new(crate::Server {
+            cfg: Arc::new(cfg),
+            db,
+            owner: "test".into(),
+            bin: std::path::PathBuf::from("agenthub-server"),
+            cgroups: None,
+            auth: None,
+            pepper: RedactedString::new(String::new()),
+            admin_token: RedactedString::new(String::new()),
+            preflight: PreflightReport {
+                checked_at: chrono::Utc::now(),
+                bwrap_ok: false,
+                ingest_sandbox_ok: false,
+                cgroup_v2_ok: false,
+                routes: Vec::new(),
+            },
+            manifest_validator: crate::manifest_validator()?,
+            http_routes: Vec::new(),
+            stop: CancellationToken::new(),
+            stopping: AtomicBool::new(false),
+            wake_jobs: Notify::new(),
+            job_events: broadcast::channel(16).0,
+            lease_released: Arc::new(Notify::new()),
+            active: DashMap::new(),
+            upload_slots: DashMap::new(),
+            streams: DashMap::new(),
+        }));
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+
+        let res = run_with_lock_monitor(
+            app,
+            listener,
+            std::future::pending::<()>(),
+            std::future::pending::<()>(),
+        )
+        .await;
+        assert!(res.is_err());
+
+        // Listener was dropped without spawning an HTTP task, so connecting must fail immediately.
+        assert!(tokio::net::TcpStream::connect(addr).await.is_err());
+        Ok(())
+    }
 }

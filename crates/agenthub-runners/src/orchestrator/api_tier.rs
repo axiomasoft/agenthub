@@ -27,7 +27,7 @@ pub(super) struct ApiTier {
     pub selector: Option<TargetSelector>,
     pub has_attachments: bool,
     pub max_reasoning_effort: ReasoningEffort,
-    pub client: reqwest::Client,
+    pub client: api_http::ApiClients,
 }
 
 impl ApiTier {

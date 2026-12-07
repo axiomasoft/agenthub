@@ -1846,3 +1846,88 @@ async fn tenant_catalog_and_durable_pin_survive_requeue_and_artifact_purge() -> 
     );
     db.close().await
 }
+
+#[tokio::test]
+async fn migration_0002_and_0007_constraints_and_dedicated_listeners() -> TestResult {
+    let db = Database::open().await?;
+    let tenant = TenantId::new_v4();
+
+    // Finding 1: Docker HTTP webhook endpoint succeeds while non-HTTP/HTTPS schemes fail CHECK.
+    let http_endpoint = outbox::register_managed_endpoint(
+        &db.pool,
+        tenant,
+        "http://app/api/agenthub/v1/webhook",
+        "sec",
+    )
+    .await?;
+    assert_ne!(http_endpoint, Uuid::nil());
+    assert!(
+        outbox::register_managed_endpoint(&db.pool, tenant, "ftp://app/webhook", "sec")
+            .await
+            .is_err()
+    );
+
+    // Finding 8: Anchored origin CHECK rejects lookalike public domains and accepts Docker/loopback.
+    let account_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO accounts(id, kind, provider, contract_tier, label)
+         VALUES ($1, 'api', 'openai_compatible', 'local_self_hosted', 'local-vllm')",
+    )
+    .bind(account_id)
+    .execute(&db.pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO api_accounts(account_id, adapter, origin, secret_ref)
+         VALUES ($1, 'openai_compatible', 'http://vllm:8000', 'env:TEST_KEY')",
+    )
+    .bind(account_id)
+    .execute(&db.pool)
+    .await?;
+    for bad_origin in [
+        "http://localhost.evil.com",
+        "http://127.0.0.1.evil.com",
+        "http://[::1].evil.com",
+    ] {
+        let bad_id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO accounts(id, kind, provider, contract_tier, label)
+             VALUES ($1, 'api', 'openai_compatible', 'local_self_hosted', $2)",
+        )
+        .bind(bad_id)
+        .bind(format!("bad-{bad_id}"))
+        .execute(&db.pool)
+        .await?;
+        let res = sqlx::query(
+            "INSERT INTO api_accounts(account_id, adapter, origin, secret_ref)
+             VALUES ($1, 'openai_compatible', $2, 'env:TEST_KEY')",
+        )
+        .bind(bad_id)
+        .bind(bad_origin)
+        .execute(&db.pool)
+        .await;
+        assert!(res.is_err(), "expected CHECK rejection for {bad_origin}");
+    }
+
+    // Finding 4: Two dedicated PG listeners do not starve a max_connections = 2 app pool.
+    let small_opts = (*db.pool.connect_options()).clone();
+    let small_app_pool = PgPoolOptions::new()
+        .max_connections(2)
+        .acquire_timeout(Duration::from_secs(2))
+        .connect_with(small_opts)
+        .await?;
+    let l1 = agenthub_db::DedicatedPgListener::connect(&small_app_pool, jobs::JOB_EVENTS_CHANNEL)
+        .await?;
+    let l2 =
+        agenthub_db::DedicatedPgListener::connect(&small_app_pool, outbox::WEBHOOK_OUTBOX_CHANNEL)
+            .await?;
+    let (c1, c2) = tokio::join!(small_app_pool.acquire(), small_app_pool.acquire());
+    let conn1 = c1?;
+    let conn2 = c2?;
+    drop(conn1);
+    drop(conn2);
+    l1.close().await;
+    l2.close().await;
+    small_app_pool.close().await;
+
+    db.close().await
+}
