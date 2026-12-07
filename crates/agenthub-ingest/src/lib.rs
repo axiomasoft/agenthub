@@ -41,6 +41,10 @@ impl IngestError {
     pub(crate) fn invalid(message: impl Into<String>) -> Self {
         Self::Invalid(message.into())
     }
+
+    pub(crate) fn unsupported(message: impl Into<String>) -> Self {
+        Self::Invalid(message.into())
+    }
 }
 
 pub type Result<T> = std::result::Result<T, IngestError>;

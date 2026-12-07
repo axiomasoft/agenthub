@@ -38,6 +38,7 @@ pub fn setup(
         job_id: Uuid::new_v4(),
         created_at: Utc::now(),
         limits,
+        pass_through: false,
         files: Vec::new(),
     };
     let mut registry = UploadRegistry::new();
@@ -334,5 +335,92 @@ async fn worker_refuses_symlink_inputs_and_over_limit_uploads() -> TestResult {
     let symlink_spec = path.join("uploads/spec-link.json");
     symlink(&spec_path, &symlink_spec)?;
     assert!(run_worker(&symlink_spec, &second).await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn pass_through_preserves_normalized_txt_md_json_pdf_with_bounds() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let txt = b"<p>Hello, normalized text; untouched</p>";
+    let md = "# Title\n\n<details>Normalized markdown, with commas</details>\n".as_bytes();
+    let json_doc = br#"{"estimate": {"total": "1200.00"}, "items": [1, 2]}"#;
+    let pdf_doc = b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\n%%EOF\n";
+
+    let (mut spec, registry) = setup(
+        root,
+        &[
+            ("notes.txt", txt),
+            ("report.md", md),
+            ("normalized.json", json_doc),
+            ("scan.pdf", pdf_doc),
+        ],
+        IngestLimits::default(),
+    )?;
+    spec.pass_through = true;
+    fs::write(
+        root.join("uploads/ingest_spec.json"),
+        serde_json::to_vec(&spec)?,
+    )?;
+
+    let staging = root.join("staging");
+    let manifest = run_worker(&root.join("uploads/ingest_spec.json"), &staging).await?;
+    assert_eq!(
+        manifest
+            .files
+            .iter()
+            .map(|f| f.detected_format)
+            .collect::<Vec<_>>(),
+        [
+            DetectedFormat::Txt,
+            DetectedFormat::Md,
+            DetectedFormat::Json,
+            DetectedFormat::Pdf,
+        ]
+    );
+    assert!(manifest.normalized_artifacts.is_empty());
+
+    for (file, expected_bytes) in
+        manifest
+            .files
+            .iter()
+            .zip([txt.as_slice(), md, json_doc.as_slice(), pdf_doc.as_slice()])
+    {
+        let rel = file
+            .raw_path
+            .strip_prefix("/workspace/")
+            .ok_or("invalid raw_path")?;
+        assert_eq!(fs::read(staging.join(rel))?, expected_bytes);
+    }
+
+    let snapshot = SnapshotPublisher::publish(
+        &staging,
+        &root.join("snapshots"),
+        spec.job_id,
+        &registry,
+        &BTreeMap::new(),
+    )?;
+    assert!(snapshot.manifest_path.exists());
+
+    // Sanity bounds in pass_through mode must reject bad magic, invalid UTF-8, and invalid JSON
+    for (filename, bad_bytes) in [
+        ("bad.pdf", b"not-a-pdf".as_slice()),
+        ("bad.md", &[0xff, 0xfe, 0x00]),
+        ("bad.txt", b"hello\x00world"),
+        ("bad.json", b"{not valid json"),
+    ] {
+        let bad_dir = tempfile::tempdir()?;
+        let bad_root = bad_dir.path();
+        let (mut bad_spec, _) = setup(bad_root, &[(filename, bad_bytes)], IngestLimits::default())?;
+        bad_spec.pass_through = true;
+        let bad_spec_path = bad_root.join("uploads/ingest_spec.json");
+        fs::write(&bad_spec_path, serde_json::to_vec(&bad_spec)?)?;
+        assert!(
+            run_worker(&bad_spec_path, &bad_root.join("staging"))
+                .await
+                .is_err(),
+            "{filename} should be rejected"
+        );
+    }
     Ok(())
 }

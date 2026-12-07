@@ -28,7 +28,7 @@
           "original_filename": { "type": "string", "maxLength": 255 },
           "detected_format": {
             "type": "string",
-            "enum": ["xlsx", "xls", "xlsb", "xml_gge", "pdf", "csv", "txt", "image"]
+            "enum": ["xlsx", "xls", "xlsb", "xml_gge", "pdf", "csv", "txt", "md", "json", "image"]
           },
           "raw_path": {
             "type": "string",

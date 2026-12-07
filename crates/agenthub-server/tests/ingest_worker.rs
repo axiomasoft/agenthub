@@ -29,6 +29,7 @@ fn ingest_worker_keeps_document_contents_out_of_stderr() -> Result<(), Box<dyn s
                 job_id: Uuid::new_v4(),
                 created_at: Utc::now(),
                 limits: IngestLimits::default(),
+                pass_through: false,
                 files: vec![IngestFile {
                     file_id,
                     original_filename: "estimate.xml".into(),

@@ -38,6 +38,8 @@ pub struct IngestSpec {
     pub job_id: Uuid,
     pub created_at: DateTime<Utc>,
     pub limits: IngestLimits,
+    #[serde(default)]
+    pub pass_through: bool,
     pub files: Vec<IngestFile>,
 }
 
@@ -126,6 +128,53 @@ fn file_digest(path: &Path) -> Result<String> {
     Ok(hex::encode(hash.finalize()))
 }
 
+fn validate_utf8_text(bytes: &[u8]) -> Result<()> {
+    let text = std::str::from_utf8(bytes)
+        .map_err(|_| IngestError::invalid("expected valid UTF-8 text"))?;
+    if text
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+    {
+        return Err(IngestError::invalid("control characters in text document"));
+    }
+    Ok(())
+}
+
+fn detect_pass_through_format(
+    filename: &str,
+    bytes: &[u8],
+    limits: &IngestLimits,
+) -> Result<DetectedFormat> {
+    bound(bytes.len() as u64, limits.max_part_bytes, "max_part_bytes")?;
+    let ext = Path::new(filename)
+        .extension()
+        .and_then(|value| value.to_str())
+        .map(str::to_ascii_lowercase);
+    match ext.as_deref() {
+        Some("pdf") => {
+            if !bytes.starts_with(b"%PDF-") {
+                return Err(IngestError::invalid("invalid PDF magic header"));
+            }
+            Ok(DetectedFormat::Pdf)
+        }
+        Some("md" | "markdown") => {
+            validate_utf8_text(bytes)?;
+            Ok(DetectedFormat::Md)
+        }
+        Some("json") => {
+            validate_utf8_text(bytes)?;
+            let stripped = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+            serde_json::from_slice::<serde::de::IgnoredAny>(stripped)?;
+            Ok(DetectedFormat::Json)
+        }
+        Some("txt") => {
+            validate_utf8_text(bytes)?;
+            Ok(DetectedFormat::Txt)
+        }
+        _ => detect_format(bytes, limits),
+    }
+}
+
 pub async fn run_worker(spec_path: &Path, out: &Path) -> Result<Manifest> {
     let input = spec_path
         .parent()
@@ -175,7 +224,11 @@ pub async fn run_worker(spec_path: &Path, out: &Path) -> Result<Manifest> {
             .min(spec.limits.max_total_upload_bytes.saturating_sub(total));
         let bytes = read_artifact(input, Path::new(&format!("{id}.bin")), max)?;
         total += bytes.len() as u64;
-        let format = detect_format(&bytes, &spec.limits)?;
+        let format = if spec.pass_through {
+            detect_pass_through_format(&file.original_filename, &bytes, &spec.limits)?
+        } else {
+            detect_format(&bytes, &spec.limits)?
+        };
         let raw_path = format!("raw/{id}.{}", format.extension());
         File::create_new(out.join(&raw_path))?.write_all(&bytes)?;
         manifest.files.push(ManifestFile {
@@ -232,6 +285,7 @@ pub async fn run_worker(spec_path: &Path, out: &Path) -> Result<Manifest> {
                     None,
                 )?;
             }
+            DetectedFormat::Pdf if spec.pass_through => {}
             DetectedFormat::Pdf => {
                 let pages = split_pdf(
                     &out.join(&raw_path),
@@ -243,7 +297,10 @@ pub async fn run_worker(spec_path: &Path, out: &Path) -> Result<Manifest> {
                     artifacts.add(ArtifactKind::PdfPageRef, &path, None)?;
                 }
             }
-            DetectedFormat::Csv | DetectedFormat::Txt => {}
+            DetectedFormat::Csv
+            | DetectedFormat::Txt
+            | DetectedFormat::Md
+            | DetectedFormat::Json => {}
         }
     }
     let bytes = serde_json::to_vec(&manifest)?;
@@ -452,7 +509,8 @@ impl IngestSupervisor<'_> {
         })
         .await??;
         verify_worker_manifest(&manifest, &spec, registry)?;
-        if self.ocr.enabled
+        if !spec.pass_through
+            && self.ocr.enabled
             && manifest
                 .files
                 .iter()
@@ -708,6 +766,7 @@ mod tests {
             job_id: Uuid::new_v4(),
             created_at: Utc::now(),
             limits: IngestLimits::default(),
+            pass_through: false,
             files: Vec::new(),
         };
         let mut registry = UploadRegistry::new();

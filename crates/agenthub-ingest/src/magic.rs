@@ -13,6 +13,10 @@ use zip::ZipArchive;
 use crate::{IngestError, IngestLimits, Result, limits::bound};
 
 const OLE: &[u8] = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1";
+const OLE_END: u32 = 0xffff_fffe;
+const OLE_FREE: u32 = 0xffff_ffff;
+const MAX_OLE_DIR_ENTRIES: usize = 16_384;
+const XLSX_MAX_ZIP_COMPRESSION_RATIO: u64 = 500;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -24,6 +28,8 @@ pub enum DetectedFormat {
     Pdf,
     Csv,
     Txt,
+    Md,
+    Json,
 }
 
 impl DetectedFormat {
@@ -36,6 +42,8 @@ impl DetectedFormat {
             Self::Pdf => "pdf",
             Self::Csv => "csv",
             Self::Txt => "txt",
+            Self::Md => "md",
+            Self::Json => "json",
         }
     }
 }
@@ -47,7 +55,7 @@ pub fn detect_format(bytes: &[u8], limits: &IngestLimits) -> Result<DetectedForm
         return verify_zip_bounds(bytes, limits);
     }
     if bytes.starts_with(OLE) {
-        return Ok(Xls);
+        return detect_ole_format(bytes, limits);
     }
     if bytes.starts_with(b"%PDF-") {
         return Ok(Pdf);
@@ -72,6 +80,163 @@ pub fn detect_format(bytes: &[u8], limits: &IngestLimits) -> Result<DetectedForm
             Txt
         },
     )
+}
+
+fn ole_u16(bytes: &[u8], offset: usize) -> Result<u16> {
+    bytes
+        .get(offset..offset + 2)
+        .and_then(|slice| slice.try_into().ok())
+        .map(u16::from_le_bytes)
+        .ok_or_else(|| IngestError::invalid("truncated OLE2 compound file"))
+}
+
+fn ole_u32(bytes: &[u8], offset: usize) -> Result<u32> {
+    bytes
+        .get(offset..offset + 4)
+        .and_then(|slice| slice.try_into().ok())
+        .map(u32::from_le_bytes)
+        .ok_or_else(|| IngestError::invalid("truncated OLE2 compound file"))
+}
+
+fn ole_sector(sectors: &[u8], sector_size: usize, id: u32) -> Result<&[u8]> {
+    let start = (id as usize)
+        .checked_mul(sector_size)
+        .ok_or_else(|| IngestError::invalid("OLE2 sector offset overflow"))?;
+    let end = start
+        .checked_add(sector_size)
+        .ok_or_else(|| IngestError::invalid("OLE2 sector end overflow"))?;
+    sectors
+        .get(start..end)
+        .ok_or_else(|| IngestError::invalid("truncated or out-of-range OLE2 sector"))
+}
+
+fn ole_fat_next(difat: &[u32], sectors: &[u8], sector_size: usize, sector_id: u32) -> Result<u32> {
+    let entries_per_sector = sector_size / 4;
+    let fat_index = (sector_id as usize) / entries_per_sector;
+    let entry_index = (sector_id as usize) % entries_per_sector;
+    let fat_sector_id = *difat
+        .get(fat_index)
+        .ok_or_else(|| IngestError::invalid("OLE2 FAT index out of bounds"))?;
+    let fat_sector = ole_sector(sectors, sector_size, fat_sector_id)?;
+    ole_u32(fat_sector, entry_index * 4)
+}
+
+fn detect_ole_format(bytes: &[u8], limits: &IngestLimits) -> Result<DetectedFormat> {
+    bound(
+        bytes.len() as u64,
+        limits.max_ole_file_bytes,
+        "max_ole_file_bytes",
+    )?;
+    if bytes.len() < 512 {
+        return Err(IngestError::invalid("truncated OLE2 compound file header"));
+    }
+    if ole_u16(bytes, 28)? != 0xfffe {
+        return Err(IngestError::invalid("invalid OLE2 byte order"));
+    }
+    let sector_shift = ole_u16(bytes, 30)?;
+    if !matches!(sector_shift, 9 | 12) {
+        return Err(IngestError::invalid("unsupported OLE2 sector shift"));
+    }
+    let sector_size = 1usize << sector_shift;
+    let sectors = bytes
+        .get(sector_size..)
+        .filter(|tail| tail.len() >= sector_size)
+        .ok_or_else(|| IngestError::invalid("truncated OLE2 compound file sectors"))?;
+    let total_sectors = sectors.len() / sector_size;
+    let num_fat_sectors = ole_u32(bytes, 44)? as usize;
+    let first_dir_sector = ole_u32(bytes, 48)?;
+    let first_difat_sector = ole_u32(bytes, 68)?;
+    let num_difat_sectors = ole_u32(bytes, 72)? as usize;
+    if num_fat_sectors == 0 || num_fat_sectors > total_sectors || num_difat_sectors > total_sectors
+    {
+        return Err(IngestError::invalid("malformed OLE2 FAT geometry"));
+    }
+
+    let mut difat = Vec::with_capacity(num_fat_sectors.min(109));
+    for chunk in bytes[76..512].as_chunks::<4>().0 {
+        if difat.len() == num_fat_sectors {
+            break;
+        }
+        let id = u32::from_le_bytes(*chunk);
+        if id != OLE_FREE {
+            if id as usize >= total_sectors {
+                return Err(IngestError::invalid("invalid OLE2 DIFAT sector reference"));
+            }
+            difat.push(id);
+        }
+    }
+
+    let mut next_difat = first_difat_sector;
+    let mut seen_difat = HashSet::new();
+    while next_difat != OLE_END && next_difat != OLE_FREE {
+        if !seen_difat.insert(next_difat) || seen_difat.len() > num_difat_sectors {
+            return Err(IngestError::invalid("corrupt OLE2 DIFAT chain"));
+        }
+        let sector = ole_sector(sectors, sector_size, next_difat)?;
+        for chunk in sector[..sector_size - 4].as_chunks::<4>().0 {
+            if difat.len() == num_fat_sectors {
+                break;
+            }
+            let id = u32::from_le_bytes(*chunk);
+            if id != OLE_FREE {
+                if id as usize >= total_sectors {
+                    return Err(IngestError::invalid("invalid OLE2 DIFAT sector reference"));
+                }
+                difat.push(id);
+            }
+        }
+        next_difat = ole_u32(sector, sector_size - 4)?;
+    }
+    if difat.len() != num_fat_sectors {
+        return Err(IngestError::invalid("incomplete OLE2 FAT sector table"));
+    }
+
+    let mut has_workbook = false;
+    let mut has_word_document = false;
+    let mut dir_sector = first_dir_sector;
+    let mut seen_dir = HashSet::new();
+    let mut entries_visited = 0usize;
+    while dir_sector != OLE_END {
+        if dir_sector == OLE_FREE || !seen_dir.insert(dir_sector) || seen_dir.len() > total_sectors
+        {
+            return Err(IngestError::invalid("corrupt OLE2 directory chain"));
+        }
+        let sector = ole_sector(sectors, sector_size, dir_sector)?;
+        for entry in sector.as_chunks::<128>().0 {
+            entries_visited += 1;
+            if entries_visited > MAX_OLE_DIR_ENTRIES {
+                return Err(IngestError::Limit("max_ole_streams"));
+            }
+            // Only inspect stream entries (ObjectType == 2).
+            if entry[66] != 2 {
+                continue;
+            }
+            let name_bytes = usize::from(u16::from_le_bytes([entry[64], entry[65]]));
+            if !(2..=64).contains(&name_bytes) || !name_bytes.is_multiple_of(2) {
+                continue;
+            }
+            let raw_name = &entry[..name_bytes - 2];
+            let (name, _) = encoding_rs::UTF_16LE.decode_without_bom_handling(raw_name);
+            if name.eq_ignore_ascii_case("Workbook") || name.eq_ignore_ascii_case("Book") {
+                has_workbook = true;
+            } else if name.eq_ignore_ascii_case("WordDocument") {
+                has_word_document = true;
+            }
+        }
+        dir_sector = ole_fat_next(&difat, sectors, sector_size, dir_sector)?;
+    }
+
+    if has_workbook {
+        Ok(DetectedFormat::Xls)
+    } else if has_word_document {
+        Err(IngestError::unsupported(
+            "unsupported OLE2 Word document (.doc)",
+        ))
+    } else {
+        Err(IngestError::unsupported(
+            "unsupported OLE2 compound document",
+        ))
+    }
 }
 
 pub(crate) fn decode_text(bytes: &[u8]) -> Result<Cow<'_, str>> {
@@ -231,6 +396,11 @@ fn directory_bounds(bytes: &[u8], max_entries: u64) -> Result<(u64, u64)> {
     Ok((start, entries))
 }
 
+fn is_xl_embeddings_entry(name: &str) -> bool {
+    let normalized = name.trim_end_matches('/').to_ascii_lowercase();
+    normalized == "xl/embeddings" || normalized.starts_with("xl/embeddings/")
+}
+
 pub fn verify_zip_bounds(bytes: &[u8], limits: &IngestLimits) -> Result<DetectedFormat> {
     bound(bytes.len() as u64, limits.max_part_bytes, "max_part_bytes")?;
     let (start, entries) = directory_bounds(bytes, limits.max_zip_entries)?;
@@ -240,11 +410,10 @@ pub fn verify_zip_bounds(bytes: &[u8], limits: &IngestLimits) -> Result<Detected
         return Err(IngestError::invalid("ambiguous ZIP directory"));
     }
     let mut seen = HashSet::new();
-    let mut total = 0_u64;
     let mut xlsx = false;
     let mut xlsb = false;
     for index in 0..archive.len() {
-        let mut entry = archive.by_index(index)?;
+        let entry = archive.by_index(index)?;
         let name = entry.name();
         if !safe_zip_name(name)
             || !seen.insert(name.trim_end_matches('/').to_ascii_lowercase())
@@ -256,7 +425,29 @@ pub fn verify_zip_bounds(bytes: &[u8], limits: &IngestLimits) -> Result<Detected
         }
         xlsx |= name == "xl/workbook.xml" && !entry.is_dir();
         xlsb |= name == "xl/workbook.bin" && !entry.is_dir();
+    }
+    let format = match (xlsx, xlsb) {
+        (true, false) => DetectedFormat::Xlsx,
+        (false, true) => DetectedFormat::Xlsb,
+        _ => return Err(IngestError::invalid("unknown or ambiguous workbook ZIP")),
+    };
+    let max_ratio = if format == DetectedFormat::Xlsx {
+        limits
+            .max_zip_compression_ratio
+            .max(XLSX_MAX_ZIP_COMPRESSION_RATIO)
+    } else {
+        limits.max_zip_compression_ratio
+    };
 
+    let mut total = 0_u64;
+    for index in 0..archive.len() {
+        let mut entry = archive.by_index(index)?;
+        let name = entry.name().to_owned();
+        if format == DetectedFormat::Xlsx && is_xl_embeddings_entry(&name) {
+            // Skip embedded OLE objects under xl/embeddings/ without extracting
+            // or flagging them as nested archives.
+            continue;
+        }
         let allowed = limits
             .max_zip_entry_uncompressed_bytes
             .min(
@@ -264,17 +455,12 @@ pub fn verify_zip_bounds(bytes: &[u8], limits: &IngestLimits) -> Result<Detected
                     .max_zip_total_uncompressed_bytes
                     .saturating_sub(total),
             )
-            .min(
-                entry
-                    .compressed_size()
-                    .saturating_mul(limits.max_zip_compression_ratio),
-            );
+            .min(entry.compressed_size().saturating_mul(max_ratio));
         if entry.size() > allowed {
             return Err(IngestError::Limit(
                 "ZIP entry size, total size or compression ratio",
             ));
         }
-        let name = name.to_owned();
         let mut reader = (&mut entry).take(allowed.saturating_add(1));
         let mut prefix = Vec::new();
         (&mut reader).take(512).read_to_end(&mut prefix)?;
@@ -292,9 +478,5 @@ pub fn verify_zip_bounds(bytes: &[u8], limits: &IngestLimits) -> Result<Detected
         }
         total += actual;
     }
-    match (xlsx, xlsb) {
-        (true, false) => Ok(DetectedFormat::Xlsx),
-        (false, true) => Ok(DetectedFormat::Xlsb),
-        _ => Err(IngestError::invalid("unknown or ambiguous workbook ZIP")),
-    }
+    Ok(format)
 }

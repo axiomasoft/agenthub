@@ -1081,6 +1081,7 @@ async fn stage(
             job_id: request.job_id.0,
             created_at: Utc::now(),
             limits: app.cfg.ingest_limits.clone(),
+            pass_through: false,
             files: request
                 .uploaded_files
                 .iter()

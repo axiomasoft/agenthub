@@ -214,6 +214,7 @@ fn run_ingest(filename: &str, bytes: &[u8], limits: IngestLimits) -> TestResult 
             job_id: Uuid::new_v4(),
             created_at: Utc::now(),
             limits,
+            pass_through: false,
             files: vec![IngestFile {
                 file_id: id,
                 original_filename: filename.into(),

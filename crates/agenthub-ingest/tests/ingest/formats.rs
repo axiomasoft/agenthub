@@ -16,10 +16,14 @@ use super::support::{
 #[test]
 fn magic_uses_contents() -> TestResult {
     let limits = IngestLimits::default();
+    let valid_xls = ole_with_stream("Workbook", b"")?;
     for (bytes, expected) in [
         (b"%PDF-1.4".as_slice(), DetectedFormat::Pdf),
-        (b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1", DetectedFormat::Xls),
-        (b"\xef\xbb\xbf \n<Object/>", DetectedFormat::XmlGge),
+        (valid_xls.as_slice(), DetectedFormat::Xls),
+        (
+            b"\xef\xbb\xbf \n<Object/>".as_slice(),
+            DetectedFormat::XmlGge,
+        ),
         (
             b"\xc8\xec\xff;\xd7\xe5\xeb\xee\xe2\xe5\xea",
             DetectedFormat::Csv,
@@ -29,6 +33,7 @@ fn magic_uses_contents() -> TestResult {
         assert_eq!(detect_format(bytes, &limits)?, expected);
     }
     assert!(detect_format(b"\x00\x01\x02", &limits).is_err());
+    assert!(detect_format(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1", &limits).is_err());
     let binary = archive(
         &[("xl/workbook.bin", b"records")],
         CompressionMethod::Stored,
@@ -36,6 +41,142 @@ fn magic_uses_contents() -> TestResult {
     assert_eq!(detect_format(&binary, &limits)?, DetectedFormat::Xlsb);
     let other = archive(&[("README.txt", b"hi")], CompressionMethod::Stored)?;
     assert!(detect_format(&other, &limits).is_err());
+    Ok(())
+}
+
+fn ole_with_stream(stream_name: &str, _extra: &[u8]) -> TestResult<Vec<u8>> {
+    let end = 0xffff_fffe_u32;
+    let mut header = vec![0_u8; 512];
+    header[..8].copy_from_slice(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1");
+    header[24..34].copy_from_slice(&[0x3e, 0, 3, 0, 0xfe, 0xff, 9, 0, 6, 0]);
+    header[44..48].copy_from_slice(&1_u32.to_le_bytes());
+    header[48..52].copy_from_slice(&1_u32.to_le_bytes());
+    header[56..60].copy_from_slice(&4096_u32.to_le_bytes());
+    header[60..64].copy_from_slice(&end.to_le_bytes());
+    header[68..72].copy_from_slice(&end.to_le_bytes());
+    header[80..].fill(0xff);
+
+    let mut fat = vec![0xff; 512];
+    fat[..4].copy_from_slice(&0xffff_fffd_u32.to_le_bytes());
+    fat[4..8].copy_from_slice(&end.to_le_bytes());
+
+    let mut directory = vec![0_u8; 512];
+    ole_entry(&mut directory[..128], "Root Entry", 5, end, 0)?;
+    ole_entry(&mut directory[128..256], stream_name, 2, end, 0)?;
+
+    header.extend(fat);
+    header.extend(directory);
+    Ok(header)
+}
+
+#[test]
+fn ole2_stream_detection_distinguishes_xls_from_doc_and_corrupt() -> TestResult {
+    let limits = IngestLimits::default();
+    for name in ["Workbook", "Book", "wOrKbOoK", "bOoK"] {
+        let bytes = ole_with_stream(name, b"")?;
+        assert_eq!(
+            detect_format(&bytes, &limits)?,
+            DetectedFormat::Xls,
+            "{name}"
+        );
+    }
+    for unsupported in ["WordDocument", "PowerPoint Document", "SummaryInformation"] {
+        let bytes = ole_with_stream(unsupported, b"")?;
+        assert!(detect_format(&bytes, &limits).is_err(), "{unsupported}");
+    }
+
+    // Truncated header / missing sectors
+    assert!(detect_format(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1", &limits).is_err());
+    let short_header = vec![0_u8; 512];
+    let mut truncated = short_header;
+    truncated[..8].copy_from_slice(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1");
+    assert!(detect_format(&truncated, &limits).is_err());
+
+    // Cyclic directory chain must return error without infinite loop or panic
+    let mut cyclic = ole_with_stream("Workbook", b"")?;
+    cyclic[512 + 4..512 + 8].copy_from_slice(&1_u32.to_le_bytes());
+    assert!(detect_format(&cyclic, &limits).is_err());
+
+    // Out-of-bounds first_dir_sector must return error cleanly
+    let mut oob = ole_with_stream("Workbook", b"")?;
+    oob[48..52].copy_from_slice(&99_u32.to_le_bytes());
+    assert!(detect_format(&oob, &limits).is_err());
+    Ok(())
+}
+
+#[test]
+fn xlsx_allows_500_compression_ratio_and_ignores_xl_embeddings() -> TestResult {
+    let limits = IngestLimits::default();
+
+    // Craft payload whose deflate ratio is ~250:1 (between 100 and 500):
+    // repeating 4-byte period compresses slightly less densely than single-byte fill,
+    // or embed pseudo-random prefix + repeated tail so ratio sits cleanly in 180..400.
+    let mut ratio_250 = Vec::with_capacity(64 << 10);
+    for i in 0..190_u16 {
+        ratio_250.extend_from_slice(&i.to_le_bytes());
+    }
+    ratio_250.resize(64 << 10, b'x');
+    let xlsx_250 = archive(
+        &[
+            ("xl/workbook.xml", b"<workbook/>"),
+            ("xl/worksheets/sheet1.xml", &ratio_250),
+        ],
+        CompressionMethod::Deflated,
+    )?;
+    assert_eq!(verify_zip_bounds(&xlsx_250, &limits)?, DetectedFormat::Xlsx);
+
+    // Same ~250:1 payload inside .xlsb must still be rejected by default ratio 100
+    let xlsb_250 = archive(
+        &[
+            ("xl/workbook.bin", b"records"),
+            ("xl/worksheets/sheet1.bin", &ratio_250),
+        ],
+        CompressionMethod::Deflated,
+    )?;
+    assert!(matches!(
+        verify_zip_bounds(&xlsb_250, &limits),
+        Err(IngestError::Limit(_))
+    ));
+
+    // >600:1 inside .xlsx must be rejected
+    let ratio_600 = vec![b'a'; 64 << 10];
+    let xlsx_600 = archive(
+        &[
+            ("xl/workbook.xml", b"<workbook/>"),
+            ("xl/worksheets/sheet1.xml", &ratio_600),
+        ],
+        CompressionMethod::Deflated,
+    )?;
+    assert!(matches!(
+        verify_zip_bounds(&xlsx_600, &limits),
+        Err(IngestError::Limit(_))
+    ));
+
+    // xl/embeddings/ entries with OLE or ZIP magic bytes are ignored safely
+    let mut ole_payload = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1".to_vec();
+    ole_payload.extend_from_slice(b"embedded-ole-object");
+    let with_embeddings = archive(
+        &[
+            ("xl/workbook.xml", b"<workbook/>"),
+            ("xl/embeddings/oleObject1.bin", &ole_payload),
+            ("XL/Embeddings/nested.xlsx", b"PK\x03\x04fake-zip"),
+        ],
+        CompressionMethod::Stored,
+    )?;
+    assert_eq!(
+        verify_zip_bounds(&with_embeddings, &limits)?,
+        DetectedFormat::Xlsx
+    );
+
+    // Real nested archives outside xl/embeddings/ are still rejected
+    let outside_embeddings = archive(
+        &[
+            ("xl/workbook.xml", b"<workbook/>"),
+            ("xl/media/oleObject1.bin", &ole_payload),
+        ],
+        CompressionMethod::Stored,
+    )?;
+    assert!(verify_zip_bounds(&outside_embeddings, &limits).is_err());
     Ok(())
 }
 
@@ -554,6 +695,8 @@ fn gge_indexes_source_and_rejects_xml_external_inputs_and_limits() -> TestResult
         "<Object>&undeclared;</Object>",
         r#"<Object><include href="https://invalid.example/data"/></Object>"#,
         r#"<?xml-stylesheet href="file:///private"?><Object/>"#,
+        r#"<?xml-stylesheet type="text/xsl" href="https://evil.example/a.xsl"?><Object/>"#,
+        r#"<?evil-pi foo="bar"?><Object/>"#,
         "<Object/><Object/>",
         "<Object><open></Object>",
     ] {
@@ -582,6 +725,58 @@ fn gge_indexes_source_and_rejects_xml_external_inputs_and_limits() -> TestResult
             Err(IngestError::Limit(_))
         ));
     }
+    Ok(())
+}
+
+#[test]
+fn gge_accepts_stylesheet_pi_and_windows_1251_cyrillic() -> TestResult {
+    let limits = IngestLimits::default();
+    let with_stylesheet = r#"<?xml version="1.0" encoding="windows-1251"?>
+<?xml-stylesheet type="text/xsl" href="style.xsl"?>
+<Construction><Object><LocalEstimate GrandTotal="14640.00">
+  <Section Number="1" Title="Земляные работы" LimitedChargesTotal="0.00">
+    <SectionTotal>12000.00</SectionTotal>
+    <Position Number="1" Name="Разработка грунта" Quantity="10" UnitPrice="1200.00" Coefficient="1" Index="1" Total="12000.00"/>
+  </Section>
+</LocalEstimate></Object></Construction>"#;
+    let (cp1251_bytes, _, had_unmappable) = encoding_rs::WINDOWS_1251.encode(with_stylesheet);
+    assert!(!had_unmappable);
+    assert_eq!(
+        detect_format(&cp1251_bytes, &limits)?,
+        DetectedFormat::XmlGge
+    );
+    let doc = normalize_gge(&cp1251_bytes, &limits)?;
+    let tree_json = serde_json::to_value(&doc.tree)?;
+    let section_title =
+        &tree_json["children"][0]["children"][0]["children"][0]["attributes"]["Title"];
+    assert_eq!(section_title, "Земляные работы");
+    assert_eq!(
+        doc.source_index.expected_lines[LINE_REF]
+            .unit_price
+            .to_string(),
+        "1200.00"
+    );
+
+    // Case-insensitive CP1251 declaration
+    let cp1251_decl = with_stylesheet.replace("windows-1251", "CP1251");
+    let (cp1251_decl_bytes, _, _) = encoding_rs::WINDOWS_1251.encode(&cp1251_decl);
+    assert!(normalize_gge(&cp1251_decl_bytes, &limits).is_ok());
+
+    // Non-UTF-8 Cyrillic bytes without explicit encoding= attribute
+    let no_enc = r#"<?xml version="1.0"?>
+<Construction><Object><LocalEstimate GrandTotal="14640.00">
+  <Section Number="1" Title="Бетонные работы" LimitedChargesTotal="0.00">
+    <SectionTotal>12000.00</SectionTotal>
+    <Position Number="1" Quantity="10" UnitPrice="1200.00" Coefficient="1" Index="1" Total="12000.00"/>
+  </Section>
+</LocalEstimate></Object></Construction>"#;
+    let (no_enc_bytes, _, _) = encoding_rs::WINDOWS_1251.encode(no_enc);
+    let doc_no_enc = normalize_gge(&no_enc_bytes, &limits)?;
+    let tree_no_enc = serde_json::to_value(&doc_no_enc.tree)?;
+    assert_eq!(
+        tree_no_enc["children"][0]["children"][0]["children"][0]["attributes"]["Title"],
+        "Бетонные работы"
+    );
     Ok(())
 }
 

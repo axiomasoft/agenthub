@@ -1,7 +1,8 @@
 //! Bounded XML parsing and GGE source coordinates.
 
-use std::{collections::BTreeMap, io::BufRead};
+use std::{borrow::Cow, collections::BTreeMap, io::BufRead};
 
+use encoding_rs::WINDOWS_1251;
 use quick_xml::{
     Reader,
     events::{BytesStart, Event},
@@ -54,10 +55,9 @@ pub(crate) fn scan_xml(
                     "DOCTYPE and entity declarations are forbidden",
                 ));
             }
-            Event::PI(_) => {
-                return Err(IngestError::invalid(
-                    "XML processing instructions are forbidden",
-                ));
+            Event::PI(pi) => {
+                validate_pi(pi.as_ref())?;
+                text_bytes = text_bytes.saturating_add(pi.len() as u64);
             }
             Event::Start(start) | Event::Empty(start) => {
                 if depth == 0 {
@@ -159,11 +159,186 @@ fn local_name(name: &str) -> &str {
     name.rsplit(':').next().unwrap_or(name)
 }
 
+fn validate_pi(pi: &[u8]) -> Result<()> {
+    let text = std::str::from_utf8(pi)
+        .map_err(|_| IngestError::invalid("non-UTF-8 XML processing instruction"))?;
+    let (target, rest) = match text.find(char::is_whitespace) {
+        Some(idx) => (&text[..idx], text[idx..].trim()),
+        None => (text, ""),
+    };
+    if target != "xml-stylesheet" {
+        return Err(IngestError::invalid(
+            "XML processing instructions are forbidden",
+        ));
+    }
+    let mut cursor = rest;
+    while !cursor.is_empty() {
+        let Some(eq) = cursor.find('=') else {
+            return Err(IngestError::invalid(
+                "XML processing instructions are forbidden",
+            ));
+        };
+        let key = cursor[..eq].trim();
+        if key.is_empty()
+            || !key
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b':'))
+        {
+            return Err(IngestError::invalid(
+                "XML processing instructions are forbidden",
+            ));
+        }
+        let after_eq = cursor[eq + 1..].trim_start();
+        let Some(quote) = after_eq.chars().next().filter(|&c| c == '"' || c == '\'') else {
+            return Err(IngestError::invalid(
+                "XML processing instructions are forbidden",
+            ));
+        };
+        let after_quote = &after_eq[quote.len_utf8()..];
+        let Some(end_quote) = after_quote.find(quote) else {
+            return Err(IngestError::invalid(
+                "XML processing instructions are forbidden",
+            ));
+        };
+        let value = after_quote[..end_quote].trim();
+        let lower = value.to_ascii_lowercase();
+        if lower.contains("://")
+            || lower.contains("file:")
+            || lower.contains("http:")
+            || lower.contains("https:")
+            || lower.contains("ftp:")
+            || lower.contains("data:")
+            || lower.contains("javascript:")
+            || lower.contains("\\\\")
+            || lower.contains("..")
+        {
+            return Err(IngestError::invalid("external XML reference"));
+        }
+        if matches!(
+            key.to_ascii_lowercase().as_str(),
+            "href" | "src" | "url" | "base" | "system"
+        ) && !value.starts_with('#')
+            && (value.starts_with(['/', '\\']) || value.contains(':'))
+        {
+            return Err(IngestError::invalid("external XML reference"));
+        }
+        cursor = after_quote[end_quote + quote.len_utf8()..].trim_start();
+    }
+    Ok(())
+}
+
+fn find_xml_encoding_span(stripped: &[u8]) -> Option<(usize, usize)> {
+    let leading_ws = stripped
+        .iter()
+        .take_while(|b| b.is_ascii_whitespace())
+        .count();
+    let after_ws = &stripped[leading_ws..];
+    if !after_ws.starts_with(b"<?xml")
+        || !after_ws
+            .get(5)
+            .is_some_and(|b| b.is_ascii_whitespace() || *b == b'?')
+    {
+        return None;
+    }
+    let search_limit = after_ws.len().min(512);
+    let decl_end = after_ws[..search_limit]
+        .windows(2)
+        .position(|w| w == b"?>")?;
+    let decl = &after_ws[5..decl_end];
+    if !decl.is_ascii() {
+        return None;
+    }
+    let mut pos = 0;
+    while pos < decl.len() {
+        while pos < decl.len() && decl[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        let key_start = pos;
+        while pos < decl.len() && !decl[pos].is_ascii_whitespace() && decl[pos] != b'=' {
+            pos += 1;
+        }
+        let key = &decl[key_start..pos];
+        while pos < decl.len() && decl[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if decl.get(pos) != Some(&b'=') {
+            break;
+        }
+        pos += 1;
+        while pos < decl.len() && decl[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        let Some(&quote) = decl.get(pos).filter(|&&q| q == b'"' || q == b'\'') else {
+            break;
+        };
+        pos += 1;
+        let val_start = pos;
+        let Some(rel_end) = decl[val_start..].iter().position(|&b| b == quote) else {
+            break;
+        };
+        let val_end = val_start + rel_end;
+        if key.eq_ignore_ascii_case(b"encoding") {
+            let offset = leading_ws + 5;
+            return Some((offset + val_start, offset + val_end));
+        }
+        pos = val_end + 1;
+    }
+    None
+}
+
+fn decode_gge_xml(bytes: &[u8]) -> Result<Cow<'_, [u8]>> {
+    let stripped = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+    if let Some((start, end)) = find_xml_encoding_span(stripped) {
+        let enc = std::str::from_utf8(&stripped[start..end])
+            .map_err(|_| IngestError::invalid("invalid XML encoding declaration"))?;
+        if enc.eq_ignore_ascii_case("windows-1251") || enc.eq_ignore_ascii_case("cp1251") {
+            let decoded = WINDOWS_1251
+                .decode_without_bom_handling_and_without_replacement(stripped)
+                .ok_or_else(|| IngestError::invalid("invalid windows-1251 XML content"))?;
+            if decoded
+                .chars()
+                .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+            {
+                return Err(IngestError::invalid("control characters in XML"));
+            }
+            let mut normalized = decoded.into_owned();
+            normalized.replace_range(start..end, "UTF-8");
+            return Ok(Cow::Owned(normalized.into_bytes()));
+        }
+        if enc.eq_ignore_ascii_case("utf-8") || enc.eq_ignore_ascii_case("utf8") {
+            std::str::from_utf8(stripped).map_err(|_| IngestError::invalid("invalid UTF-8 XML"))?;
+            return Ok(Cow::Borrowed(stripped));
+        }
+        if std::str::from_utf8(stripped).is_ok() {
+            return Ok(Cow::Borrowed(stripped));
+        }
+        return Err(IngestError::invalid("unsupported XML encoding"));
+    }
+
+    if std::str::from_utf8(stripped).is_ok() {
+        return Ok(Cow::Borrowed(stripped));
+    }
+    let decoded = WINDOWS_1251
+        .decode_without_bom_handling_and_without_replacement(stripped)
+        .ok_or_else(|| IngestError::invalid("invalid XML encoding"))?;
+    if decoded
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+        || !decoded
+            .chars()
+            .any(|c| ('\u{0400}'..='\u{04FF}').contains(&c))
+    {
+        return Err(IngestError::invalid("expected UTF-8 or windows-1251 XML"));
+    }
+    Ok(Cow::Owned(decoded.into_owned().into_bytes()))
+}
+
 pub fn normalize_gge(bytes: &[u8], limits: &IngestLimits) -> Result<GgeDocument> {
     bound(bytes.len() as u64, limits.max_part_bytes, "max_part_bytes")?;
+    let decoded = decode_gge_xml(bytes)?;
     let mut stack = Vec::<GgeNode>::new();
     let mut root = None;
-    scan_xml(bytes, limits, |event| {
+    scan_xml(decoded.as_ref(), limits, |event| {
         let completed = match event {
             Event::Start(start) => {
                 stack.push(node(&start)?);
