@@ -172,35 +172,7 @@ pub async fn submit_chat(
         || body.attachments.is_some()
         || body.agenthub.attachments.is_some()
     {
-        if body.agenthub.routing_hint.is_some()
-            || (body.attachments.is_some() && body.agenthub.attachments.is_some())
-        {
-            return Err(ApiError::invalid("Conflicting dialogue options"));
-        }
-        let mut target = body
-            .agenthub
-            .target
-            .unwrap_or_else(|| json!({"pool_id":"auto","model":body.model}));
-        if body.model != "pool/auto" && target["model"] != body.model {
-            return Err(ApiError::invalid("Conflicting target model"));
-        }
-        if let Some(effort) = effort {
-            if !target.is_object()
-                || (!target["reasoning_effort"].is_null()
-                    && target["reasoning_effort"] != json!(effort))
-            {
-                return Err(ApiError::invalid("Conflicting target effort"));
-            }
-            target["reasoning_effort"] = json!(effort);
-        }
-        let mut dialogue = json!({"target":target,"messages":body.messages,"preset":body.agenthub.preset,
-            "attachments":body.attachments.or(body.agenthub.attachments).unwrap_or_else(||json!([])),
-            "allow_paid_fallback":body.agenthub.allow_paid_fallback.unwrap_or(false),
-            "pass_through":body.agenthub.pass_through.unwrap_or(false),
-            "execution_mode":if body.stream{"sse"}else{"sync"}});
-        if let Some(format) = body.response_format {
-            dialogue["response_format"] = format;
-        }
+        let (dialogue, model, stream, max_tokens) = pinned_dialogue_request(body, effort)?;
         let mut headers = headers.clone();
         if let Some(key) = key {
             headers.insert(
@@ -210,12 +182,12 @@ pub async fn submit_chat(
             );
         }
         let (submission, _) =
-            jobs::enqueue_dialogue(app, client, &headers, dialogue, body.max_tokens).await?;
+            jobs::enqueue_dialogue(app, client, &headers, dialogue, max_tokens).await?;
         return Ok((
             submission,
             WireOptions {
-                model: body.model,
-                stream: body.stream,
+                model,
+                stream,
                 metadata: None,
                 responses: false,
                 trace: execution::extract_traceparent(&headers),
@@ -225,6 +197,48 @@ pub async fn submit_chat(
     let (task, req, options) = unpinned_chat_inputs(headers, body, effort)?;
     let submitted = enqueue(app, client, hash, key, task, req, &options).await?;
     Ok((submitted, options))
+}
+
+fn pinned_dialogue_request(
+    body: ChatBody,
+    effort: Option<agenthub_core::models::ReasoningEffort>,
+) -> Result<(Value, String, bool, Option<u32>)> {
+    if body.agenthub.routing_hint.is_some()
+        || (body.attachments.is_some() && body.agenthub.attachments.is_some())
+    {
+        return Err(ApiError::invalid("Conflicting dialogue options"));
+    }
+    let mut target = body
+        .agenthub
+        .target
+        .unwrap_or_else(|| json!({"pool_id":"auto","model":body.model}));
+    if body.model != "pool/auto" && target["model"] != body.model {
+        return Err(ApiError::invalid("Conflicting target model"));
+    }
+    if let Some(effort) = effort {
+        if !target.is_object()
+            || (!target["reasoning_effort"].is_null()
+                && target["reasoning_effort"] != json!(effort))
+        {
+            return Err(ApiError::invalid("Conflicting target effort"));
+        }
+        target["reasoning_effort"] = json!(effort);
+    }
+    let mut dialogue = json!({
+        "target": target,
+        "messages": body.messages,
+        "preset": body.agenthub.preset,
+        "attachments": body.attachments.or(body.agenthub.attachments).unwrap_or_else(|| json!([])),
+        "allow_paid_fallback": body.agenthub.allow_paid_fallback.unwrap_or(false),
+        "execution_mode": if body.stream { "sse" } else { "sync" }
+    });
+    if body.agenthub.pass_through.unwrap_or(false) {
+        dialogue["pass_through"] = json!(true);
+    }
+    if let Some(format) = body.response_format {
+        dialogue["response_format"] = format;
+    }
+    Ok((dialogue, body.model, body.stream, body.max_tokens))
 }
 
 fn unpinned_chat_inputs(
@@ -850,6 +864,75 @@ mod tests {
         assert_eq!(
             manifest_omitted.effective_routing_policy.requested_effort,
             None
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn pinned_chat_adapter_preserves_pre_change_dialogue_fingerprint_when_pass_through_omitted_or_false()
+    -> TestResult {
+        let omitted_raw = json!({
+            "model": "gpt-5.4",
+            "messages": [{"role": "user", "content": "Inspect attachment"}],
+            "agenthub": {
+                "target": {"route_id": "openai", "model": "gpt-5.4"},
+                "preset": "structured-document-auditor"
+            }
+        });
+        let false_raw = json!({
+            "model": "gpt-5.4",
+            "messages": [{"role": "user", "content": "Inspect attachment"}],
+            "agenthub": {
+                "target": {"route_id": "openai", "model": "gpt-5.4"},
+                "preset": "structured-document-auditor",
+                "pass_through": false
+            }
+        });
+        let true_raw = json!({
+            "model": "gpt-5.4",
+            "messages": [{"role": "user", "content": "Inspect attachment"}],
+            "agenthub": {
+                "target": {"route_id": "openai", "model": "gpt-5.4"},
+                "preset": "structured-document-auditor",
+                "pass_through": true
+            }
+        });
+
+        let omitted_body: ChatBody = decode(omitted_raw).map_err(|e| e.message)?;
+        let false_body: ChatBody = decode(false_raw).map_err(|e| e.message)?;
+        let true_body: ChatBody = decode(true_raw).map_err(|e| e.message)?;
+
+        let (omitted_dialogue, _, _, cap_omitted) =
+            pinned_dialogue_request(omitted_body, None).map_err(|e| e.message)?;
+        let (false_dialogue, _, _, cap_false) =
+            pinned_dialogue_request(false_body, None).map_err(|e| e.message)?;
+        let (true_dialogue, _, _, cap_true) =
+            pinned_dialogue_request(true_body, None).map_err(|e| e.message)?;
+
+        assert!(omitted_dialogue.get("pass_through").is_none());
+        assert!(false_dialogue.get("pass_through").is_none());
+        assert_eq!(true_dialogue["pass_through"], json!(true));
+
+        let pre_change_dialogue = json!({
+            "target": {"route_id": "openai", "model": "gpt-5.4"},
+            "messages": [{"role": "user", "content": "Inspect attachment"}],
+            "preset": "structured-document-auditor",
+            "attachments": [],
+            "allow_paid_fallback": false,
+            "execution_mode": "sync"
+        });
+        let pre_change_hash = execution::dialogue_body_hash(&pre_change_dialogue, None, &None);
+        assert_eq!(
+            execution::dialogue_body_hash(&omitted_dialogue, cap_omitted, &None),
+            pre_change_hash
+        );
+        assert_eq!(
+            execution::dialogue_body_hash(&false_dialogue, cap_false, &None),
+            pre_change_hash
+        );
+        assert_ne!(
+            execution::dialogue_body_hash(&true_dialogue, cap_true, &None),
+            pre_change_hash
         );
         Ok(())
     }

@@ -212,10 +212,46 @@ fn task_hash(task: &Task) -> String {
         .into_iter()
         .map(|(sha, name, size)| (name, size, sha))
         .collect();
-    hash(
-        json!({"preset_slug":task.preset,"instructions":task.instructions,"json_schema":task.schema,
-        "overrides":task.overrides,"execution_mode":task.mode,"pass_through":task.pass_through,"files":files}),
-    )
+    let mut payload = json!({
+        "preset_slug": task.preset,
+        "instructions": task.instructions,
+        "json_schema": task.schema,
+        "overrides": task.overrides,
+        "execution_mode": task.mode,
+        "files": files
+    });
+    if task.pass_through {
+        payload["pass_through"] = json!(true);
+    }
+    hash(payload)
+}
+
+fn targeted_dialogue_request(target: &Value, task: &Task) -> Value {
+    let mut raw = json!({
+        "target": target,
+        "messages": [{
+            "role": "user",
+            "content": if task.instructions.is_empty() {
+                "Analyze the attached documents."
+            } else {
+                &task.instructions
+            }
+        }],
+        "execution_mode": task.mode,
+        "preset": task.preset,
+        "attachments": task.attachments,
+        "allow_paid_fallback": false
+    });
+    if task.pass_through {
+        raw["pass_through"] = json!(true);
+    }
+    if let Some(schema) = &task.schema {
+        raw["response_format"] = json!({
+            "type": "json_schema",
+            "json_schema": { "name": "document", "schema": schema }
+        });
+    }
+    raw
 }
 
 pub async fn analyze(
@@ -253,12 +289,7 @@ pub async fn analyze(
         }
     };
     if let Some(target) = task.target.as_ref() {
-        let mut raw = json!({"target":target,"messages":[{"role":"user","content":if task.instructions.is_empty() {"Analyze the attached documents."} else {&task.instructions}}],
-            "execution_mode":task.mode,"preset":task.preset,"attachments":task.attachments,"allow_paid_fallback":false,"pass_through":task.pass_through});
-        if let Some(schema) = task.schema {
-            raw["response_format"] =
-                json!({"type":"json_schema","json_schema":{"name":"document","schema":schema}});
-        }
+        let mut raw = targeted_dialogue_request(target, &task);
         let result = async {
             let overrides = parse_overrides(&task.overrides)?;
             if overrides.routing_hint.is_some() {
@@ -806,6 +837,85 @@ mod tests {
                     .as_str()
                     .is_some_and(|d| !d.is_empty())
         }));
+        Ok(())
+    }
+
+    #[test]
+    fn idempotency_fingerprints_preserve_pre_change_hashes_when_pass_through_is_false() -> TestResult
+    {
+        let file = storage::InputFile {
+            role: None,
+            file_id: Uuid::new_v4(),
+            original_filename: "notes.txt".into(),
+            size_bytes: 12,
+            sha256: "deadbeef".repeat(8),
+            server_rel_path: "f.bin".into(),
+        };
+        let default_task = Task {
+            preset: Some("structured-document-auditor".into()),
+            instructions: "Audit notes".into(),
+            files: vec![file.clone()],
+            ..Default::default()
+        };
+        let explicit_false_task = Task {
+            pass_through: false,
+            preset: Some("structured-document-auditor".into()),
+            instructions: "Audit notes".into(),
+            files: vec![file.clone()],
+            ..Default::default()
+        };
+        let pass_through_task = Task {
+            pass_through: true,
+            preset: Some("structured-document-auditor".into()),
+            instructions: "Audit notes".into(),
+            files: vec![file.clone()],
+            ..Default::default()
+        };
+
+        let pre_change_task_hash = hash(json!({
+            "preset_slug": default_task.preset,
+            "instructions": default_task.instructions,
+            "json_schema": default_task.schema,
+            "overrides": default_task.overrides,
+            "execution_mode": default_task.mode,
+            "files": [(&file.original_filename, file.size_bytes, &file.sha256)],
+        }));
+        assert_eq!(task_hash(&default_task), pre_change_task_hash);
+        assert_eq!(task_hash(&explicit_false_task), pre_change_task_hash);
+        assert_ne!(task_hash(&pass_through_task), pre_change_task_hash);
+
+        let target = json!({"route_id": "openai", "model": "gpt-5.4"});
+        let default_dialogue = targeted_dialogue_request(&target, &default_task);
+        let explicit_false_dialogue = targeted_dialogue_request(&target, &explicit_false_task);
+        let pass_through_dialogue = targeted_dialogue_request(&target, &pass_through_task);
+
+        assert!(default_dialogue.get("pass_through").is_none());
+        assert!(explicit_false_dialogue.get("pass_through").is_none());
+        assert_eq!(pass_through_dialogue["pass_through"], json!(true));
+
+        let pre_change_dialogue = json!({
+            "target": target,
+            "messages": [{"role": "user", "content": "Audit notes"}],
+            "execution_mode": ExecutionMode::Sync,
+            "preset": "structured-document-auditor",
+            "attachments": [],
+            "allow_paid_fallback": false,
+        });
+        let inline = Some(storage::file_digests(&default_task.files));
+        let pre_change_dialogue_hash =
+            execution::dialogue_body_hash(&pre_change_dialogue, None, &inline);
+        assert_eq!(
+            execution::dialogue_body_hash(&default_dialogue, None, &inline),
+            pre_change_dialogue_hash
+        );
+        assert_eq!(
+            execution::dialogue_body_hash(&explicit_false_dialogue, None, &inline),
+            pre_change_dialogue_hash
+        );
+        assert_ne!(
+            execution::dialogue_body_hash(&pass_through_dialogue, None, &inline),
+            pre_change_dialogue_hash
+        );
         Ok(())
     }
 }

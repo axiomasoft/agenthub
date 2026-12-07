@@ -68,6 +68,8 @@ pub struct ManifestFile {
     pub raw_path: String,
     pub size_bytes: u64,
     pub sha256: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pass_through: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -275,6 +277,7 @@ pub async fn run_worker(spec_path: &Path, out: &Path) -> Result<Manifest> {
             raw_path: format!("/workspace/{raw_path}"),
             size_bytes: bytes.len() as u64,
             sha256: digest(&bytes),
+            pass_through: file_pass_through,
         });
         let mut artifacts = Artifacts {
             root: out,
@@ -381,8 +384,10 @@ fn verify_worker_manifest(
         let record = registry
             .get(&id)
             .ok_or_else(|| IngestError::invalid("unknown upload"))?;
+        let expected_pass_through = file_uses_pass_through(spec, &file.original_filename);
         if formats.insert(id, file.detected_format).is_some()
             || names.get(&id).copied() != Some(&file.original_filename)
+            || file.pass_through != expected_pass_through
             || file.raw_path != format!("/workspace/raw/{id}.{}", file.detected_format.extension())
             || file.sha256 != record.sha256
             || file.size_bytes != record.size_bytes

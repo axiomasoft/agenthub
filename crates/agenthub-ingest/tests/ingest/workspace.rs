@@ -379,6 +379,7 @@ async fn pass_through_preserves_normalized_txt_md_json_pdf_with_bounds() -> Test
         ]
     );
     assert!(manifest.normalized_artifacts.is_empty());
+    assert!(manifest.files.iter().all(|f| f.pass_through));
 
     for (file, expected_bytes) in
         manifest
@@ -494,6 +495,7 @@ async fn pass_through_preserves_normalized_txt_md_json_pdf_with_bounds() -> Test
         fallback_manifest.files[0].detected_format,
         DetectedFormat::Pdf
     );
+    assert!(!fallback_manifest.files[0].pass_through);
     assert!(
         fallback_manifest
             .normalized_artifacts
