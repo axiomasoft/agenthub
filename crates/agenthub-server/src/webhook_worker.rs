@@ -1,5 +1,7 @@
 use std::{
+    fmt, io,
     net::{IpAddr, SocketAddr},
+    path::Path,
     sync::Arc,
     time::Duration,
 };
@@ -8,15 +10,18 @@ use agenthub_auth::secrets::{RedactedString, resolve_secret_ref};
 use agenthub_core::config::WebhookConfig;
 use agenthub_db::{
     DbError,
-    outbox::{self, Delivery, DeliveryResult},
+    outbox::{self, Delivery, DeliveryResult, WEBHOOK_OUTBOX_CHANNEL},
 };
 use async_trait::async_trait;
 use futures::{StreamExt, stream};
 use hmac::{Hmac, Mac};
-use reqwest::StatusCode;
+use reqwest::{
+    StatusCode,
+    dns::{Addrs, Name, Resolve, Resolving},
+};
 use serde::Serialize;
 use sha2::Sha256;
-use sqlx::PgPool;
+use sqlx::{PgPool, postgres::PgListener};
 use tokio_util::sync::CancellationToken;
 use url::{Host, Url};
 use uuid::Uuid;
@@ -38,30 +43,184 @@ pub trait WebhookTransport: Send + Sync {
     ) -> Result<StatusCode, DeliveryError>;
 }
 
-pub struct HttpsTransport {
-    pub allowed_host_suffixes: Vec<String>,
-    pub timeout: Duration,
+#[derive(Debug)]
+struct BlockedDestination;
+
+impl fmt::Display for BlockedDestination {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("webhook destination blocked by SSRF policy")
+    }
 }
 
-pub fn validate_url(value: &str, suffixes: &[String]) -> Result<Url, DeliveryError> {
+impl std::error::Error for BlockedDestination {}
+
+struct SsrfDnsResolver {
+    allowed_host_suffixes: Vec<String>,
+    allowed_internal_hosts: Vec<String>,
+    allow_private: bool,
+    require_private: bool,
+}
+
+impl Resolve for SsrfDnsResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let host = name.as_str().to_owned();
+        let host_allowed = is_internal_host(&host, &self.allowed_internal_hosts)
+            || matches_suffix(&host, &self.allowed_host_suffixes);
+        let allow_private = self.allow_private;
+        let require_private = self.require_private;
+        Box::pin(async move {
+            if !host_allowed {
+                return Err(
+                    Box::new(BlockedDestination) as Box<dyn std::error::Error + Send + Sync>
+                );
+            }
+            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
+                .await
+                .map_err(|err| Box::new(err) as Box<dyn std::error::Error + Send + Sync>)?
+                .collect();
+            if addrs.is_empty()
+                || !addrs
+                    .iter()
+                    .all(|addr| ip_allowed(addr.ip(), allow_private, require_private))
+            {
+                return Err(
+                    Box::new(BlockedDestination) as Box<dyn std::error::Error + Send + Sync>
+                );
+            }
+            Ok(Box::new(addrs.into_iter()) as Addrs)
+        })
+    }
+}
+
+pub struct HttpsTransport {
+    config: WebhookConfig,
+    timeout: Duration,
+    https_client: reqwest::Client,
+    http_private_client: Option<reqwest::Client>,
+}
+
+impl HttpsTransport {
+    pub fn new(config: WebhookConfig) -> io::Result<Self> {
+        let timeout = Duration::from_secs(config.request_timeout_secs.max(1));
+        let mut https_builder = reqwest::Client::builder()
+            .no_proxy()
+            .retry(reqwest::retry::never())
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(timeout)
+            .dns_resolver(Arc::new(SsrfDnsResolver {
+                allowed_host_suffixes: config.allowed_host_suffixes.clone(),
+                allowed_internal_hosts: config.allowed_internal_hosts.clone(),
+                allow_private: config.allow_private_destinations,
+                require_private: false,
+            }));
+        if let Some(ca_path) = &config.custom_ca_bundle_path {
+            for cert in load_ca_certs(ca_path)? {
+                https_builder = https_builder.add_root_certificate(cert);
+            }
+        }
+        let https_client = https_builder.build().map_err(|err| {
+            io::Error::other(format!("failed to build webhook HTTPS client: {err}"))
+        })?;
+        let http_private_client =
+            if config.allow_private_destinations && config.allow_http_for_private {
+                Some(
+                    reqwest::Client::builder()
+                        .no_proxy()
+                        .retry(reqwest::retry::never())
+                        .redirect(reqwest::redirect::Policy::none())
+                        .timeout(timeout)
+                        .dns_resolver(Arc::new(SsrfDnsResolver {
+                            allowed_host_suffixes: config.allowed_host_suffixes.clone(),
+                            allowed_internal_hosts: config.allowed_internal_hosts.clone(),
+                            allow_private: true,
+                            require_private: true,
+                        }))
+                        .build()
+                        .map_err(|err| {
+                            io::Error::other(format!("failed to build webhook HTTP client: {err}"))
+                        })?,
+                )
+            } else {
+                None
+            };
+        Ok(Self {
+            config,
+            timeout,
+            https_client,
+            http_private_client,
+        })
+    }
+}
+
+fn load_ca_certs(path: &Path) -> io::Result<Vec<reqwest::Certificate>> {
+    let pem = std::fs::read(path).map_err(|err| {
+        io::Error::new(
+            err.kind(),
+            format!(
+                "failed to read webhook custom CA bundle {}: {err}",
+                path.display()
+            ),
+        )
+    })?;
+    let certs = reqwest::Certificate::from_pem_bundle(&pem).map_err(|err| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid webhook custom CA bundle {}: {err}", path.display()),
+        )
+    })?;
+    if certs.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "webhook custom CA bundle {} contains no certificates",
+                path.display()
+            ),
+        ));
+    }
+    Ok(certs)
+}
+
+fn is_internal_host(host: &str, allowed_internal_hosts: &[String]) -> bool {
+    allowed_internal_hosts.iter().any(|allowed| {
+        let allowed = allowed.trim();
+        !allowed.is_empty() && host.eq_ignore_ascii_case(allowed)
+    })
+}
+
+fn matches_suffix(host: &str, allowed_host_suffixes: &[String]) -> bool {
+    let host_lower = host.to_ascii_lowercase();
+    allowed_host_suffixes.iter().any(|suffix| {
+        let suffix = suffix.trim().trim_start_matches('.').to_ascii_lowercase();
+        !suffix.is_empty()
+            && (host_lower == suffix
+                || host_lower
+                    .strip_suffix(&suffix)
+                    .is_some_and(|prefix| prefix.ends_with('.')))
+    })
+}
+
+fn is_host_allowed(host: &str, config: &WebhookConfig) -> bool {
+    is_internal_host(host, &config.allowed_internal_hosts)
+        || matches_suffix(host, &config.allowed_host_suffixes)
+}
+
+pub fn validate_url(value: &str, config: &WebhookConfig) -> Result<Url, DeliveryError> {
     let url = Url::parse(value).map_err(|_| DeliveryError::Blocked)?;
     let Some(Host::Domain(host)) = url.host() else {
         return Err(DeliveryError::Blocked);
     };
+    let scheme_allowed = match url.scheme() {
+        "https" => true,
+        "http" => config.allow_private_destinations && config.allow_http_for_private,
+        _ => false,
+    };
     if value.len() > 4096
-        || url.scheme() != "https"
+        || !scheme_allowed
         || !url.username().is_empty()
         || url.password().is_some()
         || url.fragment().is_some()
         || host.ends_with('.')
-        || !suffixes.iter().any(|suffix| {
-            let suffix = suffix.trim_start_matches('.').to_ascii_lowercase();
-            !suffix.is_empty()
-                && (host == suffix
-                    || host
-                        .strip_suffix(&suffix)
-                        .is_some_and(|prefix| prefix.ends_with('.')))
-        })
+        || !is_host_allowed(host, config)
     {
         return Err(DeliveryError::Blocked);
     }
@@ -94,17 +253,75 @@ pub fn public_ip(ip: IpAddr) -> bool {
     }
 }
 
-async fn resolve(url: &Url) -> Result<Vec<SocketAddr>, DeliveryError> {
+pub fn is_private_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, _, _] = v4.octets();
+            v4.is_loopback() || v4.is_private() || (a == 100 && (64..=127).contains(&b))
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_private_ip(IpAddr::V4(v4));
+            }
+            v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00
+        }
+    }
+}
+
+fn ip_allowed(ip: IpAddr, allow_private: bool, require_private: bool) -> bool {
+    if require_private {
+        allow_private && is_private_ip(ip)
+    } else if allow_private {
+        public_ip(ip) || is_private_ip(ip)
+    } else {
+        public_ip(ip)
+    }
+}
+
+fn validate_resolved_addrs(
+    url: &Url,
+    addrs: &[SocketAddr],
+    config: &WebhookConfig,
+) -> Result<(), DeliveryError> {
+    if addrs.is_empty() {
+        return Err(DeliveryError::Blocked);
+    }
+    let require_private = url.scheme() == "http";
+    if require_private && !(config.allow_private_destinations && config.allow_http_for_private) {
+        return Err(DeliveryError::Blocked);
+    }
+    if !addrs.iter().all(|addr| {
+        ip_allowed(
+            addr.ip(),
+            config.allow_private_destinations,
+            require_private,
+        )
+    }) {
+        return Err(DeliveryError::Blocked);
+    }
+    Ok(())
+}
+
+async fn resolve(url: &Url, config: &WebhookConfig) -> Result<Vec<SocketAddr>, DeliveryError> {
     let host = url.host_str().ok_or(DeliveryError::Blocked)?;
     let port = url.port_or_known_default().ok_or(DeliveryError::Blocked)?;
     let addrs: Vec<_> = tokio::net::lookup_host((host, port))
         .await
         .map_err(|_| DeliveryError::Network)?
         .collect();
-    if addrs.is_empty() || addrs.iter().any(|addr| !public_ip(addr.ip())) {
-        return Err(DeliveryError::Blocked);
-    }
+    validate_resolved_addrs(url, &addrs, config)?;
     Ok(addrs)
+}
+
+fn is_blocked_error(err: &reqwest::Error) -> bool {
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(source) = current {
+        if source.is::<BlockedDestination>() {
+            return true;
+        }
+        current = source.source();
+    }
+    false
 }
 
 #[async_trait]
@@ -116,17 +333,15 @@ impl WebhookTransport for HttpsTransport {
         body: Vec<u8>,
     ) -> Result<StatusCode, DeliveryError> {
         tokio::time::timeout(self.timeout, async {
-            let url = validate_url(value, &self.allowed_host_suffixes)?;
-            let host = url.host_str().ok_or(DeliveryError::Blocked)?;
-            let addrs = resolve(&url).await?;
-            let client = reqwest::Client::builder()
-                .no_proxy()
-                .retry(reqwest::retry::never())
-                .redirect(reqwest::redirect::Policy::none())
-                .timeout(self.timeout)
-                .resolve_to_addrs(host, &addrs)
-                .build()
-                .map_err(|_| DeliveryError::Network)?;
+            let url = validate_url(value, &self.config)?;
+            let client = match url.scheme() {
+                "https" => &self.https_client,
+                "http" => self
+                    .http_private_client
+                    .as_ref()
+                    .ok_or(DeliveryError::Blocked)?,
+                _ => return Err(DeliveryError::Blocked),
+            };
             let status = client
                 .post(url)
                 .header("Content-Type", "application/json")
@@ -134,7 +349,13 @@ impl WebhookTransport for HttpsTransport {
                 .body(body)
                 .send()
                 .await
-                .map_err(|_| DeliveryError::Network)?
+                .map_err(|err| {
+                    if is_blocked_error(&err) {
+                        DeliveryError::Blocked
+                    } else {
+                        DeliveryError::Network
+                    }
+                })?
                 .status();
             if status.is_redirection() {
                 return Err(DeliveryError::Redirect);
@@ -159,25 +380,102 @@ pub struct WebhookOutboxWorker {
     pub transport: Arc<dyn WebhookTransport>,
 }
 
+async fn connect_outbox_listener(db: &PgPool) -> Option<PgListener> {
+    let mut listener = match PgListener::connect_with(db).await {
+        Ok(listener) => listener,
+        Err(err) => {
+            tracing::warn!(
+                channel = WEBHOOK_OUTBOX_CHANNEL,
+                error = %err,
+                "failed to connect webhook PG listener; falling back to periodic poll"
+            );
+            return None;
+        }
+    };
+    if let Err(err) = listener.listen(WEBHOOK_OUTBOX_CHANNEL).await {
+        tracing::warn!(
+            channel = WEBHOOK_OUTBOX_CHANNEL,
+            error = %err,
+            "failed to listen on webhook PG channel; falling back to periodic poll"
+        );
+        return None;
+    }
+    Some(listener)
+}
+
 impl WebhookOutboxWorker {
     pub async fn run(self, stop: CancellationToken) {
+        let mut listener = connect_outbox_listener(&self.db).await;
+        self.drain_pending(&stop).await;
         let mut interval = tokio::time::interval(Duration::from_secs(
-            self.config.worker_poll_interval_secs.max(1),
+            self.config.worker_poll_interval_secs.max(15),
         ));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        interval.tick().await;
         loop {
-            tokio::select! {
-                biased;
-                () = stop.cancelled() => break,
-                _ = interval.tick() => {
-                    if self.deliver_batch().await.is_err() {
-                        tracing::warn!("webhook outbox batch failed");
+            if let Some(active_listener) = listener.as_mut() {
+                tokio::select! {
+                    biased;
+                    () = stop.cancelled() => break,
+                    notification = active_listener.try_recv() => {
+                        match notification {
+                            Ok(Some(_)) => {
+                                self.drain_pending(&stop).await;
+                            }
+                            Ok(None) => {
+                                tracing::info!(
+                                    channel = WEBHOOK_OUTBOX_CHANNEL,
+                                    "webhook PG listener reconnected; draining pending outbox"
+                                );
+                                self.drain_pending(&stop).await;
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    error = %err,
+                                    "webhook PG listener disconnected; will reconnect on fallback tick"
+                                );
+                                listener = None;
+                                self.drain_pending(&stop).await;
+                            }
+                        }
+                    }
+                    _ = interval.tick() => {
+                        self.drain_pending(&stop).await;
+                    }
+                }
+            } else {
+                tokio::select! {
+                    biased;
+                    () = stop.cancelled() => break,
+                    _ = interval.tick() => {
+                        listener = connect_outbox_listener(&self.db).await;
+                        self.drain_pending(&stop).await;
                     }
                 }
             }
         }
     }
 
+    async fn drain_pending(&self, stop: &CancellationToken) {
+        let limit = self.config.batch_size.min(100) as usize;
+        while !stop.is_cancelled() {
+            match self.deliver_batch_count().await {
+                Ok(count) if count < limit || limit == 0 => break,
+                Ok(_) => continue,
+                Err(_) => {
+                    tracing::warn!("webhook outbox batch failed");
+                    break;
+                }
+            }
+        }
+    }
+
     pub async fn deliver_batch(&self) -> Result<(), DbError> {
+        let _ = self.deliver_batch_count().await?;
+        Ok(())
+    }
+
+    async fn deliver_batch_count(&self) -> Result<usize, DbError> {
         let worker = Uuid::new_v4().to_string();
         let batch = outbox::claim_pending_batch(
             &self.db,
@@ -189,12 +487,14 @@ impl WebhookOutboxWorker {
                 .map_err(|_| DbError::Invalid("webhook claim TTL"))?,
         )
         .await?;
+        let count = batch.len();
         let results = stream::iter(batch)
             .map(|delivery| async move { self.deliver(&delivery).await })
             .buffer_unordered(100)
             .collect::<Vec<_>>()
             .await;
-        results.into_iter().collect::<Result<(), _>>()
+        results.into_iter().collect::<Result<(), _>>()?;
+        Ok(count)
     }
 
     async fn deliver(&self, delivery: &Delivery) -> Result<(), DbError> {
@@ -307,12 +607,191 @@ pub async fn validate_registration(
     value: &str,
     config: &WebhookConfig,
 ) -> Result<Url, DeliveryError> {
-    let url = validate_url(value, &config.allowed_host_suffixes)?;
+    let url = validate_url(value, config)?;
     tokio::time::timeout(
-        Duration::from_secs(config.request_timeout_secs),
-        resolve(&url),
+        Duration::from_secs(config.request_timeout_secs.max(1)),
+        resolve(&url, config),
     )
     .await
     .map_err(|_| DeliveryError::Network)??;
     Ok(url)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+    fn docker_webhook_config() -> WebhookConfig {
+        WebhookConfig {
+            allowed_host_suffixes: Vec::new(),
+            allow_private_destinations: true,
+            allow_http_for_private: true,
+            allowed_internal_hosts: vec!["app".into(), "agelto-app".into(), "nginx".into()],
+            ..WebhookConfig::default()
+        }
+    }
+
+    #[test]
+    fn validate_url_allows_internal_docker_http_and_rejects_public_or_disallowed() {
+        let docker_cfg = docker_webhook_config();
+        assert!(validate_url("http://app/api/agenthub/v1/webhook", &docker_cfg).is_ok());
+        assert!(validate_url("http://APP:8080/api/agenthub/v1/webhook", &docker_cfg).is_ok());
+        assert!(validate_url("https://nginx/hooks", &docker_cfg).is_ok());
+        assert_eq!(
+            validate_url("http://public.example.com/webhook", &docker_cfg),
+            Err(DeliveryError::Blocked)
+        );
+        assert_eq!(
+            validate_url("https://public.example.com/webhook", &docker_cfg),
+            Err(DeliveryError::Blocked)
+        );
+        assert_eq!(
+            validate_url("http://127.0.0.1:8080/webhook", &docker_cfg),
+            Err(DeliveryError::Blocked)
+        );
+
+        let mut no_http = docker_webhook_config();
+        no_http.allow_http_for_private = false;
+        assert_eq!(
+            validate_url("http://app/api/agenthub/v1/webhook", &no_http),
+            Err(DeliveryError::Blocked)
+        );
+        assert!(validate_url("https://app/api/agenthub/v1/webhook", &no_http).is_ok());
+
+        let mut no_private = docker_webhook_config();
+        no_private.allow_private_destinations = false;
+        assert_eq!(
+            validate_url("http://app/api/agenthub/v1/webhook", &no_private),
+            Err(DeliveryError::Blocked)
+        );
+    }
+
+    #[test]
+    fn validate_resolved_addrs_requires_https_for_public_ips_and_respects_private_flag()
+    -> TestResult {
+        let mut cfg = docker_webhook_config();
+        cfg.allowed_host_suffixes = vec!["example.com".into()];
+
+        let internal_http = Url::parse("http://app/api/agenthub/v1/webhook")?;
+        let public_http = Url::parse("http://public.example.com/webhook")?;
+        let public_https = Url::parse("https://public.example.com/webhook")?;
+        let internal_https = Url::parse("https://app/api/agenthub/v1/webhook")?;
+
+        let docker_ip: SocketAddr = "172.18.0.5:80".parse()?;
+        let loopback_ip: SocketAddr = "127.0.0.1:80".parse()?;
+        let public_addr: SocketAddr = "93.184.216.34:80".parse()?;
+        let metadata_addr: SocketAddr = "169.254.169.254:80".parse()?;
+
+        assert!(validate_resolved_addrs(&internal_http, &[docker_ip], &cfg).is_ok());
+        assert!(validate_resolved_addrs(&internal_http, &[loopback_ip], &cfg).is_ok());
+        assert_eq!(
+            validate_resolved_addrs(&public_http, &[public_addr], &cfg),
+            Err(DeliveryError::Blocked)
+        );
+        assert_eq!(
+            validate_resolved_addrs(&internal_http, &[docker_ip, public_addr], &cfg),
+            Err(DeliveryError::Blocked)
+        );
+        assert_eq!(
+            validate_resolved_addrs(&internal_http, &[metadata_addr], &cfg),
+            Err(DeliveryError::Blocked)
+        );
+        assert!(validate_resolved_addrs(&public_https, &[public_addr], &cfg).is_ok());
+
+        let mut strict_cfg = cfg;
+        strict_cfg.allow_private_destinations = false;
+        assert_eq!(
+            validate_resolved_addrs(&internal_https, &[docker_ip], &strict_cfg),
+            Err(DeliveryError::Blocked)
+        );
+        assert_eq!(
+            validate_resolved_addrs(&internal_https, &[loopback_ip], &strict_cfg),
+            Err(DeliveryError::Blocked)
+        );
+        assert!(validate_resolved_addrs(&public_https, &[public_addr], &strict_cfg).is_ok());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn validate_registration_and_pooled_http_transport_deliver_to_private_host() -> TestResult
+    {
+        let strict_cfg = WebhookConfig {
+            allowed_internal_hosts: vec!["localhost".into()],
+            allow_private_destinations: false,
+            allow_http_for_private: false,
+            request_timeout_secs: 2,
+            ..WebhookConfig::default()
+        };
+        assert_eq!(
+            validate_registration("https://localhost/webhook", &strict_cfg).await,
+            Err(DeliveryError::Blocked)
+        );
+        let strict_transport = HttpsTransport::new(strict_cfg)?;
+        assert_eq!(
+            strict_transport
+                .send("https://localhost/webhook", "t=1,v1=00", b"{}".to_vec())
+                .await,
+            Err(DeliveryError::Blocked)
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = hits.clone();
+        let router = axum::Router::new().route(
+            "/api/agenthub/v1/webhook",
+            axum::routing::post(move || {
+                let hits = hits_clone.clone();
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    axum::http::StatusCode::NO_CONTENT
+                }
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, router).await });
+
+        let private_cfg = WebhookConfig {
+            allowed_internal_hosts: vec!["localhost".into()],
+            allow_private_destinations: true,
+            allow_http_for_private: true,
+            request_timeout_secs: 5,
+            ..WebhookConfig::default()
+        };
+        let url = format!("http://localhost:{port}/api/agenthub/v1/webhook");
+        assert!(validate_registration(&url, &private_cfg).await.is_ok());
+
+        let transport = HttpsTransport::new(private_cfg)?;
+        for _ in 0..2 {
+            let status = transport
+                .send(&url, "t=1,v1=00", br#"{"status":"COMPLETED"}"#.to_vec())
+                .await
+                .map_err(|err| format!("delivery failed: {err:?}"))?;
+            assert_eq!(status, StatusCode::NO_CONTENT);
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        server.abort();
+        Ok(())
+    }
+
+    #[test]
+    fn custom_ca_bundle_path_rejects_missing_or_invalid_pem() -> TestResult {
+        let missing_cfg = WebhookConfig {
+            custom_ca_bundle_path: Some("/nonexistent/agenthub-ca-bundle.pem".into()),
+            ..WebhookConfig::default()
+        };
+        assert!(HttpsTransport::new(missing_cfg).is_err());
+
+        let dir = tempfile::tempdir()?;
+        let bad_pem = dir.path().join("bad.pem");
+        std::fs::write(&bad_pem, b"not a pem certificate")?;
+        let bad_cfg = WebhookConfig {
+            custom_ca_bundle_path: Some(bad_pem),
+            ..WebhookConfig::default()
+        };
+        assert!(HttpsTransport::new(bad_cfg).is_err());
+        Ok(())
+    }
 }

@@ -710,6 +710,9 @@ async fn finalize(
     }
     if terminal {
         outbox::enqueue(&mut tx, job.tenant_id, p.job_id.0, job_status).await?;
+        jobs::notify_event(&mut tx, "finished", p.job_id.0).await?;
+    } else {
+        jobs::notify_event(&mut tx, "updated", p.job_id.0).await?;
     }
     tx.commit().await?;
     Ok(FinalizeOutcome::Published {
@@ -743,6 +746,7 @@ pub async fn finish_between_routes(
     sqlx::query("UPDATE execution_jobs SET status=$2,error_code=$3,finished_at=clock_timestamp() WHERE id=$1")
         .bind(job_id.0).bind(status).bind(error).execute(&mut *tx).await?;
     outbox::enqueue(&mut tx, job.tenant_id, job_id.0, status).await?;
+    jobs::notify_event(&mut tx, "finished", job_id.0).await?;
     tx.commit().await?;
     Ok(())
 }
@@ -838,6 +842,7 @@ pub async fn finalize_job_terminal_no_attempt(
         return Ok(FinalizeOutcome::LeaseLost);
     }
     outbox::enqueue(&mut tx, job.tenant_id, id.0, status).await?;
+    jobs::notify_event(&mut tx, "finished", id.0).await?;
     tx.commit().await?;
     Ok(FinalizeOutcome::Published {
         job_transitioned_to_terminal: true,
@@ -1072,7 +1077,8 @@ async fn publish_orphan(
         .bind(code)
         .execute(&mut **tx)
         .await?;
-    outbox::enqueue(tx, tenant, job, status).await
+    outbox::enqueue(tx, tenant, job, status).await?;
+    jobs::notify_event(tx, "finished", job).await
 }
 
 /// Reconcile an HTTP call after the node supervisor confirms the owner is gone.

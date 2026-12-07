@@ -61,6 +61,7 @@ fn example_config_deserializes_with_all_limits() -> Result<(), toml::de::Error> 
     let server = &config.server;
     assert_eq!(server.shutdown_grace_secs, 30);
     assert_eq!(server.max_request_body_bytes, 115_343_360);
+    assert_eq!(server.max_concurrent_workers, 32);
 
     let database = &config.database;
     assert_eq!(database.max_connections, 20);
@@ -136,6 +137,10 @@ fn example_config_deserializes_with_all_limits() -> Result<(), toml::de::Error> 
     assert_eq!(webhooks.claim_ttl_secs, 60);
     assert_eq!(webhooks.request_timeout_secs, 10);
     assert_eq!(webhooks.max_attempts, 6);
+    assert!(!webhooks.allow_private_destinations);
+    assert!(!webhooks.allow_http_for_private);
+    assert!(webhooks.allowed_internal_hosts.is_empty());
+    assert!(webhooks.custom_ca_bundle_path.is_none());
 
     let retention = &config.retention;
     assert_eq!(retention.orphan_runtime_max_age_secs, 3_600);
@@ -162,11 +167,37 @@ fn docker_config_deserializes_with_declarative_client() -> Result<(), toml::de::
     let config: AgentHubConfig =
         toml::from_str(include_str!("../../../config/agenthub.docker.toml"))?;
     assert!(config.server.admin_allow_loopback);
+    assert_eq!(config.server.max_concurrent_workers, 32);
     assert_eq!(config.sandbox.cgroup_mode, CgroupMode::FallbackProcessGroup);
     assert!(config.retention.cleanup_after_job_completion);
+    assert_eq!(config.webhooks.worker_poll_interval_secs, 15);
+    assert!(config.webhooks.allow_private_destinations);
+    assert!(config.webhooks.allow_http_for_private);
+    assert_eq!(
+        config.webhooks.allowed_internal_hosts,
+        vec!["app", "agelto-app", "nginx"]
+    );
+    assert!(config.webhooks.custom_ca_bundle_path.is_none());
     assert_eq!(config.api_clients.len(), 1);
     assert_eq!(config.api_clients[0].key_id, "local-dev");
     assert!(config.cli_bundles[&ProviderKind::Grok].enabled);
+    Ok(())
+}
+
+#[test]
+fn server_config_validates_positive_max_concurrent_workers() -> Result<(), toml::de::Error> {
+    let with_custom = EXAMPLE_CONFIG.replace(
+        "max_request_body_bytes = 115343360",
+        "max_request_body_bytes = 115343360\nmax_concurrent_workers = 64",
+    );
+    let parsed: AgentHubConfig = toml::from_str(&with_custom)?;
+    assert_eq!(parsed.server.max_concurrent_workers, 64);
+
+    let with_zero = EXAMPLE_CONFIG.replace(
+        "max_request_body_bytes = 115343360",
+        "max_request_body_bytes = 115343360\nmax_concurrent_workers = 0",
+    );
+    assert!(toml::from_str::<AgentHubConfig>(&with_zero).is_err());
     Ok(())
 }
 

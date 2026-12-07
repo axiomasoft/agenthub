@@ -4,6 +4,8 @@ use serde_json::Value;
 use sqlx::{FromRow, PgPool};
 use uuid::Uuid;
 
+pub const WEBHOOK_OUTBOX_CHANNEL: &str = "webhook_outbox_ready";
+
 pub(crate) async fn enqueue(
     tx: &mut Tx<'_>,
     tenant: Uuid,
@@ -15,12 +17,19 @@ pub(crate) async fn enqueue(
         INSERT INTO webhook_outbox(event_id,endpoint_id,tenant_id,job_id,event_type,payload)
         SELECT eid,id,$1,$2,'job.'||lower($3),jsonb_build_object('event_id',eid,'job_id',$2::uuid,'status',$3::text)
         FROM events";
-    sqlx::query(sql)
+    let inserted = sqlx::query(sql)
         .bind(tenant)
         .bind(job)
         .bind(status)
         .execute(&mut **tx)
         .await?;
+    if inserted.rows_affected() > 0 {
+        sqlx::query("SELECT pg_notify($1, $2)")
+            .bind(WEBHOOK_OUTBOX_CHANNEL)
+            .bind(job.to_string())
+            .execute(&mut **tx)
+            .await?;
+    }
     Ok(())
 }
 

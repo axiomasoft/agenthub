@@ -61,9 +61,17 @@ struct Server {
     stop: CancellationToken,
     stopping: AtomicBool,
     wake_jobs: Notify,
+    job_events: broadcast::Sender<execution::JobEvent>,
+    lease_released: Arc<Notify>,
     active: DashMap<Uuid, CancellationToken>,
     upload_slots: DashMap<Uuid, Arc<Semaphore>>,
     streams: DashMap<Uuid, broadcast::Sender<execution::StreamUpdate>>,
+}
+
+impl Server {
+    fn notify_job_event(&self, event: execution::JobEvent) {
+        let _ = self.job_events.send(event);
+    }
 }
 
 pub type ServerResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -140,6 +148,30 @@ pub fn load_config(path: &Path) -> ServerResult<AgentHubConfig> {
     }
     if let Ok(enabled) = std::env::var("AGENTHUB_DOCLING_OCR_ENABLED") {
         cfg.docling_ocr.enabled = enabled.parse()?;
+    }
+    if let Ok(workers) = std::env::var("AGENTHUB_SERVER_MAX_CONCURRENT_WORKERS") {
+        cfg.server.max_concurrent_workers = workers.parse()?;
+    }
+    if cfg.server.max_concurrent_workers == 0 {
+        return Err(io::Error::other("max_concurrent_workers must be >= 1").into());
+    }
+    if let Ok(allow) = std::env::var("AGENTHUB_WEBHOOK_ALLOW_PRIVATE_DESTINATIONS") {
+        cfg.webhooks.allow_private_destinations = allow.parse()?;
+    }
+    if let Ok(allow) = std::env::var("AGENTHUB_WEBHOOK_ALLOW_HTTP_FOR_PRIVATE") {
+        cfg.webhooks.allow_http_for_private = allow.parse()?;
+    }
+    if let Ok(hosts) = std::env::var("AGENTHUB_WEBHOOK_ALLOWED_INTERNAL_HOSTS") {
+        cfg.webhooks.allowed_internal_hosts = hosts
+            .split(',')
+            .map(str::trim)
+            .filter(|host| !host.is_empty())
+            .map(str::to_owned)
+            .collect();
+    }
+    if let Ok(path) = std::env::var("AGENTHUB_WEBHOOK_CUSTOM_CA_BUNDLE_PATH") {
+        let trimmed = path.trim();
+        cfg.webhooks.custom_ca_bundle_path = (!trimmed.is_empty()).then(|| PathBuf::from(trimmed));
     }
     Ok(cfg)
 }
@@ -264,6 +296,8 @@ async fn start(
         stop: CancellationToken::new(),
         stopping: AtomicBool::new(false),
         wake_jobs: Notify::new(),
+        job_events: broadcast::channel(1024).0,
+        lease_released: Arc::new(Notify::new()),
         active: DashMap::new(),
         upload_slots: DashMap::new(),
         streams: DashMap::new(),
@@ -321,6 +355,8 @@ pub fn router_for_config(cfg: AgentHubConfig, db: PgPool) -> ServerResult<axum::
         stop: CancellationToken::new(),
         stopping: AtomicBool::new(false),
         wake_jobs: Notify::new(),
+        job_events: broadcast::channel(1024).0,
+        lease_released: Arc::new(Notify::new()),
         active: DashMap::new(),
         upload_slots: DashMap::new(),
         streams: DashMap::new(),

@@ -3,11 +3,11 @@
 CREATE TABLE accounts (
     id                          UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     kind                        TEXT NOT NULL CHECK (kind IN ('cli', 'api')),
-    provider                    TEXT NOT NULL CHECK (provider IN ('agy', 'grok', 'codex', 'claude', 'gemini', 'openai', 'openai_compatible')),
+    provider                    TEXT NOT NULL CHECK (length(provider) BETWEEN 1 AND 64),
     contract_tier               TEXT NOT NULL CHECK (contract_tier IN ('personal_subscription', 'workspace_enterprise', 'api_key_paid', 'local_self_hosted')),
     label                       TEXT NOT NULL UNIQUE,
     status                      TEXT NOT NULL DEFAULT 'ACTIVE'
-                                CHECK (status IN ('PENDING_AUTH', 'ACTIVE', 'COOLDOWN', 'AUTH_EXPIRED', 'DISABLED')),
+                                CHECK (length(status) BETWEEN 1 AND 64),
     owner_tenant_id             UUID NULL,
     allowed_tenants             JSONB NOT NULL DEFAULT '[]'::jsonb,
     allow_shared_tenants        BOOLEAN NOT NULL DEFAULT false,
@@ -31,8 +31,14 @@ ALTER TABLE cli_accounts
 -- Динамические платные HTTP API-аккаунты (без фиктивного profile_dir!).
 CREATE TABLE api_accounts (
     account_id                  UUID PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
-    adapter                     TEXT NOT NULL CHECK (adapter IN ('openai', 'gemini', 'openai_compatible')),
-    origin                      TEXT NOT NULL CHECK (origin LIKE 'https://%' OR origin LIKE 'http://127.0.0.1%' OR origin LIKE 'http://localhost%'),
+    adapter                     TEXT NOT NULL CHECK (length(adapter) BETWEEN 1 AND 64),
+    origin                      TEXT NOT NULL CHECK (
+                                    origin LIKE 'https://%'
+                                    OR origin LIKE 'http://127.0.0.1%'
+                                    OR origin LIKE 'http://localhost%'
+                                    OR origin LIKE 'http://[::1]%'
+                                    OR origin ~ '^http://[a-zA-Z0-9_-]+(:[0-9]+)?(/.*)?$'
+                                ),
     secret_ref                  TEXT NOT NULL CHECK (secret_ref LIKE 'env:%' OR secret_ref LIKE 'file:%'),
     max_concurrency             INT NOT NULL DEFAULT 8 CHECK (max_concurrency BETWEEN 1 AND 256),
     timeout_secs                INT NOT NULL DEFAULT 180 CHECK (timeout_secs BETWEEN 5 AND 600),

@@ -25,6 +25,7 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
+use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
 pub struct CliRoute {
@@ -43,6 +44,7 @@ pub struct PoolTierProvider {
     pub scheduler: SchedulerConfig,
     pub lease_ttl_secs: i32,
     pub cancel: CancellationToken,
+    pub lease_released: Option<Arc<Notify>>,
     pub(crate) has_http: bool,
 }
 impl PoolTierProvider {
@@ -64,9 +66,29 @@ impl PoolTierProvider {
             scheduler,
             lease_ttl_secs: ttl,
             cancel,
+            lease_released: None,
             has_http: false,
         })
     }
+
+    pub fn with_lease_notifier(mut self, notifier: Arc<Notify>) -> Self {
+        self.lease_released = Some(notifier);
+        self
+    }
+
+    fn notify_lease_released(&self) {
+        if let Some(notifier) = &self.lease_released {
+            notifier.notify_waiters();
+        }
+    }
+}
+
+pub(crate) fn lease_conflict_backoff(attempt: u32, jitter_seed: u64) -> Duration {
+    let exp_ms = 250u64.saturating_mul(1u64 << attempt.min(3)).min(2_000);
+    let low_ms = if exp_ms >= 2_000 { 1_600 } else { exp_ms };
+    let span_ms = (exp_ms / 4).min(2_000 - low_ms).max(1);
+    let jitter_ms = jitter_seed % span_ms;
+    Duration::from_millis(low_ms.saturating_add(jitter_ms).min(2_000))
 }
 struct CandidateRefusals {
     busy: usize,
@@ -363,7 +385,13 @@ impl LlmProvider for PoolTierProvider {
                     .map(|h| h.path.to_string_lossy().into_owned()),
                 ttl_secs: self.lease_ttl_secs,
             };
+            let mut conflict_attempt = 0u32;
             let lease = loop {
+                let notified = self.lease_released.as_ref().map(|n| n.notified());
+                tokio::pin!(notified);
+                if let Some(fut) = notified.as_mut().as_pin_mut() {
+                    fut.enable();
+                }
                 match db
                     .acquire(
                         &profile,
@@ -379,14 +407,33 @@ impl LlmProvider for PoolTierProvider {
                     Err(DbError::LeaseConflict)
                         if self.repair.job.routing_policy.requested_account_id == Some(*id) =>
                     {
-                        if Utc::now() >= self.repair.job.deadline_at {
+                        let Ok(remaining) = (self.repair.job.deadline_at - Utc::now()).to_std()
+                        else {
                             return Err(self.repair.abort.record(DomainError::PoolBusy {
                                 retry_after_secs: 1,
                             }));
-                        }
+                        };
+                        let delay = lease_conflict_backoff(
+                            conflict_attempt,
+                            uuid::Uuid::new_v4().as_u128() as u64,
+                        )
+                        .min(remaining);
+                        conflict_attempt = conflict_attempt.saturating_add(1);
                         tokio::select! {
-                            ()=self.cancel.cancelled()=>return Err(self.repair.abort.record(DomainError::Cancelled)),
-                            ()=tokio::time::sleep(Duration::from_millis(150))=>{},
+                            biased;
+                            () = self.cancel.cancelled() => {
+                                return Err(self.repair.abort.record(DomainError::Cancelled));
+                            }
+                            () = async {
+                                if let Some(fut) = notified.as_pin_mut() {
+                                    fut.await;
+                                } else {
+                                    std::future::pending::<()>().await;
+                                }
+                            } => {
+                                conflict_attempt = 0;
+                            }
+                            () = tokio::time::sleep(delay) => {}
                         }
                     }
                     Err(error) => {
@@ -449,6 +496,7 @@ impl LlmProvider for PoolTierProvider {
                     db.finish_route(&[], &result, false, self.repair.abort.status().as_ref())
                         .await
                         .map_err(|e| self.repair.abort.record(e))?;
+                    self.notify_lease_released();
                     return result;
                 }
             };
@@ -518,6 +566,7 @@ impl LlmProvider for PoolTierProvider {
             )
             .await
             .map_err(|e| self.repair.abort.record(e))?;
+            self.notify_lease_released();
             if !retry || !another {
                 return result;
             }
@@ -569,5 +618,27 @@ mod tests {
                 expected == ErrorKind::InvalidRequest
             );
         }
+    }
+
+    #[test]
+    fn lease_conflict_backoff_scales_exponentially_with_jitter_and_caps_at_2s() {
+        for seed in [0u64, 1, 17, 131, 999, u64::MAX] {
+            let d0 = lease_conflict_backoff(0, seed);
+            let d1 = lease_conflict_backoff(1, seed);
+            let d2 = lease_conflict_backoff(2, seed);
+            let d3 = lease_conflict_backoff(3, seed);
+            let d10 = lease_conflict_backoff(10, seed);
+
+            assert!((Duration::from_millis(250)..=Duration::from_millis(312)).contains(&d0));
+            assert!((Duration::from_millis(500)..=Duration::from_millis(625)).contains(&d1));
+            assert!((Duration::from_millis(1000)..=Duration::from_millis(1250)).contains(&d2));
+            assert!((Duration::from_millis(1600)..=Duration::from_millis(2000)).contains(&d3));
+            assert!((Duration::from_millis(1600)..=Duration::from_millis(2000)).contains(&d10));
+        }
+        assert_ne!(
+            lease_conflict_backoff(0, 0),
+            lease_conflict_backoff(0, 25),
+            "jitter should vary delay across seeds"
+        );
     }
 }

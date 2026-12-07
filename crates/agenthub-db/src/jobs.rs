@@ -4,6 +4,17 @@ use chrono::{DateTime, Utc};
 use sqlx::{FromRow, PgPool};
 use uuid::Uuid;
 
+pub const JOB_EVENTS_CHANNEL: &str = "job_events";
+
+pub(crate) async fn notify_event(tx: &mut Tx<'_>, kind: &str, job_id: Uuid) -> Result<(), DbError> {
+    sqlx::query("SELECT pg_notify($1, $2)")
+        .bind(JOB_EVENTS_CHANNEL)
+        .bind(format!("{kind}:{job_id}"))
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum CreateOutcome {
     Created(JobId),
@@ -76,6 +87,7 @@ pub async fn create_job_idempotent(
     .bind(&job.request_body_sha256)
     .execute(&mut *tx)
     .await?;
+    notify_event(&mut tx, "updated", job.job_id.0).await?;
     tx.commit().await?;
     Ok(CreateOutcome::Created(job.job_id))
 }
@@ -366,11 +378,13 @@ pub async fn request_cancel(
         .execute(&mut *tx)
         .await?;
         outbox::enqueue(&mut tx, tenant.0, id.0, "CANCELLED").await?;
+        notify_event(&mut tx, "finished", id.0).await?;
         CancelOutcome::Cancelled
     } else {
         let sql = "UPDATE execution_jobs SET cancel_requested_at=COALESCE(cancel_requested_at,clock_timestamp())
             WHERE id=$1";
         sqlx::query(sql).bind(id.0).execute(&mut *tx).await?;
+        notify_event(&mut tx, "cancel", id.0).await?;
         CancelOutcome::Requested
     };
     tx.commit().await?;
@@ -407,6 +421,9 @@ pub async fn recover_ingest(
         .await?;
     if status != "QUEUED" {
         outbox::enqueue(&mut tx, job.tenant_id, id.0, &status).await?;
+        notify_event(&mut tx, "finished", id.0).await?;
+    } else {
+        notify_event(&mut tx, "updated", id.0).await?;
     }
     tx.commit().await?;
     Ok(true)

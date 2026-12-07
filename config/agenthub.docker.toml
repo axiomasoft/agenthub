@@ -130,12 +130,15 @@ base_url = "http://docling-ocr:8091"
 timeout_secs = 120
 
 [webhooks]
-worker_poll_interval_secs = 2
+worker_poll_interval_secs = 15
 batch_size = 20
 claim_ttl_secs = 60
 request_timeout_secs = 10
 max_attempts = 6
 allowed_host_suffixes = []
+allow_private_destinations = true
+allow_http_for_private = true
+allowed_internal_hosts = ["app", "agelto-app", "nginx"]
 
 [retention]
 orphan_runtime_max_age_secs = 3600

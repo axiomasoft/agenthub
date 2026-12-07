@@ -50,6 +50,11 @@ pub struct ServerConfig {
     pub admin_token_secret_ref: String,
     pub client_key_pepper_secret_ref: String,
     pub max_request_body_bytes: u64,
+    #[serde(
+        default = "default_max_concurrent_workers",
+        deserialize_with = "deserialize_positive_usize"
+    )]
+    pub max_concurrent_workers: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -198,6 +203,31 @@ pub struct WebhookConfig {
     pub request_timeout_secs: u64,
     pub max_attempts: u64,
     pub allowed_host_suffixes: Vec<String>,
+    #[serde(default)]
+    pub allow_private_destinations: bool,
+    #[serde(default)]
+    pub allow_http_for_private: bool,
+    #[serde(default)]
+    pub allowed_internal_hosts: Vec<String>,
+    #[serde(default)]
+    pub custom_ca_bundle_path: Option<PathBuf>,
+}
+
+impl Default for WebhookConfig {
+    fn default() -> Self {
+        Self {
+            worker_poll_interval_secs: 15,
+            batch_size: 20,
+            claim_ttl_secs: 60,
+            request_timeout_secs: 10,
+            max_attempts: 6,
+            allowed_host_suffixes: Vec::new(),
+            allow_private_destinations: false,
+            allow_http_for_private: false,
+            allowed_internal_hosts: Vec::new(),
+            custom_ca_bundle_path: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -265,6 +295,23 @@ pub struct DeclarativeAccountConfig {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_max_concurrent_workers() -> usize {
+    32
+}
+
+fn deserialize_positive_usize<'de, D>(deserializer: D) -> Result<usize, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = usize::deserialize(deserializer)?;
+    if value == 0 {
+        return Err(serde::de::Error::custom(
+            "max_concurrent_workers must be >= 1",
+        ));
+    }
+    Ok(value)
 }
 
 fn default_retention_poll_secs() -> u64 {

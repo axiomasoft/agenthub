@@ -36,7 +36,7 @@ pub async fn create(
     let Json(body) = body?;
     let url = webhook_worker::validate_registration(&body.url, &app.cfg.webhooks)
         .await
-        .map_err(|_| ApiError::invalid("Webhook URL is outside the allowed HTTPS destinations"))?;
+        .map_err(|_| ApiError::invalid("Webhook URL is outside the allowed destinations"))?;
     let mut bytes = [0; 32];
     OsRng
         .try_fill_bytes(&mut bytes)

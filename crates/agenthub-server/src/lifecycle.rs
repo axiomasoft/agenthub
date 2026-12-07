@@ -373,8 +373,9 @@ pub async fn preflight(
 
 const CLEANUP_GRACE: Duration = Duration::from_secs(2);
 
-async fn reap(db: &PgPool, node: &str, cgroups: Option<&CgroupManager>) -> ServerResult<()> {
+async fn reap(db: &PgPool, node: &str, cgroups: Option<&CgroupManager>) -> ServerResult<bool> {
     let candidates = lease::mark_expired_leases_reclaiming(db, node).await?;
+    let reclaimed = !candidates.is_empty();
     for candidate in candidates {
         if let Some(path) = &candidate.cgroup_path {
             let group = cgroups.ok_or_else(|| io::Error::other("cgroup manager unavailable"))?;
@@ -429,7 +430,7 @@ async fn reap(db: &PgPool, node: &str, cgroups: Option<&CgroupManager>) -> Serve
             .await?;
         }
     }
-    Ok(())
+    Ok(reclaimed)
 }
 
 pub async fn reconcile(
@@ -776,8 +777,10 @@ async fn maintenance(app: App) {
                 }
             }
             _ = reaper.tick() => {
-                if reap(&app.db, &app.cfg.server.node_id, app.cgroups.as_ref()).await.is_err() {
-                    tracing::warn!("lease cleanup deferred");
+                match reap(&app.db, &app.cfg.server.node_id, app.cgroups.as_ref()).await {
+                    Ok(true) => app.lease_released.notify_waiters(),
+                    Ok(false) => {}
+                    Err(_) => tracing::warn!("lease cleanup deferred"),
                 }
                 if recover_ingest(&app.cfg, &app.db, Some(&app.active)).await.is_err() {
                     tracing::warn!("ingest reconciliation deferred");
@@ -829,14 +832,12 @@ pub async fn run(
         .await
     });
     let queue = tokio::spawn(execution::dispatch(app.clone()));
+    let job_events = tokio::spawn(execution::listen_job_events(app.clone()));
     let maintenance = tokio::spawn(maintenance(app.clone()));
     let worker = WebhookOutboxWorker {
         db: app.db.clone(),
         config: app.cfg.webhooks.clone(),
-        transport: Arc::new(HttpsTransport {
-            allowed_host_suffixes: app.cfg.webhooks.allowed_host_suffixes.clone(),
-            timeout: Duration::from_secs(app.cfg.webhooks.request_timeout_secs),
-        }),
+        transport: Arc::new(HttpsTransport::new(app.cfg.webhooks.clone())?),
     };
     let webhooks = tokio::spawn(worker.run(app.stop.clone()));
     let mut http_finished = false;
@@ -864,7 +865,7 @@ pub async fn run(
                 auth.shutdown().await;
             }
         };
-        let _ = tokio::join!(queue, maintenance, webhooks, http_drain);
+        let _ = tokio::join!(queue, job_events, maintenance, webhooks, http_drain);
     };
     tokio::pin!(drain);
     let exceeded_grace = tokio::time::timeout(grace, &mut drain).await.is_err();

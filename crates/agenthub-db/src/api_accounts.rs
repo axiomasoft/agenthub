@@ -84,12 +84,20 @@ fn valid_limit(limit: Decimal) -> bool {
     limit > Decimal::ZERO && limit < Decimal::from(1_000_000) && limit.normalize().scale() <= 6
 }
 
+fn is_internal_docker_hostname(host: &str) -> bool {
+    !host.is_empty()
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
 pub fn parse_origin(value: &str) -> Result<url::Url, DbError> {
     let url = url::Url::parse(value).map_err(|_| DbError::Invalid("invalid API origin"))?;
     let valid_transport = match (url.scheme(), url.host()) {
         ("https", Some(_)) => true,
-        ("http", Some(url::Host::Domain("localhost"))) => true,
+        ("http", Some(url::Host::Domain(host))) => is_internal_docker_hostname(host),
         ("http", Some(url::Host::Ipv4(ip))) => ip == std::net::Ipv4Addr::LOCALHOST,
+        ("http", Some(url::Host::Ipv6(ip))) => ip == std::net::Ipv6Addr::LOCALHOST,
         _ => false,
     };
     if !valid_transport
@@ -411,4 +419,106 @@ pub async fn reclaim_expired_slots(pool: &PgPool) -> Result<(), DbError> {
     .execute(pool)
     .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn matches_docker_http_regex(origin: &str) -> bool {
+        // Exact equivalent of PostgreSQL CHECK regex: ^http://[a-zA-Z0-9_-]+(:[0-9]+)?(/.*)?$
+        let Some(rest) = origin.strip_prefix("http://") else {
+            return false;
+        };
+        let (authority, path_rest) = match rest.find('/') {
+            Some(idx) => (&rest[..idx], Some(&rest[idx..])),
+            None => (rest, None),
+        };
+        let _ = path_rest; // (/.*)? allows any characters after the first '/'
+        let (host, port) = match authority.split_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (authority, None),
+        };
+        let host_ok = !host.is_empty()
+            && host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+        let port_ok = port.is_none_or(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+        host_ok && port_ok
+    }
+
+    fn matches_sql_origin_check(origin: &str) -> bool {
+        origin.starts_with("https://")
+            || origin.starts_with("http://127.0.0.1")
+            || origin.starts_with("http://localhost")
+            || origin.starts_with("http://[::1]")
+            || matches_docker_http_regex(origin)
+    }
+
+    #[test]
+    fn parse_origin_allows_https_loopback_and_docker_http_and_rejects_public_http() {
+        for valid in [
+            "http://vllm:8000",
+            "http://litellm:4000",
+            "http://litellm:4000/v1",
+            "http://app",
+            "http://agelto-app:8080/api",
+            "http://my_service-1:9000",
+            "http://127.0.0.1:8080",
+            "http://localhost:8080",
+            "http://[::1]:8080",
+            "https://api.openai.com",
+            "https://api.openai.com/v1",
+        ] {
+            assert!(parse_origin(valid).is_ok(), "expected valid: {valid}");
+            assert!(
+                matches_sql_origin_check(valid),
+                "expected SQL CHECK valid: {valid}"
+            );
+        }
+
+        for invalid in [
+            "http://example.com",
+            "http://example.com:8000/v1",
+            "http://api.openai.com/v1",
+            "http://127.0.0.1.evil.com",
+            "http://10.0.0.1:8000",
+            "http://app@example.com",
+            "http://vllm:8000?key=1",
+            "http://vllm:8000#frag",
+            "ftp://vllm:8000",
+        ] {
+            assert!(
+                parse_origin(invalid).is_err(),
+                "expected invalid: {invalid}"
+            );
+        }
+
+        for sql_rejected in [
+            "http://example.com",
+            "http://example.com:8000/v1",
+            "http://api.openai.com",
+            "http://10.0.0.1:8000",
+            "http://app@example.com",
+            "ftp://vllm:8000",
+        ] {
+            assert!(
+                !matches_sql_origin_check(sql_rejected),
+                "expected SQL CHECK invalid: {sql_rejected}"
+            );
+        }
+    }
+
+    #[test]
+    fn migration_0007_drops_closed_check_in_lists_and_includes_docker_origin_regex() {
+        let sql = include_str!("../../../migrations/0007_api_accounts.sql");
+        assert!(!sql.contains("CHECK (provider IN ("));
+        assert!(!sql.contains("CHECK (status IN ("));
+        assert!(!sql.contains("CHECK (adapter IN ("));
+        assert!(sql.contains("CHECK (length(provider) BETWEEN 1 AND 64)"));
+        assert!(sql.contains("CHECK (length(status) BETWEEN 1 AND 64)"));
+        assert!(sql.contains("CHECK (length(adapter) BETWEEN 1 AND 64)"));
+        assert!(sql.contains("origin LIKE 'http://[::1]%'"));
+        assert!(sql.contains("origin ~ '^http://[a-zA-Z0-9_-]+(:[0-9]+)?(/.*)?$'"));
+    }
 }

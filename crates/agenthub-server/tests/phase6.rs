@@ -797,6 +797,12 @@ async fn wait_for_auth(h: &Harness, id: &str) -> TestResult {
 #[tokio::test]
 async fn s12_production_ssrf_guard_blocks_ip_literals_private_dns_and_default_deny() -> TestResult {
     let allow = vec!["example.test".to_owned(), "localhost".to_owned()];
+    let allow_cfg = agenthub_core::config::WebhookConfig {
+        allowed_host_suffixes: allow.clone(),
+        request_timeout_secs: 2,
+        ..agenthub_core::config::WebhookConfig::default()
+    };
+    let empty_cfg = agenthub_core::config::WebhookConfig::default();
     for host in [
         "127.0.0.1",
         "169.254.169.254",
@@ -805,7 +811,7 @@ async fn s12_production_ssrf_guard_blocks_ip_literals_private_dns_and_default_de
         "notexample.test",
         "hooks.example.test.evil.test",
     ] {
-        assert!(validate_url(&format!("https://{host}/callback"), &allow).is_err());
+        assert!(validate_url(&format!("https://{host}/callback"), &allow_cfg).is_err());
     }
     for host in [
         "127.0.0.1",
@@ -820,12 +826,9 @@ async fn s12_production_ssrf_guard_blocks_ip_literals_private_dns_and_default_de
         assert!(!public_ip(host.parse()?));
     }
     assert!(public_ip("8.8.8.8".parse()?));
-    assert!(validate_url("https://hooks.example.test/callback", &[]).is_err());
-    assert!(validate_url("https://hooks.example.test/callback", &allow).is_ok());
-    let transport = HttpsTransport {
-        allowed_host_suffixes: allow,
-        timeout: Duration::from_secs(2),
-    };
+    assert!(validate_url("https://hooks.example.test/callback", &empty_cfg).is_err());
+    assert!(validate_url("https://hooks.example.test/callback", &allow_cfg).is_ok());
+    let transport = HttpsTransport::new(allow_cfg)?;
     for uri in [
         "https://localhost/callback",
         "https://[::ffff:127.0.0.1]/callback",
@@ -846,10 +849,11 @@ async fn s12_production_https_transport_rejects_redirect_response() -> TestResul
     let host = parsed
         .domain()
         .ok_or("redirect fixture must have a public DNS name")?;
-    let transport = HttpsTransport {
+    let transport = HttpsTransport::new(agenthub_core::config::WebhookConfig {
         allowed_host_suffixes: vec![host.into()],
-        timeout: Duration::from_secs(10),
-    };
+        request_timeout_secs: 10,
+        ..agenthub_core::config::WebhookConfig::default()
+    })?;
     assert_eq!(
         transport
             .send(&url, "t=0,v1=fixture", br#"{}"#.to_vec())
