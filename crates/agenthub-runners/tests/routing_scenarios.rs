@@ -529,5 +529,87 @@ async fn stream_open_deadline_stops_before_successor() -> TestResult {
     Ok(())
 }
 
+#[tokio::test]
+async fn configured_http_fallback_emits_strict_true_on_json_schema() -> TestResult {
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let captured = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let captured_clone = captured.clone();
+    let server = tokio::spawn(async move {
+        if let Ok((mut sock, _)) = listener.accept().await {
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let mut content_len = None;
+            let mut header_end = None;
+            loop {
+                let n = sock.read(&mut tmp).await.unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if header_end.is_none()
+                    && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    header_end = Some(pos + 4);
+                    let headers = String::from_utf8_lossy(&buf[..pos]);
+                    for line in headers.lines() {
+                        if let Some((k, v)) = line.split_once(':')
+                            && k.trim().eq_ignore_ascii_case("content-length")
+                        {
+                            content_len = v.trim().parse::<usize>().ok();
+                        }
+                    }
+                }
+                if let (Some(end), Some(len)) = (header_end, content_len)
+                    && buf.len() >= end + len
+                {
+                    *captured_clone.lock().unwrap_or_else(|e| e.into_inner()) =
+                        buf[end..end + len].to_vec();
+                    break;
+                }
+            }
+            let body = r#"{"model":"deepseek-chat","choices":[{"message":{"content":"valid"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+            let _ = sock.shutdown().await;
+        }
+    });
+
+    let h = Harness::new(ProviderKind::Codex, "success")?;
+    let exec = executor(&h, &["deepseek-chat"], true);
+    let config = agenthub_core::config::HttpFallbackConfig {
+        route_name: "fallback_strict".into(),
+        display_name: "Strict Fallback".into(),
+        base_url: format!("http://{addr}/v1"),
+        default_model: "deepseek-chat".into(),
+        secret_ref: "env:UNUSED".into(),
+        timeout_secs: 10,
+        max_context_tokens: 65536,
+        allow_external_data_egress: true,
+    };
+    let routes: Vec<_> = HttpRoute::configured(&[config], |_| Ok("test-key".into()))?
+        .into_iter()
+        .map(Arc::new)
+        .collect();
+    let result = chain(&exec, &routes)?.execute(&request()).await?;
+    assert_eq!(result.content, "valid");
+    let _ = server.await;
+
+    let body_bytes = captured.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let sent: serde_json::Value = serde_json::from_slice(&body_bytes)?;
+    assert_eq!(sent["response_format"]["type"], "json_schema");
+    assert_eq!(sent["response_format"]["json_schema"]["strict"], true);
+    assert_eq!(sent["response_format"]["json_schema"]["name"], "response");
+    Ok(())
+}
+
 #[path = "support/postgres.rs"]
 mod postgres;

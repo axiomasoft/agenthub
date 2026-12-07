@@ -152,6 +152,7 @@ pub async fn delete_model(pool: &PgPool, provider: &str, model: &str) -> Result<
         .await?;
     Ok(())
 }
+
 pub async fn delete_policy(pool: &PgPool, account: AccountId, model: &str) -> Result<(), DbError> {
     sqlx::query("DELETE FROM account_model_policy WHERE account_id=$1 AND model_id=$2")
         .bind(account.0)
@@ -159,4 +160,67 @@ pub async fn delete_policy(pool: &PgPool, account: AccountId, model: &str) -> Re
         .execute(pool)
         .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use agenthub_core::config::HttpPricing;
+    use rust_decimal::Decimal;
+    use serde_json::json;
+
+    #[test]
+    fn effective_api_models_view_exports_all_v2_pricing_fields_with_original_types()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let sql = include_str!("../../../migrations/0007_api_accounts.sql");
+        let view_start = sql
+            .find("CREATE VIEW effective_api_models AS")
+            .ok_or("missing effective_api_models view")?;
+        let view_sql = &sql[view_start..];
+        assert!(view_sql.contains("jsonb_strip_nulls(jsonb_build_object("));
+        for field in [
+            "cache_write_30m_per_million_usd",
+            "cache_write_12h_per_million_usd",
+            "long_context_threshold_tokens",
+            "long_context_input_multiplier",
+            "long_context_output_multiplier",
+        ] {
+            assert!(
+                view_sql.contains(&format!("'{field}', m.pricing->'{field}'")),
+                "view must preserve JSON type for {field}"
+            );
+        }
+
+        // Simulate the exact JSONB object projected by effective_api_models and parse via HttpPricing::from_catalog
+        let projected = json!({
+            "currency": "USD",
+            "input_per_million_usd": "2.00",
+            "cached_input_per_million_usd": "0.20",
+            "output_per_million_usd": "10.00",
+            "cache_write_30m_per_million_usd": "2.50",
+            "cache_write_12h_per_million_usd": "4.00",
+            "long_context_threshold_tokens": 272_000,
+            "long_context_input_multiplier": "2.0",
+            "long_context_output_multiplier": "1.5",
+            "max_cost_usd": "5.000000"
+        });
+        let parsed = HttpPricing::from_catalog(&projected).ok_or("expected valid v2 pricing")?;
+        assert_eq!(
+            parsed.cache_write_30m_per_million_usd,
+            Some(Decimal::new(25, 1))
+        );
+        assert_eq!(
+            parsed.cache_write_12h_per_million_usd,
+            Some(Decimal::new(4, 0))
+        );
+        assert_eq!(parsed.long_context_threshold_tokens, Some(272_000));
+        assert_eq!(
+            parsed.long_context_input_multiplier,
+            Some(Decimal::new(2, 0))
+        );
+        assert_eq!(
+            parsed.long_context_output_multiplier,
+            Some(Decimal::new(15, 1))
+        );
+        Ok(())
+    }
 }

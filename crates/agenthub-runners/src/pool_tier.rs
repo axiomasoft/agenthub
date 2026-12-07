@@ -245,8 +245,14 @@ impl LlmProvider for PinnedCli {
         }
         outcome.map(ChatResponse::from).map_err(|error| {
             let e = match &error {
-                DomainError::QuotaExhausted { .. } => {
-                    RunnerError::rate_limit(self.name(), error.to_string())
+                DomainError::QuotaExhausted {
+                    retry_after_secs, ..
+                } => {
+                    let message = match retry_after_secs {
+                        Some(secs) => format!("{error} (retry_after={secs}s)"),
+                        None => error.to_string(),
+                    };
+                    RunnerError::rate_limit(self.name(), message)
                 }
                 DomainError::AuthRequired => RunnerError::auth_failure(error.to_string()),
                 _ => self.repair.abort.record(error.clone()),
@@ -558,11 +564,12 @@ impl LlmProvider for PoolTierProvider {
                     .iter()
                     .any(|r| r.account.account_id == *id && eligible(r, failover.as_ref()))
             });
+            let domain = error.or_else(|| self.repair.abort.status());
             db.finish_route(
                 &self.repair.ledger.records()[first..],
                 &result,
                 retry && (another || self.has_http),
-                self.repair.abort.status().as_ref(),
+                domain.as_ref(),
             )
             .await
             .map_err(|e| self.repair.abort.record(e))?;

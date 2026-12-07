@@ -386,12 +386,15 @@ pub struct HttpPricing {
     pub long_context_output_multiplier: Option<Decimal>,
 }
 
+pub const DEFAULT_LONG_CONTEXT_THRESHOLD_TOKENS: u64 = 272_000;
+
 impl HttpPricing {
     /// The catalog contract is a positive USD tariff with bounded decimal rates.
     pub fn from_catalog(value: &serde_json::Value) -> Option<Self> {
         if value.get("currency").is_some_and(|v| v != "USD") {
             return None;
         }
+        let max_multiplier = Decimal::from(100);
         let rate = |key| parse_catalog_rate(value.get(key)?.as_str()?);
         let optional_rate = |key| -> Option<Option<Decimal>> {
             match value.get(key) {
@@ -404,14 +407,22 @@ impl HttpPricing {
                 None | Some(serde_json::Value::Null) => Some(None),
                 Some(v) => {
                     let mult = parse_catalog_rate(v.as_str()?)?;
-                    (mult > Decimal::ZERO).then_some(Some(mult))
+                    (mult > Decimal::ZERO && mult <= max_multiplier).then_some(Some(mult))
                 }
             }
         };
-        let long_context_threshold_tokens = match value.get("long_context_threshold_tokens") {
+        let long_context_input_multiplier = optional_multiplier("long_context_input_multiplier")?;
+        let long_context_output_multiplier = optional_multiplier("long_context_output_multiplier")?;
+        let mut long_context_threshold_tokens = match value.get("long_context_threshold_tokens") {
             None | Some(serde_json::Value::Null) => None,
             Some(v) => Some(v.as_u64().filter(|&n| n > 0)?),
         };
+        if long_context_threshold_tokens.is_none()
+            && (long_context_input_multiplier.is_some_and(|m| m != Decimal::ONE)
+                || long_context_output_multiplier.is_some_and(|m| m != Decimal::ONE))
+        {
+            long_context_threshold_tokens = Some(DEFAULT_LONG_CONTEXT_THRESHOLD_TOKENS);
+        }
         let pricing = Self {
             input_per_million_usd: rate("input_per_million_usd")?,
             cached_input_per_million_usd: rate("cached_input_per_million_usd")?,
@@ -419,8 +430,8 @@ impl HttpPricing {
             cache_write_30m_per_million_usd: optional_rate("cache_write_30m_per_million_usd")?,
             cache_write_12h_per_million_usd: optional_rate("cache_write_12h_per_million_usd")?,
             long_context_threshold_tokens,
-            long_context_input_multiplier: optional_multiplier("long_context_input_multiplier")?,
-            long_context_output_multiplier: optional_multiplier("long_context_output_multiplier")?,
+            long_context_input_multiplier,
+            long_context_output_multiplier,
         };
         (pricing.input_per_million_usd > Decimal::ZERO
             || pricing.output_per_million_usd > Decimal::ZERO)
@@ -438,9 +449,10 @@ impl HttpPricing {
     }
 
     pub fn input_multiplier_for(&self, input_tokens: u64) -> Decimal {
-        if self
-            .long_context_threshold_tokens
-            .is_some_and(|threshold| input_tokens > threshold)
+        if input_tokens
+            > self
+                .long_context_threshold_tokens
+                .unwrap_or(DEFAULT_LONG_CONTEXT_THRESHOLD_TOKENS)
         {
             self.long_context_input_multiplier.unwrap_or(Decimal::ONE)
         } else {
@@ -449,9 +461,10 @@ impl HttpPricing {
     }
 
     pub fn output_multiplier_for(&self, input_tokens: u64) -> Decimal {
-        if self
-            .long_context_threshold_tokens
-            .is_some_and(|threshold| input_tokens > threshold)
+        if input_tokens
+            > self
+                .long_context_threshold_tokens
+                .unwrap_or(DEFAULT_LONG_CONTEXT_THRESHOLD_TOKENS)
         {
             self.long_context_output_multiplier.unwrap_or(Decimal::ONE)
         } else {
@@ -559,6 +572,30 @@ mod tests {
         assert_eq!(legacy.effective_cache_write_12h_rate(), Decimal::new(2, 0));
         assert_eq!(legacy.input_multiplier_for(500_000), Decimal::ONE);
         assert_eq!(legacy.output_multiplier_for(500_000), Decimal::ONE);
+
+        // Multiplier > 1 without threshold defaults to 272_000; multiplier > 100 is rejected.
+        let omitted_threshold = json!({
+            "currency": "USD",
+            "input_per_million_usd": "2.00",
+            "cached_input_per_million_usd": "0.20",
+            "output_per_million_usd": "10.00",
+            "long_context_input_multiplier": "2.0",
+            "long_context_output_multiplier": "1.5"
+        });
+        let defaulted = HttpPricing::from_catalog(&omitted_threshold)
+            .ok_or("expected default long_context_threshold_tokens")?;
+        assert_eq!(defaulted.long_context_threshold_tokens, Some(272_000));
+        assert_eq!(defaulted.input_multiplier_for(272_000), Decimal::ONE);
+        assert_eq!(defaulted.output_multiplier_for(272_000), Decimal::ONE);
+        assert_eq!(defaulted.input_multiplier_for(272_001), Decimal::new(2, 0));
+        assert_eq!(
+            defaulted.output_multiplier_for(272_001),
+            Decimal::new(15, 1)
+        );
+
+        let mut oversized_mult = catalog;
+        oversized_mult["long_context_input_multiplier"] = json!("100.000001");
+        assert!(HttpPricing::from_catalog(&oversized_mult).is_none());
         Ok(())
     }
 }

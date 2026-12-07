@@ -31,11 +31,36 @@ pub(crate) struct ApiHttp {
 pub(crate) enum CallOutcome {
     Response(ChatResponse),
     Rejected(RunnerError),
+    PermanentQuotaExhausted(String),
     TransientRateLimit {
         error: RunnerError,
         retry_after_secs: Option<u64>,
     },
     Unknown,
+}
+
+pub(crate) fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = u32::from(chunk.get(1).copied().unwrap_or(0));
+        let b2 = u32::from(chunk.get(2).copied().unwrap_or(0));
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -152,21 +177,46 @@ pub(crate) fn estimate_upper_bound(
     price: &HttpPricing,
     max_output_tokens: u32,
     thinking_budget: u64,
-) -> Decimal {
+) -> Result<Decimal, RunnerError> {
+    let overflow = || RunnerError::invalid_request("HTTP pricing estimate overflow");
     let estimated_input = estimate_input_tokens(req);
     let input_mult = price.input_multiplier_for(estimated_input);
     let output_mult = price.output_multiplier_for(estimated_input);
-    let input_rate = price
+    let base_input_rate = price
         .input_per_million_usd
         .max(price.cached_input_per_million_usd)
-        * input_mult;
-    let output_rate = price.output_per_million_usd * output_mult;
+        .max(
+            price
+                .cache_write_30m_per_million_usd
+                .unwrap_or(Decimal::ZERO),
+        )
+        .max(
+            price
+                .cache_write_12h_per_million_usd
+                .unwrap_or(Decimal::ZERO),
+        );
+    let input_rate = base_input_rate
+        .checked_mul(input_mult)
+        .ok_or_else(overflow)?;
+    let output_rate = price
+        .output_per_million_usd
+        .checked_mul(output_mult)
+        .ok_or_else(overflow)?;
     let output_tokens = u64::from(max_output_tokens).saturating_add(thinking_budget);
-    ((Decimal::from(estimated_input) * input_rate + Decimal::from(output_tokens) * output_rate)
-        / Decimal::from(1_000_000))
-    .round_dp_with_strategy(6, RoundingStrategy::AwayFromZero)
+    let input_part = Decimal::from(estimated_input)
+        .checked_mul(input_rate)
+        .ok_or_else(overflow)?;
+    let output_part = Decimal::from(output_tokens)
+        .checked_mul(output_rate)
+        .ok_or_else(overflow)?;
+    input_part
+        .checked_add(output_part)
+        .and_then(|total| total.checked_div(Decimal::from(1_000_000)))
+        .map(|total| total.round_dp_with_strategy(6, RoundingStrategy::AwayFromZero))
+        .ok_or_else(overflow)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn prepare(
     clients: &ApiClients,
     conn: &ApiConnection,
@@ -175,7 +225,15 @@ pub(crate) fn prepare(
     mut req: ChatRequest,
     effort: Option<ReasoningEffort>,
     require_native_schema: bool,
+    raw_pdfs: &[crate::http_context::RawPdfAttachment],
 ) -> Result<ApiHttp, RunnerError> {
+    if !raw_pdfs.is_empty()
+        && (!target.provider.supports_raw_pdf_vision() || !target.capabilities.raw_pdf_vision)
+    {
+        return Err(RunnerError::invalid_request(
+            "API account does not support raw PDF vision",
+        ));
+    }
     if req.tools.is_some()
         || req.messages.iter().any(|message| {
             message.role == MessageRole::Tool
@@ -261,8 +319,10 @@ pub(crate) fn prepare(
         }
     }
     let body = match target.provider {
-        ProviderKind::Gemini => super::gemini_http::request(&req, &target.model_id, effort)?,
-        ProviderKind::OpenAi => openai_responses_request(&req, target, effort),
+        ProviderKind::Gemini => {
+            super::gemini_http::request(&req, &target.model_id, effort, raw_pdfs)?
+        }
+        ProviderKind::OpenAi => openai_responses_request(&req, target, effort, raw_pdfs),
         _ => openai_compatible_request(&req, target, effort),
     };
     let bytes = serde_json::to_vec(&body)
@@ -272,7 +332,7 @@ pub(crate) fn prepare(
         .pointer("/generationConfig/thinkingConfig/thinkingBudget")
         .and_then(Value::as_u64)
         .unwrap_or(0);
-    let upper_bound = estimate_upper_bound(&req, price, cap, thinking);
+    let upper_bound = estimate_upper_bound(&req, price, cap, thinking)?;
 
     let mut auth = if gemini {
         header::HeaderValue::from_str(secret.expose())
@@ -304,7 +364,7 @@ pub(crate) fn prepare(
     Ok(ApiHttp {
         request,
         upper_bound,
-        has_prompt: has_prompt(&req),
+        has_prompt: has_prompt(&req) || !raw_pdfs.is_empty(),
     })
 }
 
@@ -320,6 +380,7 @@ fn openai_responses_request(
     req: &ChatRequest,
     target: &CatalogTarget,
     effort: Option<ReasoningEffort>,
+    raw_pdfs: &[crate::http_context::RawPdfAttachment],
 ) -> Value {
     // Keep developer/system messages at input[0..] (never top-level `instructions`) for prefix caching.
     let mut input = Vec::with_capacity(req.messages.len());
@@ -330,12 +391,39 @@ fn openai_responses_request(
     {
         input.push(json!({"role": "developer", "content": m.content}));
     }
-    for m in req
+    let non_system: Vec<_> = req
         .messages
         .iter()
         .filter(|m| m.role != MessageRole::System)
-    {
-        input.push(json!({"role": m.role.as_str(), "content": m.content}));
+        .collect();
+    let last_user_idx = non_system.iter().rposition(|m| m.role == MessageRole::User);
+    let pdf_parts = || -> Vec<Value> {
+        raw_pdfs
+            .iter()
+            .map(|pdf| {
+                json!({
+                    "type": "input_file",
+                    "filename": pdf.filename,
+                    "file_data": format!("data:application/pdf;base64,{}", encode_base64(&pdf.bytes)),
+                    "detail": "high",
+                })
+            })
+            .collect()
+    };
+    for (idx, m) in non_system.iter().enumerate() {
+        if !raw_pdfs.is_empty() && Some(idx) == last_user_idx {
+            let mut content = Vec::new();
+            if !m.content.is_empty() {
+                content.push(json!({"type": "input_text", "text": m.content}));
+            }
+            content.extend(pdf_parts());
+            input.push(json!({"role": m.role.as_str(), "content": content}));
+        } else {
+            input.push(json!({"role": m.role.as_str(), "content": m.content}));
+        }
+    }
+    if !raw_pdfs.is_empty() && last_user_idx.is_none() {
+        input.push(json!({"role": "user", "content": pdf_parts()}));
     }
     let mut body = json!({
         "model": target.model_id,
@@ -376,18 +464,28 @@ fn openai_responses_request(
     body
 }
 
-fn openai_compatible_request(
+pub(crate) fn encode_chat_completions_body(
     req: &ChatRequest,
-    target: &CatalogTarget,
+    model: &str,
     effort: Option<ReasoningEffort>,
+    stream: bool,
+    include_n: bool,
 ) -> Value {
     let messages: Vec<_> = req
         .messages
         .iter()
         .map(|m| json!({"role":m.role.as_str(),"content":m.content}))
         .collect();
-    let mut body = json!({"model":target.model_id,"messages":messages,"n":1});
-    body["max_tokens"] = json!(req.max_tokens);
+    let mut body = json!({"model": model, "messages": messages});
+    if include_n {
+        body["n"] = json!(1);
+    }
+    if stream {
+        body["stream"] = json!(true);
+    }
+    if let Some(cap) = req.max_tokens {
+        body["max_tokens"] = json!(cap);
+    }
     if let Some(effort) = effort {
         body["reasoning_effort"] = json!(effort);
     }
@@ -417,6 +515,16 @@ fn openai_compatible_request(
     body
 }
 
+fn openai_compatible_request(
+    req: &ChatRequest,
+    target: &CatalogTarget,
+    effort: Option<ReasoningEffort>,
+) -> Value {
+    let mut body = encode_chat_completions_body(req, &target.model_id, effort, false, true);
+    body["max_tokens"] = json!(req.max_tokens);
+    body
+}
+
 fn is_blocked_error(err: &reqwest::Error) -> bool {
     let mut current: Option<&(dyn std::error::Error + 'static)> = Some(err);
     while let Some(source) = current {
@@ -435,38 +543,71 @@ fn is_openai_quota_exhausted_code(code: &str) -> bool {
     ) || code.ends_with("_spend_limit_exceeded")
 }
 
+fn has_permanent_gemini_marker(text: &str) -> Option<&'static str> {
+    if text.contains("limit: 0") || text.contains("limit:0") {
+        Some("limit:0")
+    } else if text.contains("PerDay") {
+        Some("PerDay")
+    } else if text.contains("FreeTier") {
+        Some("FreeTier")
+    } else {
+        None
+    }
+}
+
 fn extract_gemini_quota_exhausted(json: &Value) -> Option<String> {
-    let details = json.pointer("/error/details")?.as_array()?;
-    for detail in details {
-        let is_quota_failure = detail
-            .get("@type")
-            .and_then(Value::as_str)
-            .is_none_or(|t| t.contains("QuotaFailure"));
-        if !is_quota_failure {
-            continue;
+    if let Some(details) = json.pointer("/error/details").and_then(Value::as_array) {
+        for detail in details {
+            let is_quota_failure = detail
+                .get("@type")
+                .and_then(Value::as_str)
+                .is_none_or(|t| t.contains("QuotaFailure"));
+            if !is_quota_failure {
+                continue;
+            }
+            let Some(violations) = detail.get("violations").and_then(Value::as_array) else {
+                continue;
+            };
+            for violation in violations {
+                if let Some(quota_id) = violation.get("quotaId").and_then(Value::as_str)
+                    && (quota_id.contains("PerDay")
+                        || quota_id.contains("limit:0")
+                        || quota_id.contains("FreeTier"))
+                {
+                    return Some(quota_id.to_owned());
+                }
+                let is_zero_quota_value = violation.get("quotaValue").is_some_and(|v| {
+                    v.as_str() == Some("0")
+                        || v.as_i64() == Some(0)
+                        || v.as_u64() == Some(0)
+                        || v.as_f64() == Some(0.0)
+                });
+                if is_zero_quota_value {
+                    let id = violation
+                        .get("quotaId")
+                        .and_then(Value::as_str)
+                        .unwrap_or("limit:0");
+                    return Some(id.to_owned());
+                }
+                if let Some(desc) = violation.get("description").and_then(Value::as_str)
+                    && let Some(marker) = has_permanent_gemini_marker(desc)
+                {
+                    return Some(marker.to_owned());
+                }
+            }
         }
-        let Some(violations) = detail.get("violations").and_then(Value::as_array) else {
-            continue;
-        };
-        for violation in violations {
-            if let Some(quota_id) = violation.get("quotaId").and_then(Value::as_str)
-                && (quota_id.contains("PerDay")
-                    || quota_id.contains("limit:0")
-                    || quota_id.contains("FreeTier"))
+    }
+    let error_status = json.pointer("/error/status").and_then(Value::as_str);
+    if let Some(message) = json.pointer("/error/message").and_then(Value::as_str) {
+        if let Some(marker) = has_permanent_gemini_marker(message) {
+            return Some(marker.to_owned());
+        }
+        if error_status == Some("RESOURCE_EXHAUSTED") {
+            let lower = message.to_ascii_lowercase();
+            if (lower.contains("quota") && lower.contains("exhausted"))
+                || lower.contains("exceeded your current quota")
             {
-                return Some(quota_id.to_owned());
-            }
-            if violation.get("quotaValue").and_then(Value::as_str) == Some("0") {
-                let id = violation
-                    .get("quotaId")
-                    .and_then(Value::as_str)
-                    .unwrap_or("limit:0");
-                return Some(id.to_owned());
-            }
-            if let Some(desc) = violation.get("description").and_then(Value::as_str)
-                && (desc.contains("limit:0") || desc.contains("limit: 0"))
-            {
-                return Some("limit:0".to_owned());
+                return Some("RESOURCE_EXHAUSTED".to_owned());
             }
         }
     }
@@ -616,7 +757,7 @@ fn http_error_to_outcome(class: HttpErrorClass) -> CallOutcome {
                 Some(code) => format!("quota_exhausted ({code}): {message}"),
                 None => format!("quota_exhausted: {message}"),
             };
-            CallOutcome::Rejected(RunnerError::rate_limit("http_api", detail))
+            CallOutcome::PermanentQuotaExhausted(detail)
         }
         HttpErrorClass::TransientRateLimit {
             retry_after_secs,
@@ -733,16 +874,8 @@ pub(crate) fn matches_tariff_model(
     if requested.is_empty() || reported.is_empty() {
         return false;
     }
-    let normalized_requested = if provider == ProviderKind::Gemini {
-        requested.strip_prefix("models/").unwrap_or(requested)
-    } else {
-        requested
-    };
-    let normalized_reported = if provider == ProviderKind::Gemini {
-        reported.strip_prefix("models/").unwrap_or(reported)
-    } else {
-        reported
-    };
+    let normalized_requested = requested.strip_prefix("models/").unwrap_or(requested);
+    let normalized_reported = reported.strip_prefix("models/").unwrap_or(reported);
     if is_blacklisted_model(normalized_requested) || is_blacklisted_model(normalized_reported) {
         return false;
     }
@@ -768,6 +901,33 @@ pub(crate) fn optional_tokens(value: Option<&Value>) -> Option<u32> {
     }
 }
 
+fn optional_object<'a>(
+    parent: &'a Value,
+    key: &str,
+) -> Option<Option<&'a serde_json::Map<String, Value>>> {
+    match parent.get(key) {
+        None | Some(Value::Null) => Some(None),
+        Some(Value::Object(map)) => Some(Some(map)),
+        Some(_) => None,
+    }
+}
+
+fn validate_detail_tokens(
+    details: Option<&serde_json::Map<String, Value>>,
+    skip_key: Option<&str>,
+) -> Option<()> {
+    let Some(map) = details else {
+        return Some(());
+    };
+    for (k, v) in map {
+        if skip_key == Some(k.as_str()) || v.is_null() {
+            continue;
+        }
+        tokens(v)?;
+    }
+    Some(())
+}
+
 fn openai_responses_response(body: &Value, has_prompt: bool) -> Option<ChatResponse> {
     let status = body["status"].as_str()?;
     if !matches!(status, "completed" | "incomplete") {
@@ -776,9 +936,13 @@ fn openai_responses_response(body: &Value, has_prompt: bool) -> Option<ChatRespo
     let output_items = body["output"].as_array()?;
     let mut text = String::new();
     let mut refused = false;
+    let mut has_incomplete_message = false;
     for item in output_items {
         if item["type"].as_str() != Some("message") {
             continue;
+        }
+        if item.get("status").and_then(Value::as_str) == Some("incomplete") {
+            has_incomplete_message = true;
         }
         let Some(content_items) = item["content"].as_array() else {
             continue;
@@ -800,7 +964,7 @@ fn openai_responses_response(body: &Value, has_prompt: bool) -> Option<ChatRespo
     let content = if refused { String::new() } else { text };
     let finish_reason = if refused {
         Some("refusal".to_owned())
-    } else if status == "completed" {
+    } else if status == "completed" && !has_incomplete_message {
         Some("stop".to_owned())
     } else {
         let reason = body
@@ -808,27 +972,46 @@ fn openai_responses_response(body: &Value, has_prompt: bool) -> Option<ChatRespo
             .and_then(Value::as_str)
             .map_or("incomplete", |r| match r {
                 "max_output_tokens" => "length",
-                other => other,
+                "content_filter" => "content_filter",
+                _ => "incomplete",
             });
         Some(reason.to_owned())
     };
-    let raw = &body["usage"];
+    let raw = body.get("usage").filter(|u| u.is_object())?;
     let input_tokens = tokens(&raw["input_tokens"])?;
     let output_tokens = tokens(&raw["output_tokens"])?;
     let total_tokens = match raw.get("total_tokens") {
         Some(val) => tokens(val)?,
         None => input_tokens.checked_add(output_tokens)?,
     };
-    let cached_tokens = optional_tokens(raw.pointer("/input_tokens_details/cached_tokens"))?;
-    let has_cache_write = raw
-        .pointer("/input_tokens_details/cache_write_tokens")
-        .is_some_and(|v| !v.is_null());
-    let cache_write_30m =
-        optional_tokens(raw.pointer("/input_tokens_details/cache_write_tokens/ttl_30m_tokens"))?;
-    let cache_write_12h =
-        optional_tokens(raw.pointer("/input_tokens_details/cache_write_tokens/ttl_12h_tokens"))?;
+    let input_details = optional_object(raw, "input_tokens_details")?;
+    validate_detail_tokens(input_details, Some("cache_write_tokens"))?;
+    let cached_tokens = optional_tokens(input_details.and_then(|d| d.get("cached_tokens")))?;
+    let cache_write = match input_details {
+        Some(details) => match details.get("cache_write_tokens") {
+            None | Some(Value::Null) => None,
+            Some(Value::Object(map)) => Some(map),
+            Some(_) => return None,
+        },
+        None => None,
+    };
+    if let Some(cw) = cache_write {
+        for (k, v) in cw {
+            if !v.is_null()
+                && (!matches!(k.as_str(), "ttl_30m_tokens" | "ttl_12h_tokens")
+                    || tokens(v).is_none())
+            {
+                return None;
+            }
+        }
+    }
+    let has_cache_write = cache_write.is_some();
+    let cache_write_30m = optional_tokens(cache_write.and_then(|cw| cw.get("ttl_30m_tokens")))?;
+    let cache_write_12h = optional_tokens(cache_write.and_then(|cw| cw.get("ttl_12h_tokens")))?;
     let total_cache_write = cache_write_30m.checked_add(cache_write_12h)?;
-    let reasoning_tokens = optional_tokens(raw.pointer("/output_tokens_details/reasoning_tokens"))?;
+    let output_details = optional_object(raw, "output_tokens_details")?;
+    validate_detail_tokens(output_details, None)?;
+    let reasoning_tokens = optional_tokens(output_details.and_then(|d| d.get("reasoning_tokens")))?;
     let visible_output = output_tokens.checked_sub(reasoning_tokens)?;
     let usage = TokenUsage::new(input_tokens, visible_output, total_tokens)
         .with_cache(
@@ -854,13 +1037,17 @@ fn openai_responses_response(body: &Value, has_prompt: bool) -> Option<ChatRespo
     })
 }
 
-fn openai_response(body: &Value, has_prompt: bool) -> Option<ChatResponse> {
-    let raw = &body["usage"];
+pub(crate) fn openai_response(body: &Value, has_prompt: bool) -> Option<ChatResponse> {
+    let raw = body.get("usage").filter(|u| u.is_object())?;
     let prompt = tokens(&raw["prompt_tokens"])?;
     let completion = tokens(&raw["completion_tokens"])?;
     let total = tokens(&raw["total_tokens"])?;
-    let cached = optional_tokens(raw.pointer("/prompt_tokens_details/cached_tokens"))?;
-    let reasoning = optional_tokens(raw.pointer("/completion_tokens_details/reasoning_tokens"))?;
+    let prompt_details = optional_object(raw, "prompt_tokens_details")?;
+    validate_detail_tokens(prompt_details, None)?;
+    let completion_details = optional_object(raw, "completion_tokens_details")?;
+    validate_detail_tokens(completion_details, None)?;
+    let cached = optional_tokens(prompt_details.and_then(|d| d.get("cached_tokens")))?;
+    let reasoning = optional_tokens(completion_details.and_then(|d| d.get("reasoning_tokens")))?;
     let choice = body["choices"].get(0)?;
     let content = choice["message"]["content"].as_str().unwrap_or_default();
     let usage = TokenUsage::new(prompt, completion.checked_sub(reasoning)?, total)
@@ -1059,6 +1246,31 @@ mod tests {
             "gpt-6.2-sol-cyber",
             "gpt-6.2-sol-cyber-2026-11-17"
         ));
+        assert!(!matches_tariff_model(
+            ProviderKind::OpenAi,
+            "models/gemini-4-argon",
+            "models/gemini-4-argon"
+        ));
+        assert!(!matches_tariff_model(
+            ProviderKind::OpenAiCompatible,
+            "models/gemini-4-argon",
+            "models/gemini-4-argon"
+        ));
+        assert!(!matches_tariff_model(
+            ProviderKind::OpenAi,
+            "gpt-6.2-sol",
+            "models/gemini-4-argon"
+        ));
+        assert!(!matches_tariff_model(
+            ProviderKind::OpenAiCompatible,
+            "deepseek-chat",
+            "models/gemini-4-argon"
+        ));
+        assert!(!matches_tariff_model(
+            ProviderKind::OpenAi,
+            "models/gpt-6.2-sol-latest",
+            "models/gpt-6.2-sol-latest"
+        ));
     }
 
     fn fixture_target(
@@ -1146,6 +1358,7 @@ mod tests {
             req.clone(),
             Some(ReasoningEffort::High),
             true,
+            &[],
         )?;
         assert_eq!(
             prepared.request.url().as_str(),
@@ -1174,20 +1387,22 @@ mod tests {
         assert!(payload.get("top_p").is_none());
 
         // Even with ReasoningEffort::None, gpt-6.2-sol/gpt-6.1-sol/gpt-6.2-astra omit temperature/top_p
-        let sol_none = openai_responses_request(&req, &target, Some(ReasoningEffort::None));
+        let sol_none = openai_responses_request(&req, &target, Some(ReasoningEffort::None), &[]);
         assert!(sol_none.get("temperature").is_none());
         assert!(sol_none.get("top_p").is_none());
         assert_eq!(sol_none["reasoning"], json!({"effort": "none"}));
 
         // Non-forbidden model allows temperature/top_p ONLY when effort == Some(ReasoningEffort::None)
         let general = fixture_target(ProviderKind::OpenAi, "gpt-5.4", Some(16_384));
-        let gen_none = openai_responses_request(&req, &general, Some(ReasoningEffort::None));
+        let gen_none = openai_responses_request(&req, &general, Some(ReasoningEffort::None), &[]);
         assert!(gen_none.get("temperature").is_some());
         assert!(gen_none.get("top_p").is_some());
-        let gen_unset = openai_responses_request(&req, &general, None);
+        assert_eq!(gen_none["reasoning"], json!({"effort": "none"}));
+        let gen_unset = openai_responses_request(&req, &general, None, &[]);
         assert!(gen_unset.get("temperature").is_none());
         assert!(gen_unset.get("top_p").is_none());
-        let gen_low = openai_responses_request(&req, &general, Some(ReasoningEffort::Low));
+        assert!(gen_unset.get("reasoning").is_none());
+        let gen_low = openai_responses_request(&req, &general, Some(ReasoningEffort::Low), &[]);
         assert!(gen_low.get("temperature").is_none());
         assert!(gen_low.get("top_p").is_none());
         Ok(())
@@ -1228,6 +1443,7 @@ mod tests {
             req.clone(),
             None,
             true,
+            &[],
         )?;
         assert_eq!(
             compat_prepared.request.url().as_str(),
@@ -1261,6 +1477,7 @@ mod tests {
             req.clone(),
             Some(ReasoningEffort::Medium),
             true,
+            &[],
         )?;
         assert_eq!(
             gem_prepared.request.url().as_str(),
@@ -1291,6 +1508,7 @@ mod tests {
             req,
             Some(ReasoningEffort::Low),
             true,
+            &[],
         )?;
         assert_eq!(
             gem_beta.request.url().as_str(),
@@ -1357,7 +1575,7 @@ mod tests {
             cache_write_12h_per_million_usd: Some(Decimal::new(4, 0)),
             ..HttpPricing::default()
         };
-        assert_eq!(crate::repair::cost(&usage, &price), Decimal::new(699, 5));
+        assert_eq!(crate::repair::cost(&usage, &price)?, Decimal::new(699, 5));
 
         // Refusal item overrides text and sets finish_reason = "refusal"
         let refusal = json!({
@@ -1399,6 +1617,103 @@ mod tests {
             openai_responses_response(&incomplete, true).ok_or("expected incomplete")?;
         assert_eq!(incomplete_resp.finish_reason.as_deref(), Some("length"));
 
+        // Incomplete response with unrecognized reason (including "stop") MUST map to "incomplete"
+        let incomplete_unknown = json!({
+            "status": "incomplete",
+            "incomplete_details": { "reason": "stop" },
+            "model": "gpt-6.2-sol",
+            "output": [
+                {"type": "message", "role": "assistant", "content": [
+                    {"type": "output_text", "text": "{\"partial\":true}"}
+                ]}
+            ],
+            "usage": {
+                "input_tokens": 100,
+                "output_tokens": 50,
+                "total_tokens": 150
+            }
+        });
+        let incomplete_unknown_resp =
+            openai_responses_response(&incomplete_unknown, true).ok_or("expected incomplete")?;
+        assert_eq!(
+            incomplete_unknown_resp.finish_reason.as_deref(),
+            Some("incomplete")
+        );
+        let settle_target = fixture_target(ProviderKind::OpenAi, "gpt-6.2-sol", None);
+        assert!(matches!(
+            crate::orchestrator::api_tier::evaluate_settlement(
+                &settle_target,
+                &incomplete_unknown_resp.model,
+                incomplete_unknown_resp.usage.as_ref(),
+                &price,
+                Decimal::ONE,
+            ),
+            crate::orchestrator::api_tier::SettlementDecision::Confirmed { cost_usd, .. } if cost_usd > Decimal::ZERO
+        ));
+
+        // Completed top-level status with an incomplete message item MUST NOT map to "stop"
+        let incomplete_item = json!({
+            "status": "completed",
+            "model": "gpt-6.2-sol",
+            "output": [
+                {"type": "message", "status": "incomplete", "role": "assistant", "content": [
+                    {"type": "output_text", "text": "{\"partial\":true}"}
+                ]}
+            ],
+            "usage": {
+                "input_tokens": 100,
+                "output_tokens": 50,
+                "total_tokens": 150
+            }
+        });
+        let incomplete_item_resp =
+            openai_responses_response(&incomplete_item, true).ok_or("expected incomplete item")?;
+        assert_eq!(
+            incomplete_item_resp.finish_reason.as_deref(),
+            Some("incomplete")
+        );
+        assert!(matches!(
+            crate::orchestrator::api_tier::evaluate_settlement(
+                &settle_target,
+                &incomplete_item_resp.model,
+                incomplete_item_resp.usage.as_ref(),
+                &price,
+                Decimal::ONE,
+            ),
+            crate::orchestrator::api_tier::SettlementDecision::Confirmed { cost_usd, .. } if cost_usd > Decimal::ZERO
+        ));
+
+        // Malformed usage details / cache_write_tokens MUST reject unconfirmed usage (None)
+        let mut bad_cw_num = completed.clone();
+        bad_cw_num["usage"]["input_tokens_details"]["cache_write_tokens"] = json!(500);
+        assert!(openai_responses_response(&bad_cw_num, true).is_none());
+
+        let mut bad_cw_str = completed.clone();
+        bad_cw_str["usage"]["input_tokens_details"]["cache_write_tokens"] = json!("500");
+        assert!(openai_responses_response(&bad_cw_str, true).is_none());
+
+        let mut bad_cw_arr = completed.clone();
+        bad_cw_arr["usage"]["input_tokens_details"]["cache_write_tokens"] = json!([500]);
+        assert!(openai_responses_response(&bad_cw_arr, true).is_none());
+
+        let mut bad_cw_nested = completed.clone();
+        bad_cw_nested["usage"]["input_tokens_details"]["cache_write_tokens"]["ttl_30m_tokens"] =
+            json!(-5);
+        assert!(openai_responses_response(&bad_cw_nested, true).is_none());
+
+        let mut bad_cw_float = completed.clone();
+        bad_cw_float["usage"]["input_tokens_details"]["cache_write_tokens"]["ttl_12h_tokens"] =
+            json!(1.5);
+        assert!(openai_responses_response(&bad_cw_float, true).is_none());
+
+        let mut bad_input_details = completed.clone();
+        bad_input_details["usage"]["input_tokens_details"] = json!(100);
+        assert!(openai_responses_response(&bad_input_details, true).is_none());
+
+        let mut bad_output_details = completed;
+        bad_output_details["usage"]["output_tokens_details"] = json!("bad");
+        assert!(openai_responses_response(&bad_output_details, true).is_none());
+
         // Non-completed/non-incomplete status returns None
         let failed = json!({
             "status": "failed",
@@ -1411,7 +1726,8 @@ mod tests {
     }
 
     #[test]
-    fn http_402_and_429_classification_distinguishes_quota_exhausted_from_transient_rate_limit() {
+    fn http_402_and_429_classification_distinguishes_quota_exhausted_from_transient_rate_limit()
+    -> Result<(), Box<dyn std::error::Error>> {
         // HTTP 402 -> QuotaExhausted (fail-fast)
         assert!(matches!(
             classify_http_error(
@@ -1465,6 +1781,55 @@ mod tests {
             );
         }
 
+        // HTTP 429 Gemini limit: 0 in error.message (even without details, or alongside RetryInfo) -> QuotaExhausted
+        let gemini_msg_limit_zero = json!({
+            "error": {
+                "code": 429,
+                "message": "Quota exceeded for quota metric, limit: 0",
+                "status": "RESOURCE_EXHAUSTED",
+                "details": [{
+                    "@type": "type.googleapis.com/google.rpc.RetryInfo",
+                    "retryDelay": "15s"
+                }]
+            }
+        })
+        .to_string();
+        assert!(matches!(
+            classify_http_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                Some("15"),
+                gemini_msg_limit_zero.as_bytes()
+            ),
+            HttpErrorClass::QuotaExhausted { .. }
+        ));
+
+        // HTTP 429 Gemini numeric quotaValue: 0 alongside RetryInfo -> QuotaExhausted
+        let gemini_numeric_zero = json!({
+            "error": {
+                "code": 429,
+                "message": "Quota exhausted",
+                "details": [
+                    {
+                        "@type": "type.googleapis.com/google.rpc.QuotaFailure",
+                        "violations": [{"quotaId": "GenerateRequestsPerMinute", "quotaValue": 0}]
+                    },
+                    {
+                        "@type": "type.googleapis.com/google.rpc.RetryInfo",
+                        "retryDelay": "12s"
+                    }
+                ]
+            }
+        })
+        .to_string();
+        assert!(matches!(
+            classify_http_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                None,
+                gemini_numeric_zero.as_bytes()
+            ),
+            HttpErrorClass::QuotaExhausted { .. }
+        ));
+
         // HTTP 429 transient OpenAI rate_limit_exceeded + Retry-After header -> TransientRateLimit
         let transient_body =
             br#"{"error":{"code":"rate_limit_exceeded","message":"RPM limit reached"}}"#;
@@ -1485,7 +1850,7 @@ mod tests {
                 assert_eq!(retry_after_secs, Some(17));
                 assert_eq!(parse_retry_after_hint(&error.message), Some(17));
             }
-            _ => panic!("expected TransientRateLimit outcome"),
+            _ => return Err("expected TransientRateLimit outcome".into()),
         }
 
         // HTTP 429 Gemini RPM with RetryInfo delay -> TransientRateLimit
@@ -1513,6 +1878,7 @@ mod tests {
                 message: "Too many requests".into(),
             }
         );
+        Ok(())
     }
 
     #[tokio::test]
@@ -1586,16 +1952,21 @@ mod tests {
                 req,
                 Some(ReasoningEffort::Low),
                 false,
+                &[],
             )?;
             let outcome = send(&http, prepared.request, &target, prepared.has_prompt).await;
             let _ = server.await;
             match idx {
                 0 | 1 => match outcome {
-                    CallOutcome::Rejected(err) => {
-                        assert_eq!(err.kind, embacle::types::ErrorKind::RateLimit);
-                        assert!(err.message.contains("quota_exhausted"), "{}", err.message);
+                    CallOutcome::PermanentQuotaExhausted(detail) => {
+                        assert!(detail.contains("quota_exhausted"), "{detail}");
                     }
-                    _ => panic!("expected fail-fast Rejected for scenario {idx}"),
+                    _ => {
+                        return Err(format!(
+                            "expected fail-fast PermanentQuotaExhausted for scenario {idx}"
+                        )
+                        .into());
+                    }
                 },
                 2 => match outcome {
                     CallOutcome::TransientRateLimit {
@@ -1605,7 +1976,7 @@ mod tests {
                         assert_eq!(retry_after_secs, Some(9));
                         assert_eq!(parse_retry_after_hint(&error.message), Some(9));
                     }
-                    _ => panic!("expected TransientRateLimit for scenario 2"),
+                    _ => return Err("expected TransientRateLimit for scenario 2".into()),
                 },
                 3 => match outcome {
                     CallOutcome::Response(resp) => {
@@ -1613,9 +1984,9 @@ mod tests {
                         assert_eq!(resp.model, "gpt-6.2-sol-2026-11-17");
                         assert_eq!(resp.finish_reason.as_deref(), Some("stop"));
                     }
-                    _ => panic!("expected Response for scenario 3"),
+                    _ => return Err("expected Response for scenario 3".into()),
                 },
-                _ => unreachable!(),
+                _ => return Err("unexpected scenario index".into()),
             }
         }
         Ok(())
@@ -1644,20 +2015,110 @@ mod tests {
             long_context_output_multiplier: Some(Decimal::from_str("1.5")?),
         };
 
-        // Below threshold: (12_048 * 2 + 32_768 * 10) / 1_000_000 = 0.351776
+        // Below threshold: worst-case input rate = max(2.0, 0.2, 2.5, 4.0) = 4.0
+        // (12_048 * 4 + 32_768 * 10) / 1_000_000 = (48_192 + 327_680) / 1_000_000 = 0.375872
         assert_eq!(
-            estimate_upper_bound(&req, &price, 32_768, 0),
+            estimate_upper_bound(&req, &price, 32_768, 0)?,
+            Decimal::from_str("0.375872")?
+        );
+
+        // Plain-input tariff without higher cache-write rate: (12_048 * 2 + 32_768 * 10) / 1_000_000 = 0.351776
+        let plain_price = HttpPricing {
+            cache_write_30m_per_million_usd: None,
+            cache_write_12h_per_million_usd: None,
+            ..price.clone()
+        };
+        assert_eq!(
+            estimate_upper_bound(&req, &plain_price, 32_768, 0)?,
             Decimal::from_str("0.351776")?
         );
 
         // Above 272K threshold (600,000 chars -> 302,048 estimated input tokens > 272,000):
-        // input_rate = 2.0 * 2.0 = 4.0; output_rate = 10.0 * 1.5 = 15.0
-        // (302_048 * 4 + 32_768 * 15) / 1_000_000 = (1_208_192 + 491_520) / 1_000_000 = 1.699712
+        // base_input_rate = 4.0 * 2.0 = 8.0; output_rate = 10.0 * 1.5 = 15.0
+        // (302_048 * 8 + 32_768 * 15) / 1_000_000 = (2_416_384 + 491_520) / 1_000_000 = 2.907904
         let huge = ChatRequest::new(vec![ChatMessage::user("А".repeat(600_000))]);
         assert_eq!(estimate_input_tokens(&huge), 302_048);
         assert_eq!(
-            estimate_upper_bound(&huge, &price, 32_768, 0),
-            Decimal::from_str("1.699712")?
+            estimate_upper_bound(&huge, &price, 32_768, 0)?,
+            Decimal::from_str("2.907904")?
+        );
+
+        // Budget admission between plain-input ($0.351776) and cache-write ($0.375872) estimates.
+        let make_job = |pricing: HttpPricing| -> agenthub_core::models::JobContext {
+            let _ = pricing;
+            agenthub_core::models::JobContext {
+                tenant_id: agenthub_core::TenantId::new_v4(),
+                job_id: agenthub_core::JobId::new_v4(),
+                caller_project: "test".into(),
+                execution_mode: agenthub_core::models::ExecutionMode::Sync,
+                preset_slug: None,
+                preset_version: None,
+                snapshot_dir: std::path::PathBuf::from("/tmp/snapshot"),
+                snapshot_sha256: "abc".into(),
+                schema_path: None,
+                schema_sha256: None,
+                out_dir: std::path::PathBuf::from("/tmp/out"),
+                scratch_dir: None,
+                sandbox_policy: agenthub_core::models::SandboxPolicy::DocRead,
+                routing_policy: agenthub_core::models::RoutingPolicy {
+                    requested_account_id: None,
+                    requested_effort: None,
+                    failover_policy: agenthub_core::models::FailoverPolicy::PoolThenHttp,
+                    require_native_schema: false,
+                    allowed_providers: vec![],
+                    explicit_model: None,
+                    requires_local_tools: false,
+                    requires_raw_pdf_vision: false,
+                    allow_external_egress: true,
+                    allow_paid_fallback: true,
+                    max_cost_usd: Decimal::from_str("0.36").unwrap_or(Decimal::ONE),
+                },
+                request_body_sha256: None,
+                previous_job_id: None,
+                session_affinity: None,
+                deadline_at: chrono::Utc::now() + chrono::TimeDelta::minutes(5),
+                max_cost_usd: Decimal::from_str("0.36").unwrap_or(Decimal::ONE),
+                allow_external_egress: true,
+                idempotency_key: None,
+                allow_retry_on_unknown_outcome: false,
+                traceparent: None,
+                enable_smeta_validator: false,
+                max_repair_turns: 0,
+                methodology_config: None,
+            }
+        };
+        let mut plain_map = std::collections::HashMap::new();
+        plain_map.insert("m".into(), plain_price.clone());
+        let plain_exec = crate::repair::SmetaRepairExecutor::new(
+            Arc::new(make_job(plain_price)),
+            None,
+            plain_map,
+        );
+        let mut req_plain = req.clone();
+        req_plain.max_tokens = Some(32_768);
+        assert!(plain_exec.paid_bound(&mut req_plain, "m").is_ok());
+
+        let mut cw_map = std::collections::HashMap::new();
+        cw_map.insert("m".into(), price.clone());
+        let cw_exec =
+            crate::repair::SmetaRepairExecutor::new(Arc::new(make_job(price)), None, cw_map);
+        let mut req_cw = req;
+        req_cw.max_tokens = Some(32_768);
+        assert!(cw_exec.paid_bound(&mut req_cw, "m").is_err());
+
+        // Overflow returns Err instead of panicking.
+        let overflow_price = HttpPricing {
+            input_per_million_usd: Decimal::MAX,
+            ..HttpPricing::default()
+        };
+        assert!(
+            estimate_upper_bound(
+                &ChatRequest::new(vec![ChatMessage::user("x")]),
+                &overflow_price,
+                1,
+                0
+            )
+            .is_err()
         );
         Ok(())
     }
@@ -1762,6 +2223,11 @@ mod tests {
         match send(&clients, req, &target, true).await {
             CallOutcome::Rejected(err) => assert_eq!(err.kind, embacle::types::ErrorKind::Config),
             CallOutcome::Response(_) => return Err("public IP should not succeed".into()),
+            CallOutcome::PermanentQuotaExhausted(_) => {
+                return Err(
+                    "blocked DNS should return Rejected, not PermanentQuotaExhausted".into(),
+                );
+            }
             CallOutcome::TransientRateLimit { .. } => {
                 return Err("blocked DNS should return Rejected, not TransientRateLimit".into());
             }
@@ -1799,12 +2265,254 @@ mod tests {
             CallOutcome::Rejected(err) => {
                 return Err(format!("loopback should be allowed: {}", err.message).into());
             }
+            CallOutcome::PermanentQuotaExhausted(_) => {
+                return Err("loopback request returned PermanentQuotaExhausted".into());
+            }
             CallOutcome::TransientRateLimit { .. } => {
                 return Err("loopback request returned TransientRateLimit".into());
             }
             CallOutcome::Unknown => return Err("loopback request returned Unknown".into()),
         }
         let _ = server.await;
+        Ok(())
+    }
+
+    #[test]
+    fn raw_pdf_vision_attaches_base64_pdf_to_openai_and_gemini_and_rejects_openai_compatible()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use agenthub_core::models::{ExecutionMode, FailoverPolicy, RoutingPolicy, SandboxPolicy};
+        use sha2::{Digest, Sha256};
+        use std::fmt::Write;
+
+        assert_eq!(encode_base64(b""), "");
+        assert_eq!(encode_base64(b"f"), "Zg==");
+        assert_eq!(encode_base64(b"fo"), "Zm8=");
+        assert_eq!(encode_base64(b"foo"), "Zm9v");
+        assert_eq!(encode_base64(b"foobar"), "Zm9vYmFy");
+
+        let dir = tempfile::tempdir()?;
+        let snap = dir.path();
+        std::fs::create_dir(snap.join("raw"))?;
+        std::fs::create_dir(snap.join("normalized"))?;
+        let pdf_bytes = b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\n%%EOF\n";
+        let expected_b64 = encode_base64(pdf_bytes);
+        let file_id = uuid::Uuid::new_v4();
+        std::fs::write(snap.join(format!("raw/{file_id}.pdf")), pdf_bytes)?;
+        let digest = Sha256::digest(pdf_bytes);
+        let mut sha = String::with_capacity(digest.len() * 2);
+        for b in digest {
+            let _ = write!(sha, "{b:02x}");
+        }
+        std::fs::write(snap.join("task_instructions.md"), "")?;
+        std::fs::write(
+            snap.join("manifest.json"),
+            json!({
+                "schema_version": "1.0",
+                "job_id": uuid::Uuid::new_v4(),
+                "created_at": chrono::Utc::now(),
+                "untrusted_data_notice": "Untrusted workspace",
+                "files": [{
+                    "file_id": file_id,
+                    "original_filename": "scan.pdf",
+                    "detected_format": "pdf",
+                    "raw_path": format!("/workspace/raw/{file_id}.pdf"),
+                    "size_bytes": pdf_bytes.len(),
+                    "sha256": sha
+                }],
+                "normalized_artifacts": [{
+                    "kind": "pdf_page_ref",
+                    "path": "/workspace/raw/pdf_pages/p1.pdf",
+                    "source_file_id": file_id,
+                    "sha256": sha
+                }]
+            })
+            .to_string(),
+        )?;
+
+        let job = agenthub_core::models::JobContext {
+            tenant_id: agenthub_core::TenantId::new_v4(),
+            job_id: agenthub_core::JobId::new_v4(),
+            caller_project: "test".into(),
+            execution_mode: ExecutionMode::Sync,
+            preset_slug: None,
+            preset_version: None,
+            snapshot_dir: snap.to_path_buf(),
+            snapshot_sha256: "snap".into(),
+            schema_path: None,
+            schema_sha256: None,
+            out_dir: dir.path().join("out"),
+            scratch_dir: None,
+            sandbox_policy: SandboxPolicy::DocRead,
+            routing_policy: RoutingPolicy {
+                requested_account_id: None,
+                requested_effort: None,
+                failover_policy: FailoverPolicy::PoolThenHttp,
+                require_native_schema: false,
+                allowed_providers: vec![ProviderKind::OpenAi, ProviderKind::Gemini],
+                explicit_model: None,
+                requires_local_tools: false,
+                requires_raw_pdf_vision: true,
+                allow_external_egress: true,
+                allow_paid_fallback: true,
+                max_cost_usd: Decimal::ONE,
+            },
+            request_body_sha256: None,
+            previous_job_id: None,
+            session_affinity: None,
+            deadline_at: chrono::Utc::now() + chrono::TimeDelta::minutes(5),
+            max_cost_usd: Decimal::ONE,
+            allow_external_egress: true,
+            idempotency_key: None,
+            allow_retry_on_unknown_outcome: false,
+            traceparent: None,
+            enable_smeta_validator: false,
+            max_repair_turns: 0,
+            methodology_config: None,
+        };
+
+        let ctx_builder = crate::http_context::HttpFallbackContextBuilder {
+            compiled_system_prompt: String::new(),
+        };
+        let base_req = ChatRequest::new(vec![]);
+        let (built_req, raw_pdfs) =
+            ctx_builder.build_for_api_with_pdfs(&job, &base_req, "gpt-6.2-sol", 240_000)?;
+        assert_eq!(raw_pdfs.len(), 1);
+        assert_eq!(raw_pdfs[0].filename, "scan.pdf");
+        assert_eq!(raw_pdfs[0].bytes, pdf_bytes);
+
+        let secret = write_secret_file()?;
+        let http = client()?;
+        let price = HttpPricing {
+            input_per_million_usd: Decimal::new(2, 0),
+            cached_input_per_million_usd: Decimal::new(2, 1),
+            output_per_million_usd: Decimal::new(10, 0),
+            ..HttpPricing::default()
+        };
+
+        // OpenAI Responses payload attaches input_file with base64 PDF and detail: "high"
+        let openai_conn = ApiConnection {
+            origin: "https://api.openai.com".into(),
+            secret_ref: format!("file:{}", secret.path().display()),
+            timeout_secs: 60,
+        };
+        let openai_target = fixture_target(ProviderKind::OpenAi, "gpt-6.2-sol", None);
+        let openai_prepared = prepare(
+            &http,
+            &openai_conn,
+            &openai_target,
+            &price,
+            built_req.clone(),
+            Some(ReasoningEffort::Low),
+            false,
+            &raw_pdfs,
+        )?;
+        assert!(openai_prepared.has_prompt);
+        let openai_body: Value = serde_json::from_slice(
+            openai_prepared
+                .request
+                .body()
+                .and_then(|b| b.as_bytes())
+                .ok_or("missing openai body")?,
+        )?;
+        let openai_user = openai_body["input"]
+            .as_array()
+            .and_then(|arr| arr.iter().rfind(|item| item["role"] == "user"))
+            .ok_or("missing user input")?;
+        let openai_parts = openai_user["content"]
+            .as_array()
+            .ok_or("user content must be array")?;
+        assert!(openai_parts.iter().any(|part| {
+            part["type"] == "input_file"
+                && part["filename"] == "scan.pdf"
+                && part["detail"] == "high"
+                && part["file_data"] == format!("data:application/pdf;base64,{expected_b64}")
+        }));
+
+        // Even with completely empty text messages, raw PDF produces an input_file part
+        let empty_text_req = ChatRequest::new(vec![]);
+        let empty_openai = prepare(
+            &http,
+            &openai_conn,
+            &openai_target,
+            &price,
+            empty_text_req.clone(),
+            Some(ReasoningEffort::Low),
+            false,
+            &raw_pdfs,
+        )?;
+        assert!(empty_openai.has_prompt);
+        let empty_openai_body: Value = serde_json::from_slice(
+            empty_openai
+                .request
+                .body()
+                .and_then(|b| b.as_bytes())
+                .ok_or("missing empty openai body")?,
+        )?;
+        assert_eq!(
+            empty_openai_body["input"][0]["content"][0],
+            json!({
+                "type": "input_file",
+                "filename": "scan.pdf",
+                "file_data": format!("data:application/pdf;base64,{expected_b64}"),
+                "detail": "high"
+            })
+        );
+
+        // Gemini GenerateContent attaches inlineData + mediaResolution: MEDIA_RESOLUTION_HIGH
+        let gem_conn = ApiConnection {
+            origin: "https://generativelanguage.googleapis.com".into(),
+            secret_ref: format!("file:{}", secret.path().display()),
+            timeout_secs: 60,
+        };
+        let gem_target = fixture_target(ProviderKind::Gemini, "gemini-4-hydrogen", None);
+        let gem_prepared = prepare(
+            &http,
+            &gem_conn,
+            &gem_target,
+            &price,
+            empty_text_req,
+            Some(ReasoningEffort::Medium),
+            false,
+            &raw_pdfs,
+        )?;
+        assert!(gem_prepared.has_prompt);
+        let gem_body: Value = serde_json::from_slice(
+            gem_prepared
+                .request
+                .body()
+                .and_then(|b| b.as_bytes())
+                .ok_or("missing gemini body")?,
+        )?;
+        assert_eq!(
+            gem_body["generationConfig"]["mediaResolution"],
+            "MEDIA_RESOLUTION_HIGH"
+        );
+        assert_eq!(
+            gem_body["contents"][0]["parts"][0],
+            json!({
+                "inlineData": {
+                    "mimeType": "application/pdf",
+                    "data": expected_b64
+                }
+            })
+        );
+
+        // OpenAiCompatible is rejected even if capabilities.raw_pdf_vision was forced true
+        let mut compat_target = fixture_target(ProviderKind::OpenAiCompatible, "qwen2.5", None);
+        compat_target.capabilities.raw_pdf_vision = true;
+        assert!(
+            prepare(
+                &http,
+                &openai_conn,
+                &compat_target,
+                &price,
+                built_req,
+                None,
+                false,
+                &raw_pdfs,
+            )
+            .is_err()
+        );
         Ok(())
     }
 }

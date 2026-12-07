@@ -494,6 +494,7 @@ pub struct FinalizeParams<'a> {
     pub result_artifact_path: Option<&'a str>,
     pub error_code: Option<&'a str>,
     pub error_message: Option<&'a str>,
+    pub retry_after_secs: Option<u64>,
 }
 
 pub async fn finalize_attempt_and_publish(
@@ -671,11 +672,15 @@ async fn finalize(
         sqlx::query("UPDATE cli_accounts SET status='AUTH_EXPIRED',updated_at=clock_timestamp() WHERE id=$1 AND status='ACTIVE'")
             .bind(id).execute(&mut *tx).await?;
     }
+    let retry_after_secs = p
+        .retry_after_secs
+        .map(|s| i64::try_from(s.clamp(1, 31_536_000)).unwrap_or(31_536_000));
     let terminal =
         matches!(continuation, Continuation::Terminal) || result == AttemptResult::Cancelled;
     let sql = "UPDATE execution_jobs SET status=$2,resolved_route=$3,resolved_model=$4,
         result_sha256=$16,result_artifact_path=$5,winning_attempt_id=$6,error_code=$7,error_message=$8,total_input_tokens=total_input_tokens+$9,
         total_cached_tokens=total_cached_tokens+$10,total_output_tokens=total_output_tokens+$11,total_cost_usd=total_cost_usd+$12,
+        retry_after_at=CASE WHEN $15 AND $17::bigint IS NOT NULL THEN clock_timestamp()+make_interval(secs=>($17::bigint)::double precision) END,
         finished_at=CASE WHEN $15 THEN clock_timestamp() END WHERE id=$1 AND owner_instance=$13 AND job_generation=$14
         AND status NOT IN ('COMPLETED','FAILED','VALIDATION_FAILED','CANCELLED','UNKNOWN_OUTCOME')";
     let changed = sqlx::query(sql)
@@ -701,6 +706,7 @@ async fn finalize(
         .bind(p.job_generation)
         .bind(terminal)
         .bind(path.and(p.result_sha256))
+        .bind(retry_after_secs)
         .execute(&mut *tx)
         .await?
         .rows_affected();
@@ -728,6 +734,7 @@ pub async fn finish_between_routes(
     owner: &str,
     generation: i64,
     error: &str,
+    retry_after_secs: Option<u64>,
 ) -> Result<(), DbError> {
     let mut tx = begin(pool).await?;
     let job = jobs::lock(&mut tx, job_id, false).await?;
@@ -743,8 +750,14 @@ pub async fn finish_between_routes(
     } else {
         "FAILED"
     };
-    sqlx::query("UPDATE execution_jobs SET status=$2,error_code=$3,finished_at=clock_timestamp() WHERE id=$1")
-        .bind(job_id.0).bind(status).bind(error).execute(&mut *tx).await?;
+    let retry_after_secs =
+        retry_after_secs.map(|s| i64::try_from(s.clamp(1, 31_536_000)).unwrap_or(31_536_000));
+    sqlx::query(
+        "UPDATE execution_jobs SET status=$2,error_code=$3,
+        retry_after_at=CASE WHEN $4::bigint IS NOT NULL THEN clock_timestamp()+make_interval(secs=>($4::bigint)::double precision) END,
+        finished_at=clock_timestamp() WHERE id=$1",
+    )
+        .bind(job_id.0).bind(status).bind(error).bind(retry_after_secs).execute(&mut *tx).await?;
     outbox::enqueue(&mut tx, job.tenant_id, job_id.0, status).await?;
     jobs::notify_event(&mut tx, "finished", job_id.0).await?;
     tx.commit().await?;

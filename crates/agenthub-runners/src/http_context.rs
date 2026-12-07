@@ -2,7 +2,16 @@ use agenthub_core::models::{JobContext, ProviderKind};
 use agenthub_sandbox::workspace::read_artifact;
 use embacle::types::{ChatMessage, ChatRequest, ResponseFormat, RunnerError};
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
+
+pub(crate) const MAX_RAW_PDF_BYTES: u64 = 50 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RawPdfAttachment {
+    pub filename: String,
+    pub bytes: Vec<u8>,
+}
 
 pub(crate) fn allowed(job: &JobContext) -> bool {
     let p = &job.routing_policy;
@@ -17,12 +26,33 @@ pub(crate) fn allowed(job: &JobContext) -> bool {
 }
 #[derive(Deserialize)]
 struct Manifest {
-    files: Option<Vec<serde_json::Value>>,
+    files: Option<Vec<ManifestFile>>,
+    #[serde(default)]
     normalized_artifacts: Vec<Artifact>,
 }
 #[derive(Deserialize)]
+struct ManifestFile {
+    original_filename: Option<String>,
+    detected_format: Option<String>,
+    raw_path: Option<PathBuf>,
+    size_bytes: Option<u64>,
+    sha256: Option<String>,
+}
+#[derive(Deserialize)]
 struct Artifact {
+    #[serde(default)]
+    kind: Option<String>,
     path: PathBuf,
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
 }
 
 /// Reads only artifacts named in the immutable, verified manifest.
@@ -58,6 +88,17 @@ impl HttpFallbackContextBuilder {
         model: &str,
         max_context_tokens: u64,
     ) -> Result<ChatRequest, RunnerError> {
+        self.build_for_api_with_pdfs(job, base, model, max_context_tokens)
+            .map(|(req, _)| req)
+    }
+
+    pub(crate) fn build_for_api_with_pdfs(
+        &self,
+        job: &JobContext,
+        base: &ChatRequest,
+        model: &str,
+        max_context_tokens: u64,
+    ) -> Result<(ChatRequest, Vec<RawPdfAttachment>), RunnerError> {
         let max_chars = max_context_tokens.saturating_mul(85) / 100 * 3;
         let read = |p: &Path, remaining: u64| {
             let bytes =
@@ -87,6 +128,9 @@ impl HttpFallbackContextBuilder {
         };
         let mut chars = context.chars().count() as u64;
         for file in parsed.normalized_artifacts {
+            if file.kind.as_deref() == Some("pdf_page_ref") {
+                continue;
+            }
             let path = file
                 .path
                 .strip_prefix("/workspace/normalized")
@@ -109,6 +153,54 @@ impl HttpFallbackContextBuilder {
         if !context.is_empty() {
             req.messages.push(ChatMessage::user(context));
         }
+        let mut raw_pdfs = Vec::new();
+        if job.routing_policy.requires_raw_pdf_vision {
+            let mut total_pdf_bytes = 0u64;
+            for file in parsed.files.unwrap_or_default() {
+                if file.detected_format.as_deref() != Some("pdf") {
+                    continue;
+                }
+                let raw_path = file.raw_path.as_deref().ok_or_else(|| {
+                    RunnerError::invalid_request("PDF manifest entry missing raw_path")
+                })?;
+                let stripped = raw_path.strip_prefix("/workspace/raw").map_err(|_| {
+                    RunnerError::invalid_request("PDF raw_path outside raw directory")
+                })?;
+                let rel = Path::new("raw").join(stripped);
+                let remaining = MAX_RAW_PDF_BYTES.saturating_sub(total_pdf_bytes);
+                let bytes = read_artifact(&job.snapshot_dir, &rel, remaining).map_err(|e| {
+                    if e.to_string().contains("too large") {
+                        RunnerError::context_length("raw PDF exceeds 50 MiB limit")
+                    } else {
+                        RunnerError::invalid_request(format!("snapshot {}: {e}", rel.display()))
+                    }
+                })?;
+                if file
+                    .size_bytes
+                    .is_some_and(|expected| bytes.len() as u64 != expected)
+                {
+                    return Err(RunnerError::invalid_request(
+                        "raw PDF snapshot size mismatch",
+                    ));
+                }
+                if file
+                    .sha256
+                    .as_deref()
+                    .is_some_and(|expected| sha256_hex(&bytes) != expected)
+                {
+                    return Err(RunnerError::invalid_request(
+                        "raw PDF snapshot checksum mismatch",
+                    ));
+                }
+                total_pdf_bytes = total_pdf_bytes.saturating_add(bytes.len() as u64);
+                let filename = file
+                    .original_filename
+                    .filter(|name| !name.is_empty())
+                    .or_else(|| rel.file_name().and_then(|s| s.to_str()).map(str::to_owned))
+                    .unwrap_or_else(|| "document.pdf".to_owned());
+                raw_pdfs.push(RawPdfAttachment { filename, bytes });
+            }
+        }
         if job.schema_path.is_some() {
             let schema = serde_json::from_str(&read(Path::new("schema.json"), max_chars)?)
                 .map_err(|e| RunnerError::invalid_request(e.to_string()))?;
@@ -124,6 +216,6 @@ impl HttpFallbackContextBuilder {
                 "request exceeds 85% of route context",
             ));
         }
-        Ok(req)
+        Ok((req, raw_pdfs))
     }
 }

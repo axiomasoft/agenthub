@@ -1,4 +1,4 @@
-mod api_tier;
+pub(crate) mod api_tier;
 
 use crate::journal::Next;
 use crate::{
@@ -26,6 +26,117 @@ use std::{
     time::Instant,
 };
 
+struct StrictOpenAiCompatibleProvider {
+    inner: OpenAiCompatibleProvider,
+    client: reqwest::Client,
+    base_url: String,
+    api_key: Option<String>,
+    default_model: String,
+    timeout: std::time::Duration,
+}
+
+#[async_trait]
+impl LlmProvider for StrictOpenAiCompatibleProvider {
+    fn name(&self) -> &'static str {
+        self.inner.name()
+    }
+    fn display_name(&self) -> &str {
+        self.inner.display_name()
+    }
+    fn capabilities(&self) -> LlmCapabilities {
+        self.inner.capabilities()
+    }
+    fn default_model(&self) -> &str {
+        self.inner.default_model()
+    }
+    fn available_models(&self) -> &[String] {
+        self.inner.available_models()
+    }
+    async fn health_check(&self) -> Result<bool, RunnerError> {
+        self.inner.health_check().await
+    }
+    async fn complete(&self, request: &ChatRequest) -> Result<ChatResponse, RunnerError> {
+        if !matches!(
+            request.response_format,
+            Some(ResponseFormat::JsonSchema { .. })
+        ) {
+            return self.inner.complete(request).await;
+        }
+        let model = request.model.as_deref().unwrap_or(&self.default_model);
+        let body =
+            crate::api_http::encode_chat_completions_body(request, model, None, false, false);
+        let url = format!("{}/chat/completions", self.base_url.trim_end_matches('/'));
+        let mut req = self
+            .client
+            .post(url)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .timeout(self.timeout)
+            .json(&body);
+        if let Some(key) = &self.api_key {
+            req = req.bearer_auth(key);
+        }
+        let response = req
+            .send()
+            .await
+            .map_err(|e| RunnerError::external_service(self.name(), e.to_string()))?;
+        let status = response.status();
+        if !status.is_success() {
+            let retry_after = response
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
+            let bytes = response.bytes().await.unwrap_or_default();
+            return Err(match status.as_u16() {
+                401 | 403 => RunnerError::auth_failure("HTTP fallback refused API credential"),
+                402 | 429 => {
+                    match crate::api_http::classify_http_error(
+                        status,
+                        retry_after.as_deref(),
+                        &bytes,
+                    ) {
+                        crate::api_http::HttpErrorClass::TransientRateLimit {
+                            retry_after_secs: Some(secs),
+                            message,
+                        } => RunnerError::rate_limit(
+                            self.name(),
+                            format!("rate_limit_exceeded (retry_after={secs}s): {message}"),
+                        ),
+                        crate::api_http::HttpErrorClass::TransientRateLimit {
+                            retry_after_secs: None,
+                            message,
+                        }
+                        | crate::api_http::HttpErrorClass::QuotaExhausted { message, .. } => {
+                            RunnerError::rate_limit(self.name(), message)
+                        }
+                        _ => RunnerError::rate_limit(self.name(), "HTTP fallback rate limited"),
+                    }
+                }
+                400 | 422 => RunnerError::invalid_request("HTTP fallback rejected request"),
+                404 => RunnerError::model_unavailable(model),
+                _ => RunnerError::external_service(self.name(), format!("HTTP {status}")),
+            });
+        }
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(|e| RunnerError::external_service(self.name(), e.to_string()))?;
+        let value: serde_json::Value = serde_json::from_slice(&bytes)
+            .map_err(|e| RunnerError::external_service(self.name(), e.to_string()))?;
+        crate::api_http::openai_response(&value, crate::api_http::has_prompt(request)).ok_or_else(
+            || {
+                RunnerError::external_service(
+                    self.name(),
+                    "HTTP fallback returned invalid or unconfirmed response",
+                )
+            },
+        )
+    }
+    async fn complete_stream(&self, request: &ChatRequest) -> Result<ChatStream, RunnerError> {
+        self.inner.complete_stream(request).await
+    }
+}
+
 /// Construct configured routes once at startup. embacle requires static cooldown keys.
 pub struct HttpRoute {
     name: &'static str,
@@ -50,7 +161,22 @@ impl HttpRoute {
                 config.api_key = Some(secret(&cfg.secret_ref)?);
                 config.capabilities |=
                     LlmCapabilities::RESPONSE_FORMAT | LlmCapabilities::MAX_TOKENS;
-                let provider = Arc::new(OpenAiCompatibleProvider::new(config)?);
+                let client = reqwest::Client::builder()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .no_proxy()
+                    .build()
+                    .map_err(|_| {
+                        RunnerError::config("HTTP fallback transport could not initialize")
+                    })?;
+                let inner = OpenAiCompatibleProvider::with_client(config.clone(), client.clone());
+                let provider = Arc::new(StrictOpenAiCompatibleProvider {
+                    inner,
+                    client,
+                    base_url: config.base_url,
+                    api_key: config.api_key,
+                    default_model: config.default_model,
+                    timeout: config.timeout,
+                });
                 Ok(Self {
                     name: Box::leak(cfg.route_name.clone().into_boxed_str()),
                     provider,
@@ -223,6 +349,7 @@ impl LlmProvider for HttpFallbackTier {
             cost_confirmed: false,
             succeeded: false,
             duration_ms: 0,
+            retry_after_secs: None,
         };
         if let Some(db) = &self.repair.database {
             db.begin_http(self.name(), self.default_model())
@@ -296,7 +423,7 @@ impl MeteredChatStream {
                 .unwrap_or(u32::MAX)
                 .div_ceil(2);
             let usage = TokenUsage::new(self.prompt, out, self.prompt.saturating_add(out));
-            rec.cost_usd = cost(&usage, &self.price);
+            rec.cost_usd = cost(&usage, &self.price).unwrap_or(Decimal::ZERO);
             rec.usage = Some(usage.clone());
             rec.succeeded = succeeded;
             rec.duration_ms = self.start.elapsed().as_millis() as u64;

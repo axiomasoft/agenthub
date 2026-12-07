@@ -52,6 +52,7 @@ pub struct PhysicalCallRecord {
     pub cost_confirmed: bool,
     pub succeeded: bool,
     pub duration_ms: u64,
+    pub retry_after_secs: Option<u64>,
 }
 #[derive(Default)]
 pub struct JobLedger(Mutex<Vec<PhysicalCallRecord>>);
@@ -64,14 +65,16 @@ impl JobLedger {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
-            .map(|rec| rec.cost_usd)
-            .sum()
+            .fold(Decimal::ZERO, |acc, rec| {
+                acc.checked_add(rec.cost_usd).unwrap_or(Decimal::MAX)
+            })
     }
     pub(crate) fn push(&self, r: PhysicalCallRecord) {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).push(r);
     }
 }
-pub(crate) fn cost(usage: &TokenUsage, price: &HttpPricing) -> Decimal {
+pub(crate) fn cost(usage: &TokenUsage, price: &HttpPricing) -> Result<Decimal, RunnerError> {
+    let overflow = || RunnerError::invalid_request("HTTP pricing calculation overflow");
     let input_tokens = u64::from(usage.prompt_tokens);
     let cached_tokens = u64::from(usage.cached_read_tokens.unwrap_or(0)).min(input_tokens);
     let total_write = u64::from(usage.cached_write_tokens.unwrap_or(0))
@@ -85,17 +88,37 @@ pub(crate) fn cost(usage: &TokenUsage, price: &HttpPricing) -> Decimal {
     let input_mult = price.input_multiplier_for(input_tokens);
     let output_mult = price.output_multiplier_for(input_tokens);
 
-    let input_subtotal = (Decimal::from(plain_input) * price.input_per_million_usd
-        + Decimal::from(cached_tokens) * price.cached_input_per_million_usd
-        + Decimal::from(cache_write_30m) * price.effective_cache_write_30m_rate()
-        + Decimal::from(cache_write_12h) * price.effective_cache_write_12h_rate())
-        * input_mult;
+    let plain_cost = Decimal::from(plain_input)
+        .checked_mul(price.input_per_million_usd)
+        .ok_or_else(overflow)?;
+    let cached_cost = Decimal::from(cached_tokens)
+        .checked_mul(price.cached_input_per_million_usd)
+        .ok_or_else(overflow)?;
+    let write_30m_cost = Decimal::from(cache_write_30m)
+        .checked_mul(price.effective_cache_write_30m_rate())
+        .ok_or_else(overflow)?;
+    let write_12h_cost = Decimal::from(cache_write_12h)
+        .checked_mul(price.effective_cache_write_12h_rate())
+        .ok_or_else(overflow)?;
+
+    let input_subtotal = plain_cost
+        .checked_add(cached_cost)
+        .and_then(|v| v.checked_add(write_30m_cost))
+        .and_then(|v| v.checked_add(write_12h_cost))
+        .and_then(|v| v.checked_mul(input_mult))
+        .ok_or_else(overflow)?;
 
     let output_tokens =
         u64::from(usage.completion_tokens) + u64::from(usage.reasoning_tokens.unwrap_or(0));
-    let output_subtotal = Decimal::from(output_tokens) * price.output_per_million_usd * output_mult;
+    let output_subtotal = Decimal::from(output_tokens)
+        .checked_mul(price.output_per_million_usd)
+        .and_then(|v| v.checked_mul(output_mult))
+        .ok_or_else(overflow)?;
 
-    (input_subtotal + output_subtotal) / Decimal::from(1_000_000)
+    input_subtotal
+        .checked_add(output_subtotal)
+        .and_then(|v| v.checked_div(Decimal::from(1_000_000)))
+        .ok_or_else(overflow)
 }
 
 pub struct SmetaRepairExecutor {
@@ -193,6 +216,8 @@ impl SmetaRepairExecutor {
         Ok(())
     }
     fn valid_price(&self, model: &str) -> Option<&HttpPricing> {
+        let max_rate = Decimal::from(1_000_000);
+        let max_mult = Decimal::from(100);
         self.pricing.get(model).filter(|price| {
             [
                 price.input_per_million_usd,
@@ -200,19 +225,19 @@ impl SmetaRepairExecutor {
                 price.output_per_million_usd,
             ]
             .iter()
-            .all(|v| !v.is_sign_negative())
+            .all(|v| !v.is_sign_negative() && *v <= max_rate)
                 && price
                     .cache_write_30m_per_million_usd
-                    .is_none_or(|v| !v.is_sign_negative())
+                    .is_none_or(|v| !v.is_sign_negative() && v <= max_rate)
                 && price
                     .cache_write_12h_per_million_usd
-                    .is_none_or(|v| !v.is_sign_negative())
+                    .is_none_or(|v| !v.is_sign_negative() && v <= max_rate)
                 && price
                     .long_context_input_multiplier
-                    .is_none_or(|v| v > Decimal::ZERO)
+                    .is_none_or(|v| v > Decimal::ZERO && v <= max_mult)
                 && price
                     .long_context_output_multiplier
-                    .is_none_or(|v| v > Decimal::ZERO)
+                    .is_none_or(|v| v > Decimal::ZERO && v <= max_mult)
         })
     }
     pub(crate) fn paid_bound(
@@ -232,12 +257,19 @@ impl SmetaRepairExecutor {
             self.abort
                 .record(DomainError::PolicyDenied("oversized HTTP request".into()))
         })?;
-        let upper = crate::api_http::estimate_upper_bound(req, price, max, 0);
+        let upper = crate::api_http::estimate_upper_bound(req, price, max, 0)
+            .map_err(|e| self.abort.record(DomainError::PolicyDenied(e.message)))?;
         let budget = self
             .job
             .max_cost_usd
             .min(self.job.routing_policy.max_cost_usd);
-        if budget <= Decimal::ZERO || self.ledger.spent() + upper > budget {
+        if budget <= Decimal::ZERO
+            || self
+                .ledger
+                .spent()
+                .checked_add(upper)
+                .is_none_or(|total| total > budget)
+        {
             return Err(self.abort.record(DomainError::QuotaBudgetExceeded(
                 "projected HTTP cost exceeds job budget".into(),
             )));
@@ -300,22 +332,31 @@ impl SmetaRepairExecutor {
                 }
                 let has_prompt = crate::api_http::has_prompt(&current);
                 match (&resp.usage, self.valid_price(&resp.model)) {
-                    (Some(u), Some(p)) => {
-                        call_cost = cost(u, p);
-                        cost_confirmed = !resp.model.is_empty()
-                            && resp.model == requested_model
-                            && crate::api_http::consistent_usage(
-                                u,
-                                has_prompt,
-                                !resp.content.is_empty()
-                                    || resp
-                                        .tool_calls
-                                        .as_ref()
-                                        .is_some_and(|calls| !calls.is_empty()),
-                            );
-                    }
+                    (Some(u), Some(p)) => match cost(u, p) {
+                        Ok(computed) => {
+                            call_cost = computed;
+                            cost_confirmed = !resp.model.is_empty()
+                                && resp.model == requested_model
+                                && crate::api_http::consistent_usage(
+                                    u,
+                                    has_prompt,
+                                    !resp.content.is_empty()
+                                        || resp
+                                            .tool_calls
+                                            .as_ref()
+                                            .is_some_and(|calls| !calls.is_empty()),
+                                );
+                        }
+                        Err(err) => {
+                            call_cost = *upper;
+                            policy_error = Some(DomainError::PolicyDenied(err.message));
+                        }
+                    },
                     (usage, price) => {
-                        call_cost = usage.as_ref().map_or(*upper, |u| cost(u, requested));
+                        call_cost = usage
+                            .as_ref()
+                            .and_then(|u| cost(u, requested).ok())
+                            .unwrap_or(*upper);
                         policy_error = Some(DomainError::PolicyDenied(if price.is_none() {
                             format!(
                                 "missing or invalid http_pricing for returned model {}",
@@ -332,6 +373,11 @@ impl SmetaRepairExecutor {
                     ));
                 }
             }
+            let retry_after_secs = response.as_ref().err().and_then(|err| {
+                (err.kind == embacle::types::ErrorKind::RateLimit)
+                    .then(|| crate::api_http::parse_retry_after_hint(&err.message))
+                    .flatten()
+            });
             let record = PhysicalCallRecord {
                 call_index: turn,
                 route_name: route,
@@ -344,6 +390,7 @@ impl SmetaRepairExecutor {
                 cost_confirmed,
                 succeeded: response.is_ok() && policy_error.is_none() && report.is_ok(),
                 duration_ms: start.elapsed().as_millis() as u64,
+                retry_after_secs,
             };
             self.ledger.push(record.clone());
             report.map_err(|e| self.abort.record(DomainError::StorageFault(e.to_string())))?;
@@ -460,12 +507,12 @@ mod tests {
             .with_cache(Some(40_000), Some(30_000))
             .with_cache_write_1h(Some(10_000))
             .with_reasoning(Some(4_000));
-        assert_eq!(cost(&short_usage, &price), dec("0.258")?);
+        assert_eq!(cost(&short_usage, &price)?, dec("0.258")?);
 
         // Exactly AT threshold (272_000) stays at 1.0x:
         // plain = 272K * 2.0 = 544_000; output = 10K * 10.0 = 100_000 -> $0.644
         let boundary_usage = TokenUsage::new(272_000, 10_000, 282_000);
-        assert_eq!(cost(&boundary_usage, &price), dec("0.644")?);
+        assert_eq!(cost(&boundary_usage, &price)?, dec("0.644")?);
 
         // Above threshold (300_000 > 272_000): 2.0x on ALL input components + 1.5x on output:
         // plain = 100K * 2.0 = 200_000
@@ -479,7 +526,7 @@ mod tests {
             .with_cache(Some(100_000), Some(100_000))
             .with_cache_write_1h(Some(50_000))
             .with_reasoning(Some(3_000));
-        assert_eq!(cost(&long_usage, &price), dec("1.24")?);
+        assert_eq!(cost(&long_usage, &price)?, dec("1.24")?);
 
         // When cache_write_* rates are omitted, cache writes fall back to input_per_million_usd.
         let legacy_price = HttpPricing {
@@ -495,7 +542,84 @@ mod tests {
         // cached = 20K * 0.3 = 6_000
         // output = 10K * 15.0 = 150_000
         // total = 396_000 / 1_000_000 = $0.396
-        assert_eq!(cost(&fallback_usage, &legacy_price), dec("0.396")?);
+        assert_eq!(cost(&fallback_usage, &legacy_price)?, dec("0.396")?);
+
+        // Oversized rates and multipliers are rejected by valid_price, and Decimal overflow returns Err.
+        let overflow_price = HttpPricing {
+            input_per_million_usd: Decimal::MAX,
+            ..HttpPricing::default()
+        };
+        let huge_usage = TokenUsage::new(100, 10, 110);
+        assert!(cost(&huge_usage, &overflow_price).is_err());
+
+        let job = agenthub_core::models::JobContext {
+            tenant_id: agenthub_core::TenantId::new_v4(),
+            job_id: agenthub_core::JobId::new_v4(),
+            caller_project: "test".into(),
+            execution_mode: agenthub_core::models::ExecutionMode::Sync,
+            preset_slug: None,
+            preset_version: None,
+            snapshot_dir: std::path::PathBuf::from("/tmp/snapshot"),
+            snapshot_sha256: "abc".into(),
+            schema_path: None,
+            schema_sha256: None,
+            out_dir: std::path::PathBuf::from("/tmp/out"),
+            scratch_dir: None,
+            sandbox_policy: agenthub_core::models::SandboxPolicy::DocRead,
+            routing_policy: agenthub_core::models::RoutingPolicy {
+                requested_account_id: None,
+                requested_effort: None,
+                failover_policy: agenthub_core::models::FailoverPolicy::PoolThenHttp,
+                require_native_schema: false,
+                allowed_providers: vec![],
+                explicit_model: None,
+                requires_local_tools: false,
+                requires_raw_pdf_vision: false,
+                allow_external_egress: true,
+                allow_paid_fallback: true,
+                max_cost_usd: Decimal::ONE,
+            },
+            request_body_sha256: None,
+            previous_job_id: None,
+            session_affinity: None,
+            deadline_at: Utc::now() + chrono::TimeDelta::minutes(5),
+            max_cost_usd: Decimal::ONE,
+            allow_external_egress: true,
+            idempotency_key: None,
+            allow_retry_on_unknown_outcome: false,
+            traceparent: None,
+            enable_smeta_validator: false,
+            max_repair_turns: 0,
+            methodology_config: None,
+        };
+        let mut pricing = HashMap::new();
+        pricing.insert(
+            "too_high_rate".into(),
+            HttpPricing {
+                input_per_million_usd: dec("1000000.000001")?,
+                ..HttpPricing::default()
+            },
+        );
+        pricing.insert(
+            "too_high_mult".into(),
+            HttpPricing {
+                input_per_million_usd: Decimal::ONE,
+                long_context_input_multiplier: Some(dec("100.000001")?),
+                ..HttpPricing::default()
+            },
+        );
+        pricing.insert(
+            "valid_max".into(),
+            HttpPricing {
+                input_per_million_usd: Decimal::from(1_000_000),
+                long_context_input_multiplier: Some(Decimal::from(100)),
+                ..HttpPricing::default()
+            },
+        );
+        let exec = SmetaRepairExecutor::new(Arc::new(job), None, pricing);
+        assert!(exec.valid_price("too_high_rate").is_none());
+        assert!(exec.valid_price("too_high_mult").is_none());
+        assert!(exec.valid_price("valid_max").is_some());
         Ok(())
     }
 }

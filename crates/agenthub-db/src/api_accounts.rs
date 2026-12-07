@@ -301,6 +301,10 @@ pub async fn dispatch(pool: &PgPool, p: &ApiDispatch<'_>) -> Result<i64, DbError
     let provider = lock_api_account(&mut tx, p.account.0)
         .await?
         .ok_or(DbError::ApiAccountUnavailable)?;
+    if routing.requires_raw_pdf_vision && !matches!(provider.as_str(), "agy" | "gemini" | "openai")
+    {
+        return Err(DbError::ApiAccountUnavailable);
+    }
     let (active, max, daily): (i32, i32, Option<Decimal>) = sqlx::query_as(
         "SELECT active_inflight,max_concurrency,daily_budget_usd
         FROM api_accounts WHERE account_id=$1 FOR UPDATE",
@@ -327,7 +331,7 @@ pub async fn dispatch(pool: &PgPool, p: &ApiDispatch<'_>) -> Result<i64, DbError
         WHERE e.account_id=$1 AND e.model_id=$2 AND e.availability IN ('ready','busy')
         AND (e.owner_tenant_id=$3 OR e.allowed_tenants ? ($3::uuid)::text OR e.shared)
         AND (($4::text IS NULL AND cardinality(e.allowed_efforts)=0) OR $4=ANY(e.allowed_efforts))
-        AND (NOT $5::boolean OR e.capabilities @> '{\"raw_pdf_vision\":true}'::jsonb)",
+        AND (NOT $5::boolean OR (e.provider IN ('agy','gemini','openai') AND e.capabilities @> '{\"raw_pdf_vision\":true}'::jsonb))",
     )
     .bind(p.account.0)
     .bind(&p.attempt.resolved_model)

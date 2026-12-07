@@ -30,9 +30,9 @@ CREATE TABLE agent_presets (
     system_prompt           TEXT NOT NULL,
     preferred_models        JSONB NOT NULL DEFAULT '{}'::jsonb,
     reasoning_effort        TEXT NOT NULL DEFAULT 'high'
-                            CHECK (reasoning_effort IN ('low', 'medium', 'high', 'xhigh', 'max')),
+                            CHECK (reasoning_effort IN ('none', 'low', 'medium', 'high', 'xhigh', 'max')),
     max_reasoning_effort    TEXT NOT NULL DEFAULT 'xhigh'
-                            CHECK (max_reasoning_effort IN ('low', 'medium', 'high', 'xhigh', 'max')),
+                            CHECK (max_reasoning_effort IN ('none', 'low', 'medium', 'high', 'xhigh', 'max')),
     sandbox_policy          TEXT NOT NULL DEFAULT 'doc_read'
                             CHECK (sandbox_policy IN ('doc_read', 'workspace_compute')),
     allowed_tools           JSONB NOT NULL DEFAULT '["view_file","grep_search"]'::jsonb,

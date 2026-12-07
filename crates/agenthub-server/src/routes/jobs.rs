@@ -35,10 +35,27 @@ pub struct Job {
     pub finished_at: Option<DateTime<Utc>>,
     pub artifact_purged_at: Option<DateTime<Utc>>,
     pub result_artifact_path: Option<String>,
+    pub retry_after_at: Option<DateTime<Utc>>,
     pub repair_turn: i32,
 }
 
 impl Job {
+    fn remaining_retry_after_secs(&self) -> u64 {
+        let Some(retry_at) = self.retry_after_at else {
+            return 1;
+        };
+        let remaining_ms = retry_at
+            .signed_duration_since(Utc::now())
+            .num_milliseconds();
+        if remaining_ms <= 0 {
+            1
+        } else {
+            u64::try_from(remaining_ms)
+                .unwrap_or(u64::MAX)
+                .div_ceil(1000)
+                .max(1)
+        }
+    }
     pub fn usage(&self) -> Value {
         json!({"input_tokens":self.total_input_tokens,"cached_read_tokens":self.total_cached_tokens,"output_tokens":self.total_output_tokens})
     }
@@ -71,13 +88,13 @@ impl Job {
                 StatusCode::TOO_MANY_REQUESTS,
                 "quota_exhausted",
                 "Quota exhausted",
-                Some(1),
+                Some(self.remaining_retry_after_secs()),
             ),
             Some("pool_busy") => (
                 StatusCode::SERVICE_UNAVAILABLE,
                 "pool_busy",
                 "Pool busy",
-                Some(1),
+                Some(self.remaining_retry_after_secs()),
             ),
             Some("no_eligible_route" | "node_unavailable" | "auth_required") => (
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -696,6 +713,8 @@ pub(super) async fn enqueue_dialogue_inputs(
         }
         if agenthub_core::eligibility::check_model_effort(t, model, effort).is_err()
             || (has_files && !t.capabilities.supports_attachments)
+            || (policy.requires_raw_pdf_vision
+                && !(t.provider.supports_raw_pdf_vision() && t.capabilities.raw_pdf_vision))
         {
             continue;
         }
@@ -781,7 +800,8 @@ fn api_target_allowed(
         || (allow_paid_fallback && failover_policy == FailoverPolicy::PoolThenHttp);
     paid && policy.allow_external_egress
         && !policy.requires_local_tools
-        && (!policy.requires_raw_pdf_vision || target.capabilities.raw_pdf_vision)
+        && (!policy.requires_raw_pdf_vision
+            || (target.provider.supports_raw_pdf_vision() && target.capabilities.raw_pdf_vision))
         && policy.max_cost_usd > rust_decimal::Decimal::ZERO
         && (!has_files || target.capabilities.normalized_files)
 }
@@ -1121,5 +1141,180 @@ mod tests {
             FailoverPolicy::PoolThenHttp,
             true
         ));
+
+        let mut compat_target = make_target(true);
+        compat_target.provider = ProviderKind::OpenAiCompatible;
+        let mut compat_policy = policy;
+        compat_policy.allowed_providers = vec![ProviderKind::OpenAiCompatible];
+        assert!(!api_target_allowed(
+            &compat_target,
+            &compat_policy,
+            true,
+            FailoverPolicy::PoolThenHttp,
+            true
+        ));
+    }
+
+    #[test]
+    fn job_failed_propagates_retry_after_header_and_clamps_to_at_least_one() -> TestResult {
+        let make_job = |error_code: &str, retry_after_at: Option<DateTime<Utc>>| Job {
+            id: Uuid::new_v4(),
+            request_sha256: "abc".into(),
+            status: "FAILED".into(),
+            node_id: "node".into(),
+            resolved_route: None,
+            resolved_model: None,
+            total_input_tokens: 0,
+            total_cached_tokens: 0,
+            total_output_tokens: 0,
+            total_cost_usd: rust_decimal::Decimal::ZERO,
+            error_code: Some(error_code.into()),
+            created_at: Utc::now(),
+            deadline_at: Utc::now() + chrono::TimeDelta::minutes(5),
+            finished_at: Some(Utc::now()),
+            artifact_purged_at: None,
+            result_artifact_path: None,
+            retry_after_at,
+            repair_turn: 0,
+        };
+
+        let resp_60 = make_job(
+            "quota_exhausted",
+            Some(Utc::now() + chrono::TimeDelta::seconds(60)),
+        )
+        .failed()
+        .into_response();
+        assert_eq!(resp_60.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            resp_60
+                .headers()
+                .get(header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("60")
+        );
+
+        let resp_past = make_job(
+            "quota_exhausted",
+            Some(Utc::now() - chrono::TimeDelta::seconds(10)),
+        )
+        .failed()
+        .into_response();
+        assert_eq!(
+            resp_past
+                .headers()
+                .get(header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("1")
+        );
+
+        let resp_none = make_job("quota_exhausted", None).failed().into_response();
+        assert_eq!(
+            resp_none
+                .headers()
+                .get(header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("1")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn reasoning_effort_none_is_accepted_by_schemas_and_distinguished_from_omitted() -> TestResult {
+        use agenthub_core::models::ReasoningEffort;
+        let validator = request_schema().map_err(|e| e.message)?;
+
+        let with_none = json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "target": {
+                "route_id": "openai",
+                "model": "gpt-5.4",
+                "reasoning_effort": "none"
+            }
+        });
+        assert!(validator.is_valid(&with_none));
+        let parsed_none: DialogueRequest = serde_json::from_value(with_none)?;
+        assert_eq!(
+            parsed_none.target.selector.model_effort().1,
+            Some(ReasoningEffort::None)
+        );
+
+        let omitted = json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "target": {
+                "route_id": "openai",
+                "model": "gpt-5.4"
+            }
+        });
+        assert!(validator.is_valid(&omitted));
+        let parsed_omitted: DialogueRequest = serde_json::from_value(omitted)?;
+        assert_eq!(parsed_omitted.target.selector.model_effort().1, None);
+
+        let manifest_schema: Value = serde_json::from_str(include_str!(
+            "../../../../config/schemas/request_manifest.v1.schema.json"
+        ))?;
+        let manifest_validator = jsonschema::options()
+            .should_validate_formats(true)
+            .build(&manifest_schema)?;
+        let manifest = json!({
+            "schema_version": "1.0",
+            "job_id": Uuid::new_v4(),
+            "tenant_id": Uuid::new_v4(),
+            "caller_project": "test",
+            "execution_mode": "sync",
+            "instructions": "hi",
+            "allowed_overrides": { "reasoning_effort": "none" },
+            "effective_routing_policy": {},
+            "effective_max_cost_usd": "1.00",
+            "allow_external_egress": true,
+            "allow_paid_fallback": false,
+            "allow_retry_on_unknown_outcome": false,
+            "deadline_at": Utc::now(),
+            "uploaded_files": []
+        });
+        assert!(manifest_validator.is_valid(&manifest));
+
+        let catalog_schema: Value = serde_json::from_str(include_str!(
+            "../../../../config/schemas/agenthub_catalog.v1.schema.json"
+        ))?;
+        let catalog_validator = jsonschema::options()
+            .should_validate_formats(true)
+            .build(&catalog_schema)?;
+        let catalog = json!({
+            "revision": 1,
+            "observed_at": Utc::now(),
+            "targets": [{
+                "account_id": Uuid::new_v4(),
+                "kind": "api",
+                "provider": "openai",
+                "label": "oa",
+                "model_id": "gpt-5.4",
+                "display_name": "GPT-5.4",
+                "allowed_efforts": ["none", "low", "medium", "high"],
+                "default_effort": "none",
+                "capabilities": {
+                    "schema_mode": "native_inline",
+                    "normalized_files": true,
+                    "supports_attachments": true
+                },
+                "pricing": {
+                    "currency": "USD",
+                    "input_per_million_usd": "2.00",
+                    "cached_input_per_million_usd": "0.20",
+                    "output_per_million_usd": "10.00",
+                    "cache_write_30m_per_million_usd": "2.50",
+                    "cache_write_12h_per_million_usd": "4.00",
+                    "long_context_threshold_tokens": 272000,
+                    "long_context_input_multiplier": "2.0",
+                    "long_context_output_multiplier": "1.5",
+                    "max_cost_usd": "5.000000"
+                },
+                "quota_group": "openai",
+                "billing_mode": "metered_api",
+                "availability": "ready",
+                "cooldown_until": null
+            }]
+        });
+        assert!(catalog_validator.is_valid(&catalog));
+        Ok(())
     }
 }

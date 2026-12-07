@@ -370,6 +370,7 @@ async fn s07_late_cli_publication_rolls_back_after_lock_wait() -> TestResult {
         result_artifact_path: Some("/forbidden"),
         error_code: None,
         error_message: None,
+        retry_after_secs: None,
     };
     let mut tx = h.db.db.begin().await?;
     sqlx::query("UPDATE account_leases SET expires_at=clock_timestamp()+interval '100 milliseconds' WHERE id=$1")
@@ -1533,6 +1534,7 @@ async fn s17_durable_accepted_job_replays_across_restart_and_preset_versions() -
         result_artifact_path: None,
         error_code: None,
         error_message: None,
+        retry_after_secs: None,
     };
     let fence = lease::LeaseFence {
         lease_id: lease_id.into(),

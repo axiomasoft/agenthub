@@ -46,12 +46,12 @@
           "display_name": { "type": "string", "minLength": 1, "maxLength": 128 },
           "allowed_efforts": {
             "type": "array",
-            "items": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max"] },
+            "items": { "type": "string", "enum": ["none", "low", "medium", "high", "xhigh", "max"] },
             "uniqueItems": true
           },
           "default_effort": {
             "type": ["string", "null"],
-            "enum": ["low", "medium", "high", "xhigh", "max", null]
+            "enum": ["none", "low", "medium", "high", "xhigh", "max", null]
           },
           "capabilities": {
             "type": "object",
@@ -74,6 +74,11 @@
               "input_per_million_usd": { "type": "string", "pattern": "^[0-9]+(\\.[0-9]{1,6})?$" },
               "cached_input_per_million_usd": { "type": "string", "pattern": "^[0-9]+(\\.[0-9]{1,6})?$" },
               "output_per_million_usd": { "type": "string", "pattern": "^[0-9]+(\\.[0-9]{1,6})?$" },
+              "cache_write_30m_per_million_usd": { "type": ["string", "null"], "pattern": "^[0-9]+(\\.[0-9]{1,6})?$" },
+              "cache_write_12h_per_million_usd": { "type": ["string", "null"], "pattern": "^[0-9]+(\\.[0-9]{1,6})?$" },
+              "long_context_threshold_tokens": { "type": ["integer", "null"], "minimum": 1 },
+              "long_context_input_multiplier": { "type": ["string", "null"], "pattern": "^[0-9]+(\\.[0-9]{1,6})?$" },
+              "long_context_output_multiplier": { "type": ["string", "null"], "pattern": "^[0-9]+(\\.[0-9]{1,6})?$" },
               "max_cost_usd": { "type": "string", "pattern": "^[0-9]+(\\.[0-9]{1,8})?$" }
             }
           },

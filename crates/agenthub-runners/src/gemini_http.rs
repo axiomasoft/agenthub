@@ -9,15 +9,39 @@ pub(crate) fn request(
     req: &ChatRequest,
     model: &str,
     effort: Option<ReasoningEffort>,
+    raw_pdfs: &[crate::http_context::RawPdfAttachment],
 ) -> Result<Value, RunnerError> {
     let mut system = Vec::new();
     let mut contents = Vec::new();
-    for message in &req.messages {
-        let part = json!({"text":message.content});
+    let last_user_idx = req
+        .messages
+        .iter()
+        .rposition(|message| message.role == MessageRole::User);
+    let pdf_parts = || -> Vec<Value> {
+        raw_pdfs
+            .iter()
+            .map(|pdf| {
+                json!({
+                    "inlineData": {
+                        "mimeType": "application/pdf",
+                        "data": crate::api_http::encode_base64(&pdf.bytes),
+                    }
+                })
+            })
+            .collect()
+    };
+    for (idx, message) in req.messages.iter().enumerate() {
+        let mut parts = Vec::new();
+        if !message.content.is_empty() || raw_pdfs.is_empty() || Some(idx) != last_user_idx {
+            parts.push(json!({"text": message.content}));
+        }
+        if Some(idx) == last_user_idx && !raw_pdfs.is_empty() {
+            parts.extend(pdf_parts());
+        }
         match message.role {
-            MessageRole::System => system.push(part),
-            MessageRole::User => contents.push(json!({"role":"user","parts":[part]})),
-            MessageRole::Assistant => contents.push(json!({"role":"model","parts":[part]})),
+            MessageRole::System => system.push(json!({"text": message.content})),
+            MessageRole::User => contents.push(json!({"role":"user","parts":parts})),
+            MessageRole::Assistant => contents.push(json!({"role":"model","parts":parts})),
             MessageRole::Tool => {
                 return Err(RunnerError::invalid_request(
                     "Gemini HTTP requires text messages",
@@ -25,9 +49,15 @@ pub(crate) fn request(
             }
         }
     }
+    if last_user_idx.is_none() && !raw_pdfs.is_empty() {
+        contents.push(json!({"role": "user", "parts": pdf_parts()}));
+    }
     let normalized_model = model.strip_prefix("models/").unwrap_or(model);
     let is_gemini_4 = normalized_model.starts_with("gemini-4-");
     let mut config = json!({"maxOutputTokens":req.max_tokens});
+    if !raw_pdfs.is_empty() {
+        config["mediaResolution"] = json!("MEDIA_RESOLUTION_HIGH");
+    }
     if !is_gemini_4 {
         if let Some(value) = req.temperature {
             config["temperature"] = json!(value);
@@ -161,7 +191,7 @@ mod tests {
             name: "agelto_estimates_v1".into(),
             schema: schema.clone(),
         });
-        let config = request(&req, "gemini-4-fixture", Some(ReasoningEffort::Medium))?;
+        let config = request(&req, "gemini-4-fixture", Some(ReasoningEffort::Medium), &[])?;
         assert_eq!(config["generationConfig"]["responseJsonSchema"], schema);
         assert!(config["generationConfig"].get("responseSchema").is_none());
         assert_eq!(
@@ -174,7 +204,7 @@ mod tests {
         );
         assert_eq!(config["generationConfig"]["maxOutputTokens"], 500);
         assert_eq!(config["systemInstruction"]["parts"][0]["text"], "system");
-        let budget = request(&req, "gemini-2.5-pro", Some(ReasoningEffort::Low))?;
+        let budget = request(&req, "gemini-2.5-pro", Some(ReasoningEffort::Low), &[])?;
         assert_eq!(
             budget["generationConfig"]["thinkingConfig"],
             json!({"thinkingBudget":512})
@@ -226,16 +256,26 @@ mod tests {
         req.temperature = Some(0.4);
         req.top_p = Some(0.9);
 
-        let g4 = request(&req, "gemini-4-hydrogen", Some(ReasoningEffort::Medium))?;
+        let g4 = request(
+            &req,
+            "gemini-4-hydrogen",
+            Some(ReasoningEffort::Medium),
+            &[],
+        )?;
         assert!(g4["generationConfig"].get("temperature").is_none());
         assert!(g4["generationConfig"].get("topP").is_none());
         assert_eq!(g4["generationConfig"]["maxOutputTokens"], 1024);
 
-        let g4_prefixed = request(&req, "models/gemini-4-neon", Some(ReasoningEffort::High))?;
+        let g4_prefixed = request(
+            &req,
+            "models/gemini-4-neon",
+            Some(ReasoningEffort::High),
+            &[],
+        )?;
         assert!(g4_prefixed["generationConfig"].get("temperature").is_none());
         assert!(g4_prefixed["generationConfig"].get("topP").is_none());
 
-        let g25 = request(&req, "gemini-2.5-pro", Some(ReasoningEffort::Low))?;
+        let g25 = request(&req, "gemini-2.5-pro", Some(ReasoningEffort::Low), &[])?;
         assert!(g25["generationConfig"].get("temperature").is_some());
         assert!(g25["generationConfig"].get("topP").is_some());
         Ok(())

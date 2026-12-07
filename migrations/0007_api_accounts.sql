@@ -49,7 +49,8 @@ CREATE TABLE api_accounts (
 ALTER TABLE execution_jobs
     DROP CONSTRAINT IF EXISTS execution_jobs_requested_account_id_fkey,
     ADD CONSTRAINT execution_jobs_requested_account_id_fkey
-        FOREIGN KEY (requested_account_id) REFERENCES accounts(id) ON DELETE RESTRICT;
+        FOREIGN KEY (requested_account_id) REFERENCES accounts(id) ON DELETE RESTRICT,
+    ADD COLUMN retry_after_at TIMESTAMPTZ NULL;
 
 ALTER TABLE execution_jobs
     DROP CONSTRAINT execution_jobs_pinned_account_id_fkey,
@@ -114,13 +115,18 @@ SELECT a.id AS account_id, a.owner_tenant_id, a.allowed_tenants, a.allow_shared_
        left(a.label,128) AS label, a.provider, m.model_id, m.display_name, m.sort_order,
        e.efforts AS allowed_efforts,
        CASE WHEN m.default_effort = ANY(e.efforts) THEN m.default_effort ELSE e.efforts[1] END AS default_effort,
-       m.capabilities, jsonb_build_object(
+       m.capabilities, jsonb_strip_nulls(jsonb_build_object(
            'currency', coalesce(m.pricing->>'currency','USD'),
            'input_per_million_usd', m.pricing->>'input_per_million_usd',
            'cached_input_per_million_usd', m.pricing->>'cached_input_per_million_usd',
            'output_per_million_usd', m.pricing->>'output_per_million_usd',
+           'cache_write_30m_per_million_usd', m.pricing->'cache_write_30m_per_million_usd',
+           'cache_write_12h_per_million_usd', m.pricing->'cache_write_12h_per_million_usd',
+           'long_context_threshold_tokens', m.pricing->'long_context_threshold_tokens',
+           'long_context_input_multiplier', m.pricing->'long_context_input_multiplier',
+           'long_context_output_multiplier', m.pricing->'long_context_output_multiplier',
            'max_cost_usd', h.max_cost_usd_per_job::text
-       ) AS pricing,
+       )) AS pricing,
        m.quota_group, a.cooldown_until,
        CASE WHEN a.status IN ('AUTH_EXPIRED','PENDING_AUTH') THEN 'auth_expired'
             WHEN a.status='DISABLED' THEN 'disabled'

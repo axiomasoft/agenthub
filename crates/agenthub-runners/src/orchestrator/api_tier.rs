@@ -49,7 +49,9 @@ pub(crate) fn filter_targets(
     }
     targets.retain(|target| {
         target.kind == "api"
-            && (!p.requires_raw_pdf_vision || target.capabilities.raw_pdf_vision)
+            && (!p.requires_raw_pdf_vision
+                || (target.provider.supports_raw_pdf_vision()
+                    && target.capabilities.raw_pdf_vision))
             && (!has_attachments
                 || (target.capabilities.supports_attachments
                     && target.capabilities.normalized_files))
@@ -93,7 +95,10 @@ pub(crate) fn evaluate_settlement(
     let Some(usage) = usage.filter(|_| priced_model) else {
         return SettlementDecision::UnknownOutcome;
     };
-    let actual_cost = cost(usage, price).round_dp_with_strategy(6, RoundingStrategy::AwayFromZero);
+    let Ok(actual_cost) = cost(usage, price) else {
+        return SettlementDecision::UnknownOutcome;
+    };
+    let actual_cost = actual_cost.round_dp_with_strategy(6, RoundingStrategy::AwayFromZero);
     SettlementDecision::Confirmed {
         cost_usd: actual_cost,
         exceeded_upper_bound: actual_cost > upper_bound,
@@ -136,7 +141,7 @@ impl ApiTier {
         request: &ChatRequest,
     ) -> Result<ChatResponse, RunnerError> {
         let context_window = target_context_window(target);
-        let mut request = self.context.build_for_api(
+        let (mut request, raw_pdfs) = self.context.build_for_api_with_pdfs(
             &self.repair.job,
             request,
             &target.model_id,
@@ -146,7 +151,9 @@ impl ApiTier {
         let model = target.model_id.as_str();
         for turn in 0..=self.repair.job.max_repair_turns {
             self.repair.check_request(&request)?;
-            let authorized = self.authorize(account, model, turn, &request).await;
+            let authorized = self
+                .authorize(account, model, turn, &request, &raw_pdfs)
+                .await;
             let (target, price, prepared) = authorized.map_err(|error| {
                 if turn == 0 {
                     error
@@ -180,122 +187,24 @@ impl ApiTier {
                 cost_confirmed: false,
                 succeeded: false,
                 duration_ms: start.elapsed().as_millis() as u64,
+                retry_after_secs: None,
             };
-            let unknown = || {
-                self.repair.abort.record(DomainError::UnknownOutcome(
-                    "API generation charge is unconfirmed".into(),
-                ))
+            let reported_model = match &outcome {
+                CallOutcome::Response(response) => Some(response.model.clone()),
+                _ => None,
             };
-            let (result, status, next) = match outcome {
-                CallOutcome::Rejected(error) => {
-                    record.cost_confirmed = true;
-                    let status = match error.kind {
-                        ErrorKind::RateLimit => AttemptResult::RateLimited,
-                        ErrorKind::AuthFailure => AttemptResult::AuthExpired,
-                        _ => AttemptResult::Rejected,
-                    };
-                    let next = if turn == 0
-                        && self
-                            .repair
-                            .job
-                            .routing_policy
-                            .requested_account_id
-                            .is_none()
-                        && matches!(
-                            status,
-                            AttemptResult::RateLimited | AttemptResult::AuthExpired
-                        ) {
-                        Next::Route
-                    } else {
-                        Next::Terminal
-                    };
-                    let error = if turn == 0 {
-                        error
-                    } else {
-                        self.repair
-                            .abort
-                            .record(DomainError::RepairRouteFault(error.message))
-                    };
-                    (Err(error), status, next)
-                }
-                CallOutcome::TransientRateLimit {
-                    error,
-                    retry_after_secs,
-                } => {
-                    tracing::warn!(
-                        job_id = %self.repair.job.job_id,
-                        account_id = %target.account_id,
-                        model = %target.model_id,
-                        retry_after_secs,
-                        "api_transient_rate_limit"
-                    );
-                    record.cost_confirmed = true;
-                    let status = AttemptResult::RateLimited;
-                    let next = if turn == 0
-                        && self
-                            .repair
-                            .job
-                            .routing_policy
-                            .requested_account_id
-                            .is_none()
-                    {
-                        Next::Route
-                    } else {
-                        Next::Terminal
-                    };
-                    let error = if turn == 0 {
-                        error
-                    } else {
-                        self.repair
-                            .abort
-                            .record(DomainError::RepairRouteFault(error.message))
-                    };
-                    (Err(error), status, next)
-                }
-                CallOutcome::Unknown => (
-                    Err(unknown()),
-                    AttemptResult::UnknownOutcome,
-                    Next::Terminal,
-                ),
-                CallOutcome::Response(response) => {
-                    record.usage = response.usage.clone();
-                    self.database
-                        .report_model(Some(response.model.clone()))
-                        .await;
-                    match evaluate_settlement(
-                        &target,
-                        &response.model,
-                        record.usage.as_ref(),
-                        &price,
-                        prepared.upper_bound,
-                    ) {
-                        SettlementDecision::UnknownOutcome => (
-                            Err(unknown()),
-                            AttemptResult::UnknownOutcome,
-                            Next::Terminal,
-                        ),
-                        SettlementDecision::Confirmed {
-                            cost_usd,
-                            exceeded_upper_bound,
-                        } => {
-                            record.cost_usd = cost_usd;
-                            if exceeded_upper_bound {
-                                tracing::warn!(
-                                    job_id = %self.repair.job.job_id,
-                                    account_id = %target.account_id,
-                                    model = %target.model_id,
-                                    reported_model = %response.model,
-                                    actual_cost_usd = %record.cost_usd,
-                                    upper_bound_usd = %prepared.upper_bound,
-                                    "api_cost_exceeded_upper_bound"
-                                );
-                            }
-                            record.cost_confirmed = true;
-                            self.validate(response, &mut request, turn)
-                        }
-                    }
-                }
-            };
+            if let Some(reported) = reported_model {
+                self.database.report_model(Some(reported)).await;
+            }
+            let (result, status, next) = self.handle_outcome(
+                outcome,
+                &target,
+                &price,
+                prepared.upper_bound,
+                &mut request,
+                turn,
+                &mut record,
+            );
             record.succeeded = result.is_ok() && matches!(status, AttemptResult::Completed);
             self.repair.ledger.push(record.clone());
             self.database
@@ -317,12 +226,153 @@ impl ApiTier {
             .record(DomainError::Internal("invalid API repair limit".into())))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn handle_outcome(
+        &self,
+        outcome: CallOutcome,
+        target: &CatalogTarget,
+        price: &HttpPricing,
+        upper_bound: Decimal,
+        request: &mut ChatRequest,
+        turn: u8,
+        record: &mut PhysicalCallRecord,
+    ) -> (Result<ChatResponse, RunnerError>, AttemptResult, Next) {
+        let unknown = || {
+            self.repair.abort.record(DomainError::UnknownOutcome(
+                "API generation charge is unconfirmed".into(),
+            ))
+        };
+        match outcome {
+            CallOutcome::Rejected(error) => {
+                record.cost_confirmed = true;
+                let status = match error.kind {
+                    ErrorKind::RateLimit => AttemptResult::RateLimited,
+                    ErrorKind::AuthFailure => AttemptResult::AuthExpired,
+                    _ => AttemptResult::Rejected,
+                };
+                let next = if turn == 0
+                    && self
+                        .repair
+                        .job
+                        .routing_policy
+                        .requested_account_id
+                        .is_none()
+                    && matches!(
+                        status,
+                        AttemptResult::RateLimited | AttemptResult::AuthExpired
+                    ) {
+                    Next::Route
+                } else {
+                    Next::Terminal
+                };
+                let error = if turn == 0 {
+                    error
+                } else {
+                    self.repair
+                        .abort
+                        .record(DomainError::RepairRouteFault(error.message))
+                };
+                (Err(error), status, next)
+            }
+            CallOutcome::PermanentQuotaExhausted(detail) => {
+                record.cost_confirmed = true;
+                record.cost_usd = Decimal::ZERO;
+                let domain_error = if turn == 0 {
+                    DomainError::QuotaExhausted {
+                        scope_id: detail,
+                        retry_after_secs: None,
+                    }
+                } else {
+                    DomainError::RepairRouteFault(detail)
+                };
+                let error = self.repair.abort.record(domain_error);
+                (Err(error), AttemptResult::RateLimited, Next::Terminal)
+            }
+            CallOutcome::TransientRateLimit {
+                error,
+                retry_after_secs,
+            } => {
+                tracing::warn!(
+                    job_id = %self.repair.job.job_id,
+                    account_id = %target.account_id,
+                    model = %target.model_id,
+                    retry_after_secs,
+                    "api_transient_rate_limit"
+                );
+                record.cost_confirmed = true;
+                record.retry_after_secs = retry_after_secs;
+                let status = AttemptResult::RateLimited;
+                let next = if turn == 0
+                    && self
+                        .repair
+                        .job
+                        .routing_policy
+                        .requested_account_id
+                        .is_none()
+                {
+                    Next::Route
+                } else {
+                    Next::Terminal
+                };
+                let error = if turn == 0 {
+                    error
+                } else {
+                    self.repair
+                        .abort
+                        .record(DomainError::RepairRouteFault(error.message))
+                };
+                (Err(error), status, next)
+            }
+            CallOutcome::Unknown => (
+                Err(unknown()),
+                AttemptResult::UnknownOutcome,
+                Next::Terminal,
+            ),
+            CallOutcome::Response(response) => {
+                record.usage = response.usage.clone();
+                match evaluate_settlement(
+                    target,
+                    &response.model,
+                    record.usage.as_ref(),
+                    price,
+                    upper_bound,
+                ) {
+                    SettlementDecision::UnknownOutcome => (
+                        Err(unknown()),
+                        AttemptResult::UnknownOutcome,
+                        Next::Terminal,
+                    ),
+                    SettlementDecision::Confirmed {
+                        cost_usd,
+                        exceeded_upper_bound,
+                    } => {
+                        record.cost_usd = cost_usd;
+                        if exceeded_upper_bound {
+                            tracing::warn!(
+                                job_id = %self.repair.job.job_id,
+                                account_id = %target.account_id,
+                                model = %target.model_id,
+                                reported_model = %response.model,
+                                actual_cost_usd = %record.cost_usd,
+                                upper_bound_usd = %upper_bound,
+                                "api_cost_exceeded_upper_bound"
+                            );
+                        }
+                        record.cost_confirmed = true;
+                        self.validate(response, request, turn)
+                    }
+                }
+            }
+        }
+    }
+
     async fn authorize(
         &self,
         account: AccountId,
         model: &str,
         turn: u8,
         request: &ChatRequest,
+        raw_pdfs: &[crate::http_context::RawPdfAttachment],
     ) -> Result<(CatalogTarget, HttpPricing, api_http::ApiHttp), RunnerError> {
         loop {
             self.repair.check()?;
@@ -400,6 +450,7 @@ impl ApiTier {
                 request.clone(),
                 wire_effort,
                 policy.require_native_schema,
+                raw_pdfs,
             )?;
             match self
                 .database
@@ -483,6 +534,36 @@ impl ApiTier {
             Next::ApiRepair,
         )
     }
+    async fn complete_over_targets<F, Fut>(
+        &self,
+        targets: Vec<CatalogTarget>,
+        mut run: F,
+    ) -> Result<ChatResponse, RunnerError>
+    where
+        F: FnMut(CatalogTarget) -> Fut,
+        Fut: std::future::Future<Output = Result<ChatResponse, RunnerError>>,
+    {
+        let mut error = RunnerError::model_unavailable("No eligible API account");
+        for target in targets {
+            let next = run(target).await;
+            match next {
+                Err(err)
+                    if err.kind.is_provider_fault()
+                        && self.repair.abort.check().is_ok()
+                        && self
+                            .repair
+                            .job
+                            .routing_policy
+                            .requested_account_id
+                            .is_none() =>
+                {
+                    error = err;
+                }
+                result => return result,
+            }
+        }
+        Err(error)
+    }
 }
 
 #[async_trait]
@@ -511,26 +592,11 @@ impl LlmProvider for ApiTier {
         Ok(!self.targets().await?.1.is_empty())
     }
     async fn complete(&self, request: &ChatRequest) -> Result<ChatResponse, RunnerError> {
-        let mut error = RunnerError::model_unavailable("No eligible API account");
-        for target in self.targets().await?.1 {
-            let next = self.run_account(&target, request).await;
-            match next {
-                Err(err)
-                    if err.kind.is_provider_fault()
-                        && self.repair.abort.check().is_ok()
-                        && self
-                            .repair
-                            .job
-                            .routing_policy
-                            .requested_account_id
-                            .is_none() =>
-                {
-                    error = err;
-                }
-                result => return result,
-            }
-        }
-        Err(error)
+        let targets = self.targets().await?.1;
+        self.complete_over_targets(targets, |target| async move {
+            self.run_account(&target, request).await
+        })
+        .await
     }
     async fn complete_stream(&self, request: &ChatRequest) -> Result<ChatStream, RunnerError> {
         let response = self.complete(request).await?;
@@ -659,13 +725,194 @@ mod tests {
     }
 
     #[test]
-    fn filter_targets_allows_raw_pdf_vision_only_when_capability_is_true() {
+    fn filter_targets_allows_raw_pdf_vision_only_when_capability_and_provider_allow() {
         let vision_ok = make_target(ProviderKind::Gemini, "gemini-4-hydrogen", true, None);
         let vision_no = make_target(ProviderKind::OpenAi, "gpt-4.1-mini", false, None);
-        let job = make_job(true);
-        let filtered = filter_targets(&job, true, None, vec![vision_ok.clone(), vision_no]);
+        let compat_forced = make_target(ProviderKind::OpenAiCompatible, "qwen2.5", true, None);
+        let mut job = make_job(true);
+        job.routing_policy.allowed_providers = vec![
+            ProviderKind::OpenAi,
+            ProviderKind::Gemini,
+            ProviderKind::OpenAiCompatible,
+        ];
+        let filtered = filter_targets(
+            &job,
+            true,
+            None,
+            vec![vision_ok.clone(), vision_no, compat_forced],
+        );
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].account_id, vision_ok.account_id);
+    }
+
+    #[tokio::test]
+    async fn permanent_quota_exhausted_terminates_without_failing_over_to_second_target()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+        };
+
+        let mut file = tempfile::NamedTempFile::new()?;
+        std::io::Write::write_all(&mut file, b"test-secret-key\n")?;
+        let secret_ref = format!("file:{}", file.path().display());
+
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://localhost/nonexistent")?;
+        pool.close().await;
+        let price = HttpPricing {
+            input_per_million_usd: Decimal::new(2, 0),
+            cached_input_per_million_usd: Decimal::new(2, 1),
+            output_per_million_usd: Decimal::new(10, 0),
+            ..HttpPricing::default()
+        };
+
+        for (status_line, body) in [
+            (
+                "402 Payment Required",
+                r#"{"error":{"code":"credit_balance_exhausted","message":"No credit"}}"#,
+            ),
+            (
+                "429 Too Many Requests",
+                r#"{"error":{"code":"insufficient_quota","message":"Permanent quota exhausted"}}"#,
+            ),
+        ] {
+            let job = Arc::new(make_job(false));
+            let db = Arc::new(JobDatabase::new(
+                pool.clone(),
+                job.clone(),
+                "node".into(),
+                "owner".into(),
+                0,
+                1,
+                PathBuf::from("/tmp/results"),
+            ));
+            let repair = Arc::new(
+                SmetaRepairExecutor::new(job.clone(), None, Default::default())
+                    .with_database(db.clone())?,
+            );
+            let tier = ApiTier {
+                repair: repair.clone(),
+                database: db,
+                context: Arc::new(HttpFallbackContextBuilder {
+                    compiled_system_prompt: "system".into(),
+                }),
+                selector: None,
+                has_attachments: false,
+                max_reasoning_effort: ReasoningEffort::High,
+                client: api_http::client()?,
+            };
+
+            let l1 = TcpListener::bind("127.0.0.1:0").await?;
+            let a1 = l1.local_addr()?;
+            let resp1 = format!(
+                "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let s1 = tokio::spawn(async move {
+                if let Ok((mut sock, _)) = l1.accept().await {
+                    let mut buf = [0u8; 4096];
+                    let _ = sock.read(&mut buf).await;
+                    let _ = sock.write_all(resp1.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                }
+            });
+
+            let l2 = TcpListener::bind("127.0.0.1:0").await?;
+            let a2 = l2.local_addr()?;
+            let srv2_hits = Arc::new(AtomicUsize::new(0));
+            let hits_clone = srv2_hits.clone();
+            let s2 = tokio::spawn(async move {
+                if let Ok((mut sock, _)) = l2.accept().await {
+                    hits_clone.fetch_add(1, Ordering::SeqCst);
+                    let _ = sock.shutdown().await;
+                }
+            });
+
+            let t1 = make_target(ProviderKind::OpenAi, "gpt-6.2-sol", false, None);
+            let t2 = make_target(ProviderKind::OpenAi, "gpt-6.2-sol", false, None);
+            let origins = [format!("http://{a1}"), format!("http://{a2}")];
+            let mut idx = 0usize;
+
+            let outcome_result = tier
+                .complete_over_targets(vec![t1, t2], |target| {
+                    let origin = origins[idx].clone();
+                    idx += 1;
+                    let secret_ref = secret_ref.clone();
+                    let tier_ref = &tier;
+                    let price_ref = &price;
+                    async move {
+                        let conn = api_accounts::ApiConnection {
+                            origin,
+                            secret_ref,
+                            timeout_secs: 5,
+                        };
+                        let mut req = ChatRequest::new(vec![ChatMessage::user("audit")]);
+                        let prepared = api_http::prepare(
+                            &tier_ref.client,
+                            &conn,
+                            &target,
+                            price_ref,
+                            req.clone(),
+                            Some(ReasoningEffort::Low),
+                            false,
+                            &[],
+                        )?;
+                        let outcome = api_http::send(
+                            &tier_ref.client,
+                            prepared.request,
+                            &target,
+                            prepared.has_prompt,
+                        )
+                        .await;
+                        let mut record = PhysicalCallRecord {
+                            call_index: 0,
+                            route_name: "http_api",
+                            model: target.model_id.clone(),
+                            usage: None,
+                            metrics: None,
+                            cost_usd: Decimal::ZERO,
+                            cost_confirmed: false,
+                            succeeded: false,
+                            duration_ms: 0,
+                            retry_after_secs: None,
+                        };
+                        let (res, attempt_status, next) = tier_ref.handle_outcome(
+                            outcome,
+                            &target,
+                            price_ref,
+                            prepared.upper_bound,
+                            &mut req,
+                            0,
+                            &mut record,
+                        );
+                        assert!(record.cost_confirmed);
+                        assert_eq!(record.cost_usd, Decimal::ZERO);
+                        assert_eq!(attempt_status, AttemptResult::RateLimited);
+                        assert!(matches!(next, Next::Terminal));
+                        res
+                    }
+                })
+                .await;
+
+            assert!(outcome_result.is_err());
+            assert!(matches!(
+                repair.abort.take(),
+                Some(DomainError::QuotaExhausted {
+                    retry_after_secs: None,
+                    ..
+                })
+            ));
+            let _ = s1.await;
+            s2.abort();
+            assert_eq!(
+                srv2_hits.load(Ordering::SeqCst),
+                0,
+                "2nd target must receive ZERO requests on {status_line}"
+            );
+        }
+        Ok(())
     }
 
     #[test]

@@ -269,6 +269,7 @@ fn publication<'a>(
         result_artifact_path: Some("/result"),
         error_code: None,
         error_message: None,
+        retry_after_secs: None,
     }
 }
 async fn endpoints(db: &PgPool, tenant: TenantId) -> TestResult {

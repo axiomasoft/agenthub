@@ -33,7 +33,7 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "reasoning_effort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max"] },
+        "reasoning_effort": { "type": "string", "enum": ["none", "low", "medium", "high", "xhigh", "max"] },
         "routing_hint": { "type": "string", "maxLength": 64 }
       }
     },

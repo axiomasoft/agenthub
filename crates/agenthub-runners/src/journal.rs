@@ -318,6 +318,7 @@ impl JobDatabase {
                 _ => Some("provider_error"),
             },
             error_message: None,
+            retry_after_secs: rec.retry_after_secs,
         };
         let next_id = AttemptId::new_v4();
         let outcome = match next {
@@ -384,12 +385,20 @@ impl JobDatabase {
     ) -> Result<(), DomainError> {
         let mut state = self.state.lock().await;
         if state.between_routes {
+            let retry_after_secs = match error {
+                DomainError::QuotaExhausted {
+                    retry_after_secs, ..
+                } => *retry_after_secs,
+                DomainError::PoolBusy { retry_after_secs } => Some(*retry_after_secs),
+                _ => None,
+            };
             lease::finish_between_routes(
                 &self.pool,
                 self.job.job_id,
                 &self.owner,
                 state.generation,
                 error.error_code(),
+                retry_after_secs,
             )
             .await
             .map_err(db_error)?;
@@ -418,6 +427,7 @@ impl JobDatabase {
             cost_confirmed: false,
             succeeded: false,
             duration_ms: 0,
+            retry_after_secs: None,
         };
         let status = match (outcome, domain) {
             (_, Some(DomainError::UnknownOutcome(_))) => AttemptResult::UnknownOutcome,
@@ -431,11 +441,21 @@ impl JobDatabase {
                 _ => AttemptResult::Failed,
             },
         };
+        let mut record = ledger
+            .last()
+            .filter(|r| r.call_index == turn)
+            .cloned()
+            .unwrap_or(empty);
+        if record.retry_after_secs.is_none()
+            && let Some(DomainError::QuotaExhausted {
+                retry_after_secs: Some(secs),
+                ..
+            }) = domain
+        {
+            record.retry_after_secs = Some(*secs);
+        }
         self.finish(
-            ledger
-                .last()
-                .filter(|r| r.call_index == turn)
-                .unwrap_or(&empty),
+            &record,
             status,
             if retry { Next::Route } else { Next::Terminal },
             outcome.as_ref().ok(),
