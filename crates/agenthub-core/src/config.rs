@@ -471,6 +471,30 @@ impl HttpPricing {
             Decimal::ONE
         }
     }
+
+    pub fn has_valid_bounds(&self) -> bool {
+        let max_rate = Decimal::from(1_000_000);
+        let max_mult = Decimal::from(100);
+        [
+            self.input_per_million_usd,
+            self.cached_input_per_million_usd,
+            self.output_per_million_usd,
+        ]
+        .iter()
+        .all(|v| !v.is_sign_negative() && *v <= max_rate)
+            && self
+                .cache_write_30m_per_million_usd
+                .is_none_or(|v| !v.is_sign_negative() && v <= max_rate)
+            && self
+                .cache_write_12h_per_million_usd
+                .is_none_or(|v| !v.is_sign_negative() && v <= max_rate)
+            && self
+                .long_context_input_multiplier
+                .is_none_or(|v| v > Decimal::ZERO && v <= max_mult)
+            && self
+                .long_context_output_multiplier
+                .is_none_or(|v| v > Decimal::ZERO && v <= max_mult)
+    }
 }
 
 fn parse_catalog_rate(value: &str) -> Option<Decimal> {

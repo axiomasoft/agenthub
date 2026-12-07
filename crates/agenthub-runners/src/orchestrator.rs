@@ -35,36 +35,53 @@ struct StrictOpenAiCompatibleProvider {
     timeout: std::time::Duration,
 }
 
-#[async_trait]
-impl LlmProvider for StrictOpenAiCompatibleProvider {
-    fn name(&self) -> &'static str {
-        self.inner.name()
-    }
-    fn display_name(&self) -> &str {
-        self.inner.display_name()
-    }
-    fn capabilities(&self) -> LlmCapabilities {
-        self.inner.capabilities()
-    }
-    fn default_model(&self) -> &str {
-        self.inner.default_model()
-    }
-    fn available_models(&self) -> &[String] {
-        self.inner.available_models()
-    }
-    async fn health_check(&self) -> Result<bool, RunnerError> {
-        self.inner.health_check().await
-    }
-    async fn complete(&self, request: &ChatRequest) -> Result<ChatResponse, RunnerError> {
-        if !matches!(
-            request.response_format,
-            Some(ResponseFormat::JsonSchema { .. })
-        ) {
-            return self.inner.complete(request).await;
+#[derive(serde::Deserialize)]
+struct SseStreamFrame {
+    choices: Vec<SseStreamChoice>,
+}
+
+#[derive(serde::Deserialize)]
+struct SseStreamChoice {
+    #[serde(default)]
+    delta: SseStreamDelta,
+    finish_reason: Option<String>,
+}
+
+#[derive(Default, serde::Deserialize)]
+struct SseStreamDelta {
+    #[serde(default)]
+    content: Option<String>,
+}
+
+fn parse_openai_sse_frame(
+    provider: &'static str,
+    json: &str,
+) -> Option<Result<StreamChunk, RunnerError>> {
+    match serde_json::from_str::<SseStreamFrame>(json) {
+        Ok(frame) => {
+            let choice = frame.choices.into_iter().next()?;
+            Some(Ok(StreamChunk {
+                delta: choice.delta.content.unwrap_or_default(),
+                is_final: choice.finish_reason.is_some(),
+                finish_reason: choice.finish_reason,
+            }))
         }
+        Err(e) => Some(Err(RunnerError::external_service(
+            provider,
+            format!("SSE parse error: {e}"),
+        ))),
+    }
+}
+
+impl StrictOpenAiCompatibleProvider {
+    async fn send_http(
+        &self,
+        request: &ChatRequest,
+        stream: bool,
+    ) -> Result<reqwest::Response, RunnerError> {
         let model = request.model.as_deref().unwrap_or(&self.default_model);
         let body =
-            crate::api_http::encode_chat_completions_body(request, model, None, false, false);
+            crate::api_http::encode_chat_completions_body(request, model, None, stream, false);
         let url = format!("{}/chat/completions", self.base_url.trim_end_matches('/'));
         let mut req = self
             .client
@@ -75,10 +92,13 @@ impl LlmProvider for StrictOpenAiCompatibleProvider {
         if let Some(key) = &self.api_key {
             req = req.bearer_auth(key);
         }
-        let response = req
-            .send()
-            .await
-            .map_err(|e| RunnerError::external_service(self.name(), e.to_string()))?;
+        let response = req.send().await.map_err(|e| {
+            if e.is_timeout() {
+                RunnerError::timeout(format!("{}: {e}", self.name()))
+            } else {
+                RunnerError::external_service(self.name(), e.to_string())
+            }
+        })?;
         let status = response.status();
         if !status.is_success() {
             let retry_after = response
@@ -105,35 +125,70 @@ impl LlmProvider for StrictOpenAiCompatibleProvider {
                         crate::api_http::HttpErrorClass::TransientRateLimit {
                             retry_after_secs: None,
                             message,
-                        }
-                        | crate::api_http::HttpErrorClass::QuotaExhausted { message, .. } => {
-                            RunnerError::rate_limit(self.name(), message)
+                        } => RunnerError::rate_limit(self.name(), message),
+                        crate::api_http::HttpErrorClass::QuotaExhausted { code, message } => {
+                            let detail = match code {
+                                Some(code) => format!("quota_exhausted ({code}): {message}"),
+                                None => format!("quota_exhausted: {message}"),
+                            };
+                            RunnerError {
+                                kind: ErrorKind::Guardrail,
+                                message: detail,
+                            }
                         }
                         _ => RunnerError::rate_limit(self.name(), "HTTP fallback rate limited"),
                     }
                 }
                 400 | 422 => RunnerError::invalid_request("HTTP fallback rejected request"),
                 404 => RunnerError::model_unavailable(model),
+                408 | 504 => RunnerError::timeout(format!("{}: HTTP {status}", self.name())),
                 _ => RunnerError::external_service(self.name(), format!("HTTP {status}")),
             });
         }
-        let bytes = response
-            .bytes()
-            .await
-            .map_err(|e| RunnerError::external_service(self.name(), e.to_string()))?;
-        let value: serde_json::Value = serde_json::from_slice(&bytes)
-            .map_err(|e| RunnerError::external_service(self.name(), e.to_string()))?;
-        crate::api_http::openai_response(&value, crate::api_http::has_prompt(request)).ok_or_else(
-            || {
-                RunnerError::external_service(
-                    self.name(),
-                    "HTTP fallback returned invalid or unconfirmed response",
-                )
-            },
-        )
+        Ok(response)
+    }
+}
+
+#[async_trait]
+impl LlmProvider for StrictOpenAiCompatibleProvider {
+    fn name(&self) -> &'static str {
+        self.inner.name()
+    }
+    fn display_name(&self) -> &str {
+        self.inner.display_name()
+    }
+    fn capabilities(&self) -> LlmCapabilities {
+        self.inner.capabilities()
+    }
+    fn default_model(&self) -> &str {
+        self.inner.default_model()
+    }
+    fn available_models(&self) -> &[String] {
+        self.inner.available_models()
+    }
+    async fn health_check(&self) -> Result<bool, RunnerError> {
+        self.inner.health_check().await
+    }
+    async fn complete(&self, request: &ChatRequest) -> Result<ChatResponse, RunnerError> {
+        let response = self.send_http(request, false).await?;
+        let unknown = || RunnerError {
+            kind: ErrorKind::Guardrail,
+            message: "unknown_outcome: HTTP fallback returned invalid or unconfirmed response"
+                .into(),
+        };
+        let bytes = response.bytes().await.map_err(|_| unknown())?;
+        let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| unknown())?;
+        crate::api_http::openai_response(&value, crate::api_http::has_prompt(request))
+            .ok_or_else(unknown)
     }
     async fn complete_stream(&self, request: &ChatRequest) -> Result<ChatStream, RunnerError> {
-        self.inner.complete_stream(request).await
+        let response = self.send_http(request, true).await?;
+        let provider = self.name();
+        Ok(embacle::http_api::sse::create_sse_stream(
+            response.bytes_stream(),
+            move |json| parse_openai_sse_frame(provider, json),
+            provider,
+        ))
     }
 }
 
@@ -224,6 +279,25 @@ impl HttpRoute {
     }
 }
 
+fn translate_strict_error(repair: &SmetaRepairExecutor, err: RunnerError) -> (RunnerError, bool) {
+    if err.kind == ErrorKind::Guardrail {
+        if err.message.starts_with("quota_exhausted") {
+            let aborted = repair.abort.record(DomainError::QuotaExhausted {
+                scope_id: err.message,
+                retry_after_secs: None,
+            });
+            return (aborted, true);
+        }
+        if let Some(detail) = err.message.strip_prefix("unknown_outcome: ") {
+            let aborted = repair
+                .abort
+                .record(DomainError::UnknownOutcome(detail.to_owned()));
+            return (aborted, false);
+        }
+    }
+    (err, false)
+}
+
 /// embacle's HTTP transport reports "local" for custom names. The inner metering
 /// layer needs the same route identity as the outer cooldown layer.
 struct HttpPhysicalProvider {
@@ -254,11 +328,13 @@ impl LlmProvider for HttpPhysicalProvider {
         self.repair
             .with_deadline(self.route.provider.complete(req))
             .await
+            .map_err(|err| translate_strict_error(&self.repair, err).0)
     }
     async fn complete_stream(&self, req: &ChatRequest) -> Result<ChatStream, RunnerError> {
         self.repair
             .with_deadline(self.route.provider.complete_stream(req))
             .await
+            .map_err(|err| translate_strict_error(&self.repair, err).0)
     }
 }
 
@@ -380,8 +456,14 @@ impl LlmProvider for HttpFallbackTier {
                 start,
             })),
             Err(e) => {
+                let (e, cost_confirmed) = translate_strict_error(&self.repair, e);
+                let retry_after_secs = (e.kind == ErrorKind::RateLimit)
+                    .then(|| crate::api_http::parse_retry_after_hint(&e.message))
+                    .flatten();
                 let rec = PhysicalCallRecord {
                     duration_ms: start.elapsed().as_millis() as u64,
+                    cost_confirmed,
+                    retry_after_secs,
                     ..rec
                 };
                 self.repair.ledger.push(rec.clone());

@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 pub(crate) const MAX_RAW_PDF_BYTES: u64 = 50 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct RawPdfAttachment {
+pub struct RawPdfAttachment {
     pub filename: String,
     pub bytes: Vec<u8>,
 }
@@ -92,7 +92,7 @@ impl HttpFallbackContextBuilder {
             .map(|(req, _)| req)
     }
 
-    pub(crate) fn build_for_api_with_pdfs(
+    pub fn build_for_api_with_pdfs(
         &self,
         job: &JobContext,
         base: &ChatRequest,

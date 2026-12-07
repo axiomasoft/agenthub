@@ -155,7 +155,17 @@ pub(crate) fn client() -> Result<ApiClients, RunnerError> {
     })
 }
 
-pub(crate) fn estimate_input_tokens(req: &ChatRequest) -> u64 {
+pub(crate) fn estimate_pdf_tokens(raw_pdfs: &[crate::http_context::RawPdfAttachment]) -> u64 {
+    raw_pdfs.iter().fold(0u64, |acc, pdf| {
+        let bytes = pdf.bytes.len() as u64;
+        acc.saturating_add((bytes / 12).max(2048))
+    })
+}
+
+pub(crate) fn estimate_input_tokens(
+    req: &ChatRequest,
+    raw_pdfs: &[crate::http_context::RawPdfAttachment],
+) -> u64 {
     let text_chars = req
         .messages
         .iter()
@@ -170,16 +180,23 @@ pub(crate) fn estimate_input_tokens(req: &ChatRequest) -> u64 {
     (text_chars / 2)
         .saturating_add(schema_chars / 2)
         .saturating_add(2048)
+        .saturating_add(estimate_pdf_tokens(raw_pdfs))
 }
 
 pub(crate) fn estimate_upper_bound(
     req: &ChatRequest,
+    raw_pdfs: &[crate::http_context::RawPdfAttachment],
     price: &HttpPricing,
     max_output_tokens: u32,
     thinking_budget: u64,
 ) -> Result<Decimal, RunnerError> {
+    if !price.has_valid_bounds() {
+        return Err(RunnerError::invalid_request(
+            "HTTP pricing tariff out of bounds",
+        ));
+    }
     let overflow = || RunnerError::invalid_request("HTTP pricing estimate overflow");
-    let estimated_input = estimate_input_tokens(req);
+    let estimated_input = estimate_input_tokens(req, raw_pdfs);
     let input_mult = price.input_multiplier_for(estimated_input);
     let output_mult = price.output_multiplier_for(estimated_input);
     let base_input_rate = price
@@ -322,7 +339,7 @@ pub(crate) fn prepare(
         ProviderKind::Gemini => {
             super::gemini_http::request(&req, &target.model_id, effort, raw_pdfs)?
         }
-        ProviderKind::OpenAi => openai_responses_request(&req, target, effort, raw_pdfs),
+        ProviderKind::OpenAi => openai_responses_request(&req, &target.model_id, effort, raw_pdfs),
         _ => openai_compatible_request(&req, target, effort),
     };
     let bytes = serde_json::to_vec(&body)
@@ -332,7 +349,7 @@ pub(crate) fn prepare(
         .pointer("/generationConfig/thinkingConfig/thinkingBudget")
         .and_then(Value::as_u64)
         .unwrap_or(0);
-    let upper_bound = estimate_upper_bound(&req, price, cap, thinking)?;
+    let upper_bound = estimate_upper_bound(&req, raw_pdfs, price, cap, thinking)?;
 
     let mut auth = if gemini {
         header::HeaderValue::from_str(secret.expose())
@@ -368,6 +385,27 @@ pub(crate) fn prepare(
     })
 }
 
+pub fn encode_native_attachment_payload(
+    provider: ProviderKind,
+    model: &str,
+    req: &ChatRequest,
+    effort: Option<ReasoningEffort>,
+    raw_pdfs: &[crate::http_context::RawPdfAttachment],
+) -> Result<Value, RunnerError> {
+    if !provider.supports_raw_pdf_vision() {
+        return Err(RunnerError::invalid_request(
+            "Provider does not support native raw PDF attachments",
+        ));
+    }
+    match provider {
+        ProviderKind::Gemini => super::gemini_http::request(req, model, effort, raw_pdfs),
+        ProviderKind::OpenAi => Ok(openai_responses_request(req, model, effort, raw_pdfs)),
+        _ => Err(RunnerError::invalid_request(
+            "Provider does not support native raw PDF attachments",
+        )),
+    }
+}
+
 fn openai_forbids_sampling_params(model_id: &str, effort: Option<ReasoningEffort>) -> bool {
     effort != Some(ReasoningEffort::None)
         || matches!(model_id, "gpt-6.1-sol" | "gpt-6.2-sol" | "gpt-6.2-astra")
@@ -378,7 +416,7 @@ fn openai_forbids_sampling_params(model_id: &str, effort: Option<ReasoningEffort
 
 fn openai_responses_request(
     req: &ChatRequest,
-    target: &CatalogTarget,
+    model_id: &str,
     effort: Option<ReasoningEffort>,
     raw_pdfs: &[crate::http_context::RawPdfAttachment],
 ) -> Value {
@@ -426,7 +464,7 @@ fn openai_responses_request(
         input.push(json!({"role": "user", "content": pdf_parts()}));
     }
     let mut body = json!({
-        "model": target.model_id,
+        "model": model_id,
         "input": input,
         "store": false,
         "prompt_cache_options": { "mode": "explicit" },
@@ -437,7 +475,7 @@ fn openai_responses_request(
     if let Some(effort) = effort {
         body["reasoning"] = json!({ "effort": effort.as_str() });
     }
-    if !openai_forbids_sampling_params(&target.model_id, effort) {
+    if !openai_forbids_sampling_params(model_id, effort) {
         if let Some(value) = req.temperature {
             body["temperature"] = json!(value);
         }
@@ -550,12 +588,33 @@ fn has_permanent_gemini_marker(text: &str) -> Option<&'static str> {
         Some("PerDay")
     } else if text.contains("FreeTier") {
         Some("FreeTier")
+    } else if text.contains("credit_balance_exhausted") {
+        Some("credit_balance_exhausted")
+    } else if text.contains("insufficient_quota") {
+        Some("insufficient_quota")
+    } else if text
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .any(|tok| tok.ends_with("_spend_limit_exceeded"))
+    {
+        Some("spend_limit_exceeded")
+    } else {
+        None
+    }
+}
+
+fn parse_quota_value_f64(value: &Value) -> Option<f64> {
+    if let Some(n) = value.as_f64() {
+        n.is_finite().then_some(n)
+    } else if let Some(s) = value.as_str() {
+        s.trim().parse::<f64>().ok().filter(|n| n.is_finite())
     } else {
         None
     }
 }
 
 fn extract_gemini_quota_exhausted(json: &Value) -> Option<String> {
+    let mut saw_violation = false;
+    let mut all_positive_rate_window = true;
     if let Some(details) = json.pointer("/error/details").and_then(Value::as_array) {
         for detail in details {
             let is_quota_failure = detail
@@ -569,30 +628,34 @@ fn extract_gemini_quota_exhausted(json: &Value) -> Option<String> {
                 continue;
             };
             for violation in violations {
-                if let Some(quota_id) = violation.get("quotaId").and_then(Value::as_str)
-                    && (quota_id.contains("PerDay")
-                        || quota_id.contains("limit:0")
-                        || quota_id.contains("FreeTier"))
+                saw_violation = true;
+                let quota_id = violation.get("quotaId").and_then(Value::as_str);
+                if let Some(id) = quota_id
+                    && let Some(marker) = has_permanent_gemini_marker(id)
                 {
-                    return Some(quota_id.to_owned());
+                    let _ = marker;
+                    return Some(id.to_owned());
                 }
-                let is_zero_quota_value = violation.get("quotaValue").is_some_and(|v| {
-                    v.as_str() == Some("0")
-                        || v.as_i64() == Some(0)
-                        || v.as_u64() == Some(0)
-                        || v.as_f64() == Some(0.0)
-                });
-                if is_zero_quota_value {
-                    let id = violation
-                        .get("quotaId")
-                        .and_then(Value::as_str)
-                        .unwrap_or("limit:0");
+                if violation
+                    .get("quotaValue")
+                    .is_some_and(|v| parse_quota_value_f64(v) == Some(0.0))
+                {
+                    let id = quota_id.unwrap_or("limit:0");
                     return Some(id.to_owned());
                 }
                 if let Some(desc) = violation.get("description").and_then(Value::as_str)
                     && let Some(marker) = has_permanent_gemini_marker(desc)
                 {
                     return Some(marker.to_owned());
+                }
+                let is_rate_window_id =
+                    quota_id.is_some_and(|id| id.contains("PerMinute") || id.contains("PerSecond"));
+                let value_ok = match violation.get("quotaValue") {
+                    Some(v) => parse_quota_value_f64(v).is_some_and(|n| n > 0.0),
+                    None => is_rate_window_id,
+                };
+                if !(is_rate_window_id && value_ok) {
+                    all_positive_rate_window = false;
                 }
             }
         }
@@ -601,6 +664,9 @@ fn extract_gemini_quota_exhausted(json: &Value) -> Option<String> {
     if let Some(message) = json.pointer("/error/message").and_then(Value::as_str) {
         if let Some(marker) = has_permanent_gemini_marker(message) {
             return Some(marker.to_owned());
+        }
+        if saw_violation && all_positive_rate_window && parse_gemini_retry_delay(json).is_some() {
+            return None;
         }
         if error_status == Some("RESOURCE_EXHAUSTED") {
             let lower = message.to_ascii_lowercase();
@@ -1387,22 +1453,25 @@ mod tests {
         assert!(payload.get("top_p").is_none());
 
         // Even with ReasoningEffort::None, gpt-6.2-sol/gpt-6.1-sol/gpt-6.2-astra omit temperature/top_p
-        let sol_none = openai_responses_request(&req, &target, Some(ReasoningEffort::None), &[]);
+        let sol_none =
+            openai_responses_request(&req, &target.model_id, Some(ReasoningEffort::None), &[]);
         assert!(sol_none.get("temperature").is_none());
         assert!(sol_none.get("top_p").is_none());
         assert_eq!(sol_none["reasoning"], json!({"effort": "none"}));
 
         // Non-forbidden model allows temperature/top_p ONLY when effort == Some(ReasoningEffort::None)
         let general = fixture_target(ProviderKind::OpenAi, "gpt-5.4", Some(16_384));
-        let gen_none = openai_responses_request(&req, &general, Some(ReasoningEffort::None), &[]);
+        let gen_none =
+            openai_responses_request(&req, &general.model_id, Some(ReasoningEffort::None), &[]);
         assert!(gen_none.get("temperature").is_some());
         assert!(gen_none.get("top_p").is_some());
         assert_eq!(gen_none["reasoning"], json!({"effort": "none"}));
-        let gen_unset = openai_responses_request(&req, &general, None, &[]);
+        let gen_unset = openai_responses_request(&req, &general.model_id, None, &[]);
         assert!(gen_unset.get("temperature").is_none());
         assert!(gen_unset.get("top_p").is_none());
         assert!(gen_unset.get("reasoning").is_none());
-        let gen_low = openai_responses_request(&req, &general, Some(ReasoningEffort::Low), &[]);
+        let gen_low =
+            openai_responses_request(&req, &general.model_id, Some(ReasoningEffort::Low), &[]);
         assert!(gen_low.get("temperature").is_none());
         assert!(gen_low.get("top_p").is_none());
         Ok(())
@@ -1878,6 +1947,74 @@ mod tests {
                 message: "Too many requests".into(),
             }
         );
+
+        // HTTP 429 Gemini RESOURCE_EXHAUSTED + generic "You exceeded your current quota"
+        // with ONLY positive PerMinute quotaValue + RetryInfo -> TransientRateLimit
+        let gemini_rpm_generic_msg = json!({
+            "error": {
+                "code": 429,
+                "message": "You exceeded your current quota, please check your plan and billing details.",
+                "status": "RESOURCE_EXHAUSTED",
+                "details": [
+                    {
+                        "@type": "type.googleapis.com/google.rpc.QuotaFailure",
+                        "violations": [{
+                            "quotaId": "GenerateRequestsPerMinutePerProjectPerModel",
+                            "quotaValue": "15"
+                        }]
+                    },
+                    {
+                        "@type": "type.googleapis.com/google.rpc.RetryInfo",
+                        "retryDelay": "12s"
+                    }
+                ]
+            }
+        })
+        .to_string();
+        assert_eq!(
+            classify_http_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                None,
+                gemini_rpm_generic_msg.as_bytes()
+            ),
+            HttpErrorClass::TransientRateLimit {
+                retry_after_secs: Some(12),
+                message:
+                    "You exceeded your current quota, please check your plan and billing details."
+                        .into(),
+            }
+        );
+
+        // Explicit permanent markers in message or violations still take precedence as QuotaExhausted
+        let gemini_mixed_per_day = json!({
+            "error": {
+                "code": 429,
+                "message": "You exceeded your current quota.",
+                "status": "RESOURCE_EXHAUSTED",
+                "details": [
+                    {
+                        "@type": "type.googleapis.com/google.rpc.QuotaFailure",
+                        "violations": [
+                            {"quotaId": "GenerateRequestsPerMinutePerProjectPerModel", "quotaValue": "15"},
+                            {"quotaId": "GenerateRequestsPerDayPerProjectPerModel", "quotaValue": "250"}
+                        ]
+                    },
+                    {
+                        "@type": "type.googleapis.com/google.rpc.RetryInfo",
+                        "retryDelay": "12s"
+                    }
+                ]
+            }
+        })
+        .to_string();
+        assert!(matches!(
+            classify_http_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                None,
+                gemini_mixed_per_day.as_bytes()
+            ),
+            HttpErrorClass::QuotaExhausted { .. }
+        ));
         Ok(())
     }
 
@@ -2002,7 +2139,7 @@ mod tests {
         let cyrillic = "Я".repeat(20_000);
         assert_eq!(cyrillic.len(), 40_000);
         let req = ChatRequest::new(vec![ChatMessage::user(cyrillic)]);
-        assert_eq!(estimate_input_tokens(&req), 12_048);
+        assert_eq!(estimate_input_tokens(&req, &[]), 12_048);
 
         let price = HttpPricing {
             input_per_million_usd: Decimal::from_str("2.00")?,
@@ -2018,7 +2155,7 @@ mod tests {
         // Below threshold: worst-case input rate = max(2.0, 0.2, 2.5, 4.0) = 4.0
         // (12_048 * 4 + 32_768 * 10) / 1_000_000 = (48_192 + 327_680) / 1_000_000 = 0.375872
         assert_eq!(
-            estimate_upper_bound(&req, &price, 32_768, 0)?,
+            estimate_upper_bound(&req, &[], &price, 32_768, 0)?,
             Decimal::from_str("0.375872")?
         );
 
@@ -2029,7 +2166,7 @@ mod tests {
             ..price.clone()
         };
         assert_eq!(
-            estimate_upper_bound(&req, &plain_price, 32_768, 0)?,
+            estimate_upper_bound(&req, &[], &plain_price, 32_768, 0)?,
             Decimal::from_str("0.351776")?
         );
 
@@ -2037,9 +2174,9 @@ mod tests {
         // base_input_rate = 4.0 * 2.0 = 8.0; output_rate = 10.0 * 1.5 = 15.0
         // (302_048 * 8 + 32_768 * 15) / 1_000_000 = (2_416_384 + 491_520) / 1_000_000 = 2.907904
         let huge = ChatRequest::new(vec![ChatMessage::user("А".repeat(600_000))]);
-        assert_eq!(estimate_input_tokens(&huge), 302_048);
+        assert_eq!(estimate_input_tokens(&huge, &[]), 302_048);
         assert_eq!(
-            estimate_upper_bound(&huge, &price, 32_768, 0)?,
+            estimate_upper_bound(&huge, &[], &price, 32_768, 0)?,
             Decimal::from_str("2.907904")?
         );
 
@@ -2114,6 +2251,7 @@ mod tests {
         assert!(
             estimate_upper_bound(
                 &ChatRequest::new(vec![ChatMessage::user("x")]),
+                &[],
                 &overflow_price,
                 1,
                 0
@@ -2512,6 +2650,73 @@ mod tests {
                 &raw_pdfs,
             )
             .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn pdf_token_allowance_triggers_long_context_multiplier_and_rejects_insufficient_budget()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use embacle::types::ChatMessage;
+        use std::str::FromStr;
+
+        let secret = write_secret_file()?;
+        let http = client()?;
+        let conn = ApiConnection {
+            origin: "https://api.openai.com".into(),
+            secret_ref: format!("file:{}", secret.path().display()),
+            timeout_secs: 60,
+        };
+        let target = fixture_target(ProviderKind::OpenAi, "gpt-6.2-sol", Some(4096));
+        let price = HttpPricing {
+            input_per_million_usd: Decimal::from_str("2.00")?,
+            cached_input_per_million_usd: Decimal::from_str("0.20")?,
+            output_per_million_usd: Decimal::from_str("10.00")?,
+            long_context_threshold_tokens: Some(272_000),
+            long_context_input_multiplier: Some(Decimal::from_str("2.0")?),
+            long_context_output_multiplier: Some(Decimal::from_str("1.5")?),
+            ..HttpPricing::default()
+        };
+        let req = ChatRequest::new(vec![ChatMessage::user("Summarize attached PDF")]);
+        let text_prepared = prepare(
+            &http,
+            &conn,
+            &target,
+            &price,
+            req.clone(),
+            Some(ReasoningEffort::Low),
+            false,
+            &[],
+        )?;
+
+        // 4 MiB multi-page PDF -> > 272K estimated input tokens -> triggers 2.0x/1.5x multipliers
+        let multipage_pdf = crate::http_context::RawPdfAttachment {
+            filename: "multipage.pdf".into(),
+            bytes: vec![b'A'; 4 * 1024 * 1024],
+        };
+        assert!(estimate_input_tokens(&req, std::slice::from_ref(&multipage_pdf)) > 272_000);
+        let pdf_prepared = prepare(
+            &http,
+            &conn,
+            &target,
+            &price,
+            req,
+            Some(ReasoningEffort::Low),
+            false,
+            &[multipage_pdf],
+        )?;
+
+        assert!(pdf_prepared.upper_bound > text_prepared.upper_bound);
+        let budget = Decimal::from_str("0.10")?;
+        assert!(
+            text_prepared.upper_bound <= budget,
+            "text-only upper bound {} should fit within budget {budget}",
+            text_prepared.upper_bound
+        );
+        assert!(
+            pdf_prepared.upper_bound > budget,
+            "multi-page PDF upper bound {} must exceed budget {budget}",
+            pdf_prepared.upper_bound
         );
         Ok(())
     }

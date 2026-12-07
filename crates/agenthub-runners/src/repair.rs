@@ -74,6 +74,11 @@ impl JobLedger {
     }
 }
 pub(crate) fn cost(usage: &TokenUsage, price: &HttpPricing) -> Result<Decimal, RunnerError> {
+    if !price.has_valid_bounds() {
+        return Err(RunnerError::invalid_request(
+            "HTTP pricing tariff out of bounds",
+        ));
+    }
     let overflow = || RunnerError::invalid_request("HTTP pricing calculation overflow");
     let input_tokens = u64::from(usage.prompt_tokens);
     let cached_tokens = u64::from(usage.cached_read_tokens.unwrap_or(0)).min(input_tokens);
@@ -216,29 +221,9 @@ impl SmetaRepairExecutor {
         Ok(())
     }
     fn valid_price(&self, model: &str) -> Option<&HttpPricing> {
-        let max_rate = Decimal::from(1_000_000);
-        let max_mult = Decimal::from(100);
-        self.pricing.get(model).filter(|price| {
-            [
-                price.input_per_million_usd,
-                price.cached_input_per_million_usd,
-                price.output_per_million_usd,
-            ]
-            .iter()
-            .all(|v| !v.is_sign_negative() && *v <= max_rate)
-                && price
-                    .cache_write_30m_per_million_usd
-                    .is_none_or(|v| !v.is_sign_negative() && v <= max_rate)
-                && price
-                    .cache_write_12h_per_million_usd
-                    .is_none_or(|v| !v.is_sign_negative() && v <= max_rate)
-                && price
-                    .long_context_input_multiplier
-                    .is_none_or(|v| v > Decimal::ZERO && v <= max_mult)
-                && price
-                    .long_context_output_multiplier
-                    .is_none_or(|v| v > Decimal::ZERO && v <= max_mult)
-        })
+        self.pricing
+            .get(model)
+            .filter(|price| price.has_valid_bounds())
     }
     pub(crate) fn paid_bound(
         &self,
@@ -252,12 +237,12 @@ impl SmetaRepairExecutor {
             )))
         })?;
         let max = *req.max_tokens.get_or_insert(32_768);
-        let estimated = crate::api_http::estimate_input_tokens(req);
+        let estimated = crate::api_http::estimate_input_tokens(req, &[]);
         let prompt = u32::try_from(estimated).map_err(|_| {
             self.abort
                 .record(DomainError::PolicyDenied("oversized HTTP request".into()))
         })?;
-        let upper = crate::api_http::estimate_upper_bound(req, price, max, 0)
+        let upper = crate::api_http::estimate_upper_bound(req, &[], price, max, 0)
             .map_err(|e| self.abort.record(DomainError::PolicyDenied(e.message)))?;
         let budget = self
             .job
@@ -324,7 +309,14 @@ impl SmetaRepairExecutor {
             let response = metered.complete(&current).await;
             let report = metered.report();
             let mut call_cost = Decimal::ZERO;
-            let mut cost_confirmed = false;
+            let mut cost_confirmed = if response.is_err() {
+                matches!(
+                    self.abort.status(),
+                    Some(DomainError::QuotaExhausted { .. })
+                )
+            } else {
+                false
+            };
             let mut policy_error = None;
             if let (Ok(resp), Some((requested, _, upper))) = (&response, &bound) {
                 if let Some(db) = &self.database {
@@ -620,6 +612,67 @@ mod tests {
         assert!(exec.valid_price("too_high_rate").is_none());
         assert!(exec.valid_price("too_high_mult").is_none());
         assert!(exec.valid_price("valid_max").is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn cost_and_upper_bound_reject_out_of_range_rates_and_multipliers_without_overflow()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let small_usage = TokenUsage::new(10, 5, 15);
+        let small_req = ChatRequest::new(vec![ChatMessage::user("hi")]);
+
+        let high_rate = HttpPricing {
+            input_per_million_usd: Decimal::from(1_000_001),
+            cached_input_per_million_usd: Decimal::ONE,
+            output_per_million_usd: Decimal::ONE,
+            ..HttpPricing::default()
+        };
+        assert!(cost(&small_usage, &high_rate).is_err());
+        assert!(crate::api_http::estimate_upper_bound(&small_req, &[], &high_rate, 16, 0).is_err());
+
+        let high_input_mult = HttpPricing {
+            input_per_million_usd: Decimal::ONE,
+            cached_input_per_million_usd: Decimal::ONE,
+            output_per_million_usd: Decimal::ONE,
+            long_context_threshold_tokens: Some(10),
+            long_context_input_multiplier: Some(Decimal::from(101)),
+            long_context_output_multiplier: Some(Decimal::ONE),
+            ..HttpPricing::default()
+        };
+        assert!(cost(&small_usage, &high_input_mult).is_err());
+        assert!(
+            crate::api_http::estimate_upper_bound(&small_req, &[], &high_input_mult, 16, 0)
+                .is_err()
+        );
+
+        let high_output_mult = HttpPricing {
+            input_per_million_usd: Decimal::ONE,
+            cached_input_per_million_usd: Decimal::ONE,
+            output_per_million_usd: Decimal::ONE,
+            long_context_threshold_tokens: Some(10),
+            long_context_input_multiplier: Some(Decimal::ONE),
+            long_context_output_multiplier: Some(Decimal::from(101)),
+            ..HttpPricing::default()
+        };
+        assert!(cost(&small_usage, &high_output_mult).is_err());
+        assert!(
+            crate::api_http::estimate_upper_bound(&small_req, &[], &high_output_mult, 16, 0)
+                .is_err()
+        );
+
+        let valid_boundary = HttpPricing {
+            input_per_million_usd: Decimal::from(1_000_000),
+            cached_input_per_million_usd: Decimal::from(1_000_000),
+            output_per_million_usd: Decimal::from(1_000_000),
+            long_context_threshold_tokens: Some(10),
+            long_context_input_multiplier: Some(Decimal::from(100)),
+            long_context_output_multiplier: Some(Decimal::from(100)),
+            ..HttpPricing::default()
+        };
+        assert!(cost(&small_usage, &valid_boundary).is_ok());
+        assert!(
+            crate::api_http::estimate_upper_bound(&small_req, &[], &valid_boundary, 16, 0).is_ok()
+        );
         Ok(())
     }
 }

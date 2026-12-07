@@ -333,8 +333,8 @@ pub fn parse_idempotency_key(headers: &axum::http::HeaderMap) -> Result<Option<S
     routes::documents::idempotency(headers).map_err(|err| err.message)
 }
 
-pub fn router_for_config(cfg: AgentHubConfig, db: PgPool) -> ServerResult<axum::Router> {
-    let app = App(Arc::new(Server {
+pub(crate) fn app_for_config(cfg: AgentHubConfig, db: PgPool) -> ServerResult<App> {
+    Ok(App(Arc::new(Server {
         cfg: Arc::new(cfg),
         db,
         owner: "router".into(),
@@ -360,6 +360,9 @@ pub fn router_for_config(cfg: AgentHubConfig, db: PgPool) -> ServerResult<axum::
         active: DashMap::new(),
         upload_slots: DashMap::new(),
         streams: DashMap::new(),
-    }));
-    Ok(routes::router(app))
+    })))
+}
+
+pub fn router_for_config(cfg: AgentHubConfig, db: PgPool) -> ServerResult<axum::Router> {
+    Ok(routes::router(app_for_config(cfg, db)?))
 }

@@ -198,6 +198,8 @@ impl PresetCompiler {
             || overrides
                 .routing_hint
                 .is_some_and(|hint| !route_allowed(hint))
+            || (routing.requires_raw_pdf_vision
+                && target.is_some_and(|t| !t.capabilities.raw_pdf_vision))
             || !account.allows_egress(routing, true)
         {
             return Err(DomainError::PolicyDenied(

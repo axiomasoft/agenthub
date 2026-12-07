@@ -132,6 +132,18 @@ pub async fn snapshot_file(source: &Path, destination: &Path) -> io::Result<()> 
     output.sync_all().await
 }
 
+pub async fn is_pdf_file(path: &Path) -> bool {
+    use tokio::io::AsyncReadExt;
+    let Ok(mut file) = File::open(path).await else {
+        return false;
+    };
+    let mut prefix = [0u8; 5];
+    let Ok(n) = file.read(&mut prefix).await else {
+        return false;
+    };
+    n == 5 && &prefix == b"%PDF-"
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

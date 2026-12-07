@@ -277,15 +277,10 @@ impl ApiTier {
             CallOutcome::PermanentQuotaExhausted(detail) => {
                 record.cost_confirmed = true;
                 record.cost_usd = Decimal::ZERO;
-                let domain_error = if turn == 0 {
-                    DomainError::QuotaExhausted {
-                        scope_id: detail,
-                        retry_after_secs: None,
-                    }
-                } else {
-                    DomainError::RepairRouteFault(detail)
-                };
-                let error = self.repair.abort.record(domain_error);
+                let error = self.repair.abort.record(DomainError::QuotaExhausted {
+                    scope_id: detail,
+                    retry_after_secs: None,
+                });
                 (Err(error), AttemptResult::RateLimited, Next::Terminal)
             }
             CallOutcome::TransientRateLimit {
@@ -963,6 +958,82 @@ mod tests {
             ),
             SettlementDecision::UnknownOutcome
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn permanent_quota_exhausted_on_repair_turn_latches_quota_exhausted_not_repair_fault()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://localhost/nonexistent")?;
+        pool.close().await;
+        let job = Arc::new(make_job(false));
+        let db = Arc::new(JobDatabase::new(
+            pool,
+            job.clone(),
+            "node".into(),
+            "owner".into(),
+            0,
+            1,
+            PathBuf::from("/tmp/results"),
+        ));
+        let repair = Arc::new(
+            SmetaRepairExecutor::new(job, None, Default::default()).with_database(db.clone())?,
+        );
+        let tier = ApiTier {
+            repair: repair.clone(),
+            database: db,
+            context: Arc::new(HttpFallbackContextBuilder {
+                compiled_system_prompt: "system".into(),
+            }),
+            selector: None,
+            has_attachments: false,
+            max_reasoning_effort: ReasoningEffort::High,
+            client: api_http::client()?,
+        };
+        let target = make_target(ProviderKind::OpenAi, "gpt-6.2-sol", false, None);
+        let price = HttpPricing {
+            input_per_million_usd: Decimal::new(2, 0),
+            cached_input_per_million_usd: Decimal::new(2, 1),
+            output_per_million_usd: Decimal::new(10, 0),
+            ..HttpPricing::default()
+        };
+        let mut req = ChatRequest::new(vec![ChatMessage::user("repair")]);
+        let mut record = PhysicalCallRecord {
+            call_index: 1,
+            route_name: "http_api",
+            model: target.model_id.clone(),
+            usage: None,
+            metrics: None,
+            cost_usd: Decimal::ZERO,
+            cost_confirmed: false,
+            succeeded: false,
+            duration_ms: 0,
+            retry_after_secs: None,
+        };
+        let (res, attempt_status, next) = tier.handle_outcome(
+            CallOutcome::PermanentQuotaExhausted(
+                "quota_exhausted (insufficient_quota): depleted".into(),
+            ),
+            &target,
+            &price,
+            Decimal::ONE,
+            &mut req,
+            1,
+            &mut record,
+        );
+        assert!(res.is_err());
+        assert!(record.cost_confirmed);
+        assert_eq!(record.cost_usd, Decimal::ZERO);
+        assert_eq!(attempt_status, AttemptResult::RateLimited);
+        assert!(matches!(next, Next::Terminal));
+        assert!(matches!(
+            repair.abort.take(),
+            Some(DomainError::QuotaExhausted {
+                retry_after_secs: None,
+                ..
+            })
+        ));
         Ok(())
     }
 }

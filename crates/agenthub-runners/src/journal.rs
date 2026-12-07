@@ -431,6 +431,7 @@ impl JobDatabase {
         };
         let status = match (outcome, domain) {
             (_, Some(DomainError::UnknownOutcome(_))) => AttemptResult::UnknownOutcome,
+            (_, Some(DomainError::QuotaExhausted { .. })) => AttemptResult::RateLimited,
             (_, Some(DomainError::Cancelled)) => AttemptResult::Cancelled,
             (_, Some(DomainError::Timeout { .. })) => AttemptResult::Timeout,
             (_, Some(DomainError::ValidationFailed { .. })) => AttemptResult::ValidationFailed,

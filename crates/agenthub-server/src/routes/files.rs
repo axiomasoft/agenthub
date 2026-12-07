@@ -55,13 +55,18 @@ pub async fn upload(
     let expires = Utc::now()
         .checked_add_signed(ttl)
         .ok_or_else(ApiError::internal)?;
+    let detected_format = if storage::is_pdf_file(&dir.path().join(&input.server_rel_path)).await {
+        "pdf"
+    } else {
+        "unclassified"
+    };
     let file = UploadedFile {
         id: input.file_id,
         tenant_id: client.0.tenant_id,
         node_id: app.cfg.server.node_id.clone(),
         purpose,
         original_filename: input.original_filename,
-        detected_format: "unclassified".into(),
+        detected_format: detected_format.into(),
         storage_path: storage::path_str(&path)?.into(),
         size_bytes: i64::try_from(input.size_bytes).map_err(|_| storage::too_large())?,
         sha256: input.sha256,

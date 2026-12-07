@@ -560,3 +560,85 @@ fn hashes_are_canonical_and_reflect_effective_changes_for_every_cli() -> TestRes
     }
     Ok(())
 }
+
+#[test]
+fn compile_for_target_requires_both_provider_and_target_raw_pdf_vision() -> TestResult {
+    use crate::models::{CatalogTarget, ModelCapabilities, SchemaMode};
+
+    let preset: AgentPreset = toml::from_str(ARCHITECT_PRESET)?;
+    let mut tenant = tenant();
+    tenant.routing_policy.requires_raw_pdf_vision = true;
+
+    let make_target = |account: &AccountPolicy, model: &str, raw_pdf_vision: bool| CatalogTarget {
+        account_id: account.account_id,
+        kind: "cli".into(),
+        provider: account.provider,
+        label: "cli".into(),
+        model_id: model.into(),
+        display_name: model.into(),
+        allowed_efforts: vec![ReasoningEffort::High],
+        default_effort: Some(ReasoningEffort::High),
+        capabilities: ModelCapabilities {
+            schema_mode: SchemaMode::PostValidate,
+            max_native_schema_bytes: None,
+            fallback_schema_mode: None,
+            normalized_files: true,
+            supports_attachments: true,
+            raw_pdf_vision,
+            enforces_output_token_cap: false,
+            context_window_tokens: None,
+            max_output_tokens: None,
+        },
+        pricing: None,
+        quota_group: "pool".into(),
+        billing_mode: "subscription".into(),
+        availability: "ready".into(),
+        cooldown_until: None,
+    };
+
+    let agy_account = account(ProviderKind::Agy);
+    let agy_capable = make_target(&agy_account, "gemini-4-neon", true);
+    let agy_incapable = make_target(&agy_account, "gemini-4-neon", false);
+
+    let mut codex_account = account(ProviderKind::Codex);
+    codex_account.account_id = crate::AccountId(uuid::Uuid::from_u128(99));
+    let codex_flag_true = make_target(&codex_account, "gpt-6.1-sol", true);
+
+    assert!(
+        PresetCompiler::compile_for_target(
+            &agy_account,
+            &preset,
+            &tenant,
+            &json!({}),
+            &agy_capable,
+            None,
+            31
+        )
+        .is_ok()
+    );
+    assert!(matches!(
+        PresetCompiler::compile_for_target(
+            &agy_account,
+            &preset,
+            &tenant,
+            &json!({}),
+            &agy_incapable,
+            None,
+            31
+        ),
+        Err(DomainError::PolicyDenied(_))
+    ));
+    assert!(matches!(
+        PresetCompiler::compile_for_target(
+            &codex_account,
+            &preset,
+            &tenant,
+            &json!({}),
+            &codex_flag_true,
+            None,
+            31
+        ),
+        Err(DomainError::PolicyDenied(_))
+    ));
+    Ok(())
+}

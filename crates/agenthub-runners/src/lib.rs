@@ -16,5 +16,6 @@ mod rpc;
 pub mod types;
 pub mod warm_registry;
 
+pub use api_http::encode_native_attachment_payload;
 pub use process::{CliSandbox, invoke_cold};
 pub mod journal;

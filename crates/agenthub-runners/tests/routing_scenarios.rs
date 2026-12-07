@@ -611,5 +611,258 @@ async fn configured_http_fallback_emits_strict_true_on_json_schema() -> TestResu
     Ok(())
 }
 
+fn configured_route_cfg(
+    name: &str,
+    addr: std::net::SocketAddr,
+    model: &str,
+) -> agenthub_core::config::HttpFallbackConfig {
+    agenthub_core::config::HttpFallbackConfig {
+        route_name: name.into(),
+        display_name: name.into(),
+        base_url: format!("http://{addr}/v1"),
+        default_model: model.into(),
+        secret_ref: "env:UNUSED".into(),
+        timeout_secs: 10,
+        max_context_tokens: 65536,
+        allow_external_data_egress: true,
+    }
+}
+
+async fn spawn_http_once(
+    raw_response: String,
+) -> TestResult<(
+    std::net::SocketAddr,
+    Arc<std::sync::atomic::AtomicUsize>,
+    tokio::task::JoinHandle<()>,
+)> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_clone = hits.clone();
+    let handle = tokio::spawn(async move {
+        if let Ok((mut sock, _)) = listener.accept().await {
+            hits_clone.fetch_add(1, Ordering::SeqCst);
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let _ = sock.write_all(raw_response.as_bytes()).await;
+            let _ = sock.shutdown().await;
+        }
+    });
+    Ok((addr, hits, handle))
+}
+
+#[tokio::test]
+async fn configured_http_permanent_quota_stops_failover_and_confirms_zero_cost() -> TestResult {
+    use std::sync::atomic::Ordering;
+
+    for validated in [false, true] {
+        for (status_line, body) in [
+            (
+                "402 Payment Required",
+                r#"{"error":{"code":"credit_balance_exhausted","message":"No credit"}}"#,
+            ),
+            (
+                "429 Too Many Requests",
+                r#"{"error":{"code":"insufficient_quota","message":"Quota depleted"}}"#,
+            ),
+        ] {
+            let h = Harness::new(ProviderKind::Codex, "success")?;
+            let exec = executor(&h, &["model-a", "model-b"], validated);
+            let resp1 = format!(
+                "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nRetry-After: 30\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let (a1, hits1, s1) = spawn_http_once(resp1).await?;
+            let body2 = r#"{"model":"model-b","choices":[{"message":{"content":"valid"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}"#;
+            let resp2 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body2}",
+                body2.len()
+            );
+            let (a2, hits2, s2) = spawn_http_once(resp2).await?;
+
+            let routes: Vec<_> = HttpRoute::configured(
+                &[
+                    configured_route_cfg("route_a", a1, "model-a"),
+                    configured_route_cfg("route_b", a2, "model-b"),
+                ],
+                |_| Ok("test-key".into()),
+            )?
+            .into_iter()
+            .map(Arc::new)
+            .collect();
+
+            let err = chain(&exec, &routes)?
+                .execute(&request())
+                .await
+                .err()
+                .ok_or("expected terminal QuotaExhausted")?;
+            let _ = s1.await;
+            s2.abort();
+
+            assert!(
+                matches!(
+                    err,
+                    DomainError::QuotaExhausted {
+                        retry_after_secs: None,
+                        ..
+                    }
+                ),
+                "expected QuotaExhausted for {status_line}, got {err:?}"
+            );
+            assert_eq!(hits1.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                hits2.load(Ordering::SeqCst),
+                0,
+                "2nd route must receive ZERO requests on {status_line}"
+            );
+            let records = exec.ledger.records();
+            assert_eq!(records.len(), 1);
+            assert!(records[0].cost_confirmed);
+            assert_eq!(records[0].cost_usd, Decimal::ZERO);
+            assert!(!records[0].succeeded);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn configured_http_200_malformed_or_unconfirmed_usage_is_unknown_outcome_and_stops_failover()
+-> TestResult {
+    use std::sync::atomic::Ordering;
+
+    let bad_bodies = [
+        "not-valid-json",
+        r#"{"model":"model-a","choices":[{"message":{"content":"valid"},"finish_reason":"stop"}]}"#,
+        r#"{"model":"model-a","choices":[{"message":{"content":"valid"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":99}}"#,
+        r#"{"model":"model-a","choices":[{"message":{"content":"valid"},"finish_reason":"stop"}],"usage":{"prompt_tokens":0,"completion_tokens":5,"total_tokens":5}}"#,
+    ];
+
+    for validated in [false, true] {
+        for bad_body in bad_bodies {
+            let h = Harness::new(ProviderKind::Codex, "success")?;
+            let exec = executor(&h, &["model-a", "model-b"], validated);
+            let resp1 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{bad_body}",
+                bad_body.len()
+            );
+            let (a1, hits1, s1) = spawn_http_once(resp1).await?;
+            let body2 = r#"{"model":"model-b","choices":[{"message":{"content":"valid"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}"#;
+            let resp2 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body2}",
+                body2.len()
+            );
+            let (a2, hits2, s2) = spawn_http_once(resp2).await?;
+
+            let routes: Vec<_> = HttpRoute::configured(
+                &[
+                    configured_route_cfg("route_a", a1, "model-a"),
+                    configured_route_cfg("route_b", a2, "model-b"),
+                ],
+                |_| Ok("test-key".into()),
+            )?
+            .into_iter()
+            .map(Arc::new)
+            .collect();
+
+            let err = chain(&exec, &routes)?
+                .execute(&request())
+                .await
+                .err()
+                .ok_or("expected terminal UnknownOutcome")?;
+            let _ = s1.await;
+            s2.abort();
+
+            assert!(
+                matches!(err, DomainError::UnknownOutcome(_)),
+                "expected UnknownOutcome for body={bad_body}, got {err:?}"
+            );
+            assert_eq!(hits1.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                hits2.load(Ordering::SeqCst),
+                0,
+                "2nd route must receive ZERO requests on malformed 200"
+            );
+            let records = exec.ledger.records();
+            assert_eq!(records.len(), 1);
+            assert!(!records[0].cost_confirmed);
+            assert!(!records[0].succeeded);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn configured_http_header_only_429_propagates_retry_after_on_execute_and_stream() -> TestResult
+{
+    let raw_429 = "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 30\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned();
+
+    // Non-streaming path
+    {
+        let h = Harness::new(ProviderKind::Codex, "success")?;
+        let exec = executor(&h, &["model-a"], false);
+        let (addr, _, srv) = spawn_http_once(raw_429.clone()).await?;
+        let routes: Vec<_> =
+            HttpRoute::configured(&[configured_route_cfg("route_a", addr, "model-a")], |_| {
+                Ok("test-key".into())
+            })?
+            .into_iter()
+            .map(Arc::new)
+            .collect();
+        let err = chain(&exec, &routes)?
+            .execute(&request())
+            .await
+            .err()
+            .ok_or("expected QuotaExhausted on execute")?;
+        let _ = srv.await;
+        assert!(matches!(
+            err,
+            DomainError::QuotaExhausted {
+                retry_after_secs: Some(30),
+                ..
+            }
+        ));
+        let records = exec.ledger.records();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].retry_after_secs, Some(30));
+    }
+
+    // Streaming path
+    {
+        let h = Harness::new(ProviderKind::Codex, "success")?;
+        let exec = executor(&h, &["model-a"], false);
+        let (addr, _, srv) = spawn_http_once(raw_429).await?;
+        let routes: Vec<_> =
+            HttpRoute::configured(&[configured_route_cfg("route_a", addr, "model-a")], |_| {
+                Ok("test-key".into())
+            })?
+            .into_iter()
+            .map(Arc::new)
+            .collect();
+        let err = chain(&exec, &routes)?
+            .stream(&request())
+            .await
+            .err()
+            .ok_or("expected QuotaExhausted on stream")?;
+        let _ = srv.await;
+        assert!(matches!(
+            err,
+            DomainError::QuotaExhausted {
+                retry_after_secs: Some(30),
+                ..
+            }
+        ));
+        let records = exec.ledger.records();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].retry_after_secs, Some(30));
+    }
+    Ok(())
+}
+
 #[path = "support/postgres.rs"]
 mod postgres;

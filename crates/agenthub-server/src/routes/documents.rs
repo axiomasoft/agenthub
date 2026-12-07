@@ -37,6 +37,7 @@ pub struct Task {
     pub files: Vec<storage::InputFile>,
     pub allow_paid_fallback: bool,
     pub model: Option<String>,
+    pub requires_raw_pdf_vision: bool,
 }
 
 impl Default for Task {
@@ -53,6 +54,7 @@ impl Default for Task {
             // The legacy automatic routing contract includes configured HTTP routes.
             allow_paid_fallback: true,
             model: None,
+            requires_raw_pdf_vision: false,
         }
     }
 }
@@ -124,9 +126,19 @@ pub async fn manifest(
         Some(provider) => vec![provider],
         None => Vec::new(),
     };
+    let mut requires_raw_pdf_vision = task.requires_raw_pdf_vision;
+    if !requires_raw_pdf_vision {
+        let upload_dir = app.cfg.storage.uploads_dir.join(id.0.to_string());
+        for file in &task.files {
+            if storage::is_pdf_file(&upload_dir.join(&file.server_rel_path)).await {
+                requires_raw_pdf_vision = true;
+                break;
+            }
+        }
+    }
     let routing = RoutingPolicy {
         requested_account_id: None,
-        requested_effort: None,
+        requested_effort: parsed.reasoning_effort,
         require_native_schema: false,
         failover_policy: agenthub_core::models::FailoverPolicy::PoolThenHttp,
         allowed_providers,
@@ -137,7 +149,7 @@ pub async fn manifest(
                 agenthub_core::models::SandboxPolicy::WorkspaceCompute
             )
         }),
-        requires_raw_pdf_vision: false,
+        requires_raw_pdf_vision,
         allow_external_egress,
         allow_paid_fallback,
         max_cost_usd,
@@ -369,6 +381,9 @@ async fn read_multipart(mut form: Multipart, app: &App, dir: &std::path::Path) -
                 .max_part_bytes
                 .min(limits.max_total_upload_bytes.saturating_sub(total));
             let file = storage::receive(&mut field, dir, limit).await?;
+            if storage::is_pdf_file(&dir.join(&file.server_rel_path)).await {
+                task.requires_raw_pdf_vision = true;
+            }
             total += file.size_bytes;
             task.files.push(file);
             continue;
@@ -540,4 +555,241 @@ pub fn sse(
         axum::http::HeaderValue::from_static("no"),
     );
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agenthub_core::config::AgentHubConfig;
+    use agenthub_db::clients::Client;
+    use agenthub_ingest::worker::{IngestFile, IngestSpec, run_worker};
+    use agenthub_runners::{
+        encode_native_attachment_payload, http_context::HttpFallbackContextBuilder,
+    };
+    use agenthub_sandbox::{SnapshotPublisher, UploadRecord, UploadRegistry};
+    use axum::extract::FromRequest;
+    use embacle::types::ChatRequest;
+    use rust_decimal::Decimal;
+    use sqlx::types::Json as SqlxJson;
+    use uuid::Uuid;
+
+    type TestResult<T = ()> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+    fn minimal_pdf() -> TestResult<Vec<u8>> {
+        use std::fmt::Write;
+        let objects = [
+            "<</Type /Catalog /Pages 2 0 R>>",
+            "<</Type /Pages /Count 1 /Kids [3 0 R]>>",
+            "<</Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources <<>>>>",
+        ];
+        let mut pdf = "%PDF-1.4\n".to_owned();
+        let mut offsets = String::new();
+        for (i, object) in objects.iter().enumerate() {
+            writeln!(offsets, "{:010} 00000 n ", pdf.len())?;
+            writeln!(pdf, "{} 0 obj\n{object}\nendobj", i + 1)?;
+        }
+        let start = pdf.len();
+        write!(
+            pdf,
+            "xref\n0 4\n0000000000 65535 f \n{offsets}trailer\n<</Size 4 /Root 1 0 R>>\nstartxref\n{start}\n%%EOF\n"
+        )?;
+        Ok(pdf.into_bytes())
+    }
+
+    async fn multipart_from_file(
+        filename: &str,
+        content_type: &str,
+        bytes: &[u8],
+    ) -> TestResult<Multipart> {
+        let boundary = "agenthubtestboundary";
+        let mut body = Vec::new();
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"files[]\"; filename=\"{filename}\"\r\nContent-Type: {content_type}\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        body.extend_from_slice(bytes);
+        body.extend_from_slice(
+            format!(
+                "\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"instructions\"\r\n\r\nInspect attachment\r\n--{boundary}--\r\n"
+            )
+            .as_bytes(),
+        );
+        let req = axum::http::Request::builder()
+            .method("POST")
+            .header(
+                header::CONTENT_TYPE,
+                format!("multipart/form-data; boundary={boundary}"),
+            )
+            .body(axum::body::Body::from(body))?;
+        Ok(Multipart::from_request(req, &()).await?)
+    }
+
+    #[tokio::test]
+    async fn submitted_pdf_sets_requires_raw_pdf_vision_and_reaches_native_attachment_encoder()
+    -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let mut cfg: AgentHubConfig =
+            toml::from_str(include_str!("../../../../config/agenthub.example.toml"))?;
+        cfg.storage.uploads_dir = dir.path().join("uploads");
+        cfg.storage.staging_dir = dir.path().join("staging");
+        cfg.storage.snapshots_dir = dir.path().join("snapshots");
+        std::fs::create_dir_all(&cfg.storage.uploads_dir)?;
+        std::fs::create_dir_all(&cfg.storage.staging_dir)?;
+        std::fs::create_dir_all(&cfg.storage.snapshots_dir)?;
+
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://localhost/nonexistent")?;
+        pool.close().await;
+        let app = crate::app_for_config(cfg.clone(), pool)?;
+        let client = TenantPrincipal(Client {
+            tenant_id: Uuid::new_v4(),
+            key_id: "k".into(),
+            secret_hmac: "h".into(),
+            label: "test".into(),
+            scopes: SqlxJson(vec!["documents:analyze".into()]),
+            max_concurrent_jobs: 4,
+            max_cost_usd_per_job: Decimal::ONE,
+            allow_external_egress: true,
+        });
+
+        // Non-PDF upload leaves requires_raw_pdf_vision false
+        let txt_id = JobId::new_v4();
+        let txt_upload = cfg.storage.uploads_dir.join(txt_id.to_string());
+        storage::private_dir(&txt_upload).await?;
+        let txt_form = multipart_from_file("notes.txt", "text/plain", b"plain text").await?;
+        let txt_task = read_multipart(txt_form, &app, &txt_upload)
+            .await
+            .map_err(|e| e.message)?;
+        let txt_manifest = manifest(&app, &client, txt_id, txt_task)
+            .await
+            .map_err(|e| e.message)?;
+        assert!(
+            !txt_manifest
+                .effective_routing_policy
+                .requires_raw_pdf_vision
+        );
+
+        // Submitted PDF sets requires_raw_pdf_vision: true and reaches the native encoder
+        let pdf_bytes = minimal_pdf()?;
+        let id = JobId::new_v4();
+        let upload = cfg.storage.uploads_dir.join(id.to_string());
+        storage::private_dir(&upload).await?;
+        let form = multipart_from_file("scan.pdf", "application/pdf", &pdf_bytes).await?;
+        let task = read_multipart(form, &app, &upload)
+            .await
+            .map_err(|e| e.message)?;
+        let req_manifest = manifest(&app, &client, id, task)
+            .await
+            .map_err(|e| e.message)?;
+        assert!(
+            req_manifest
+                .effective_routing_policy
+                .requires_raw_pdf_vision
+        );
+        let mut ctx = req_manifest.context();
+        assert!(ctx.routing_policy.requires_raw_pdf_vision);
+
+        let spec = IngestSpec {
+            job_id: id.0,
+            created_at: chrono::Utc::now(),
+            limits: cfg.ingest_limits.clone(),
+            files: req_manifest
+                .uploaded_files
+                .iter()
+                .map(|file| IngestFile {
+                    file_id: file.file_id,
+                    original_filename: file.original_filename.clone(),
+                })
+                .collect(),
+        };
+        let spec_path = upload.join("ingest_spec.json");
+        storage::write_durable(&spec_path, &serde_json::to_vec(&spec)?).await?;
+        let staging = cfg.storage.staging_dir.join(id.to_string());
+        storage::private_dir(&staging).await?;
+        run_worker(&spec_path, &staging).await?;
+
+        let registry: UploadRegistry = req_manifest
+            .uploaded_files
+            .iter()
+            .map(|f| {
+                (
+                    f.file_id,
+                    UploadRecord {
+                        size_bytes: f.size_bytes,
+                        sha256: f.sha256.clone(),
+                    },
+                )
+            })
+            .collect();
+        let presets = BTreeMap::from([(
+            std::path::PathBuf::from("task_instructions.md"),
+            req_manifest.instructions.clone(),
+        )]);
+        let snapshot = SnapshotPublisher::publish(
+            &staging,
+            &cfg.storage.snapshots_dir,
+            id.0,
+            &registry,
+            &presets,
+        )?;
+        ctx.snapshot_dir = snapshot.dir;
+        ctx.snapshot_sha256 = snapshot.snapshot_sha256;
+
+        let builder = HttpFallbackContextBuilder {
+            compiled_system_prompt: String::new(),
+        };
+        let (built_req, raw_pdfs) = builder.build_for_api_with_pdfs(
+            &ctx,
+            &ChatRequest::new(vec![]),
+            "gpt-6.2-sol",
+            240_000,
+        )?;
+        assert_eq!(raw_pdfs.len(), 1);
+        assert_eq!(raw_pdfs[0].filename, "scan.pdf");
+        assert_eq!(raw_pdfs[0].bytes, pdf_bytes);
+
+        let openai_payload = encode_native_attachment_payload(
+            ProviderKind::OpenAi,
+            "gpt-6.2-sol",
+            &built_req,
+            None,
+            &raw_pdfs,
+        )?;
+        let openai_user = openai_payload["input"]
+            .as_array()
+            .and_then(|arr| arr.iter().rfind(|item| item["role"] == "user"))
+            .ok_or("missing user input")?;
+        let openai_parts = openai_user["content"]
+            .as_array()
+            .ok_or("missing user content parts")?;
+        assert!(openai_parts.iter().any(|part| {
+            part["type"] == "input_file"
+                && part["filename"] == "scan.pdf"
+                && part["file_data"]
+                    .as_str()
+                    .is_some_and(|url| url.starts_with("data:application/pdf;base64,"))
+        }));
+
+        let gemini_payload = encode_native_attachment_payload(
+            ProviderKind::Gemini,
+            "gemini-4-hydrogen",
+            &built_req,
+            None,
+            &raw_pdfs,
+        )?;
+        let gemini_parts = gemini_payload["contents"]
+            .as_array()
+            .and_then(|arr| arr.last())
+            .and_then(|content| content["parts"].as_array())
+            .ok_or("missing gemini parts")?;
+        assert!(gemini_parts.iter().any(|part| {
+            part["inlineData"]["mimeType"] == "application/pdf"
+                && part["inlineData"]["data"]
+                    .as_str()
+                    .is_some_and(|d| !d.is_empty())
+        }));
+        Ok(())
+    }
 }

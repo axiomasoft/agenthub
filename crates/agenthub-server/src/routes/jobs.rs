@@ -581,6 +581,9 @@ pub(super) async fn enqueue_dialogue_inputs(
             .unwrap_or_else(|_| vec![json!({"role":"user","content":manifest.instructions})]);
         messages.push(json!({"role":"assistant","content":answer}));
         history = Some(json!({"previous_job_id":previous,"messages":messages}));
+        if manifest.effective_routing_policy.requires_raw_pdf_vision {
+            task.requires_raw_pdf_vision = true;
+        }
         if !manifest.uploaded_files.is_empty() {
             client.require(&["files:read", "documents:analyze"])?;
         }
@@ -623,6 +626,9 @@ pub(super) async fn enqueue_dialogue_inputs(
             .await?
             .filter(|f| f.node_id == app.cfg.server.node_id)
             .ok_or_else(ApiError::missing)?;
+        if file.detected_format == "pdf" {
+            task.requires_raw_pdf_vision = true;
+        }
         if let Some(input) = task.files.iter_mut().find(|f| f.file_id == file.id) {
             input.role = attachment.role;
             continue;
@@ -647,6 +653,14 @@ pub(super) async fn enqueue_dialogue_inputs(
         || total > app.cfg.ingest_limits.max_total_upload_bytes
     {
         return Err(storage::too_large());
+    }
+    if !task.requires_raw_pdf_vision {
+        for source in &sources {
+            if storage::is_pdf_file(source).await {
+                task.requires_raw_pdf_vision = true;
+                break;
+            }
+        }
     }
     let has_files = !task.files.is_empty();
     let requested = &req.target;

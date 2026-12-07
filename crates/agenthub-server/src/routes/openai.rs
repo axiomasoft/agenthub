@@ -152,7 +152,7 @@ pub async fn submit_chat(
         return Err(ApiError::invalid("Conflicting reasoning_effort"));
     }
     let effort = body.reasoning_effort.or(body.agenthub.reasoning_effort);
-    let key = documents::idempotency(headers)?.or(body.agenthub.idempotency_key);
+    let key = documents::idempotency(headers)?.or(body.agenthub.idempotency_key.clone());
     if key
         .as_ref()
         .is_some_and(|key| key.is_empty() || key.len() > 256)
@@ -219,6 +219,16 @@ pub async fn submit_chat(
             },
         ));
     }
+    let (task, req, options) = unpinned_chat_inputs(headers, body, effort)?;
+    let submitted = enqueue(app, client, hash, key, task, req, &options).await?;
+    Ok((submitted, options))
+}
+
+fn unpinned_chat_inputs(
+    headers: &HeaderMap,
+    body: ChatBody,
+    effort: Option<agenthub_core::models::ReasoningEffort>,
+) -> Result<(Task, ChatRequest, WireOptions)> {
     let mut overrides = serde_json::Map::new();
     if let Some(effort) = effort {
         overrides.insert("reasoning_effort".into(), json!(effort));
@@ -252,8 +262,7 @@ pub async fn submit_chat(
         responses: false,
         trace: execution::extract_traceparent(headers),
     };
-    let submitted = enqueue(app, client, hash, key, task, req, &options).await?;
-    Ok((submitted, options))
+    Ok((task, req, options))
 }
 
 #[derive(Deserialize)]
@@ -473,12 +482,39 @@ pub struct WireOptions {
     trace: Option<agenthub_core::TraceContext>,
 }
 
+async fn build_enqueue_manifest(
+    app: &App,
+    client: &TenantPrincipal,
+    id: JobId,
+    mut task: Task,
+    req: &ChatRequest,
+    options: &WireOptions,
+) -> Result<execution::RequestManifest> {
+    task.model = Some(options.model.clone());
+    task.mode = if options.stream {
+        ExecutionMode::Sse
+    } else {
+        ExecutionMode::Sync
+    };
+    task.schema = execution::schema_format(req);
+    if let Some(schema) = &task.schema {
+        let bytes =
+            serde_json::to_vec(schema).map_err(|_| ApiError::invalid("Invalid JSON Schema"))?;
+        agenthub_ingest::limits::parse_json_schema(&bytes, &app.cfg.ingest_limits)
+            .map_err(|_| ApiError::invalid("Invalid JSON Schema"))?;
+    }
+    // Native CLIs consume the role-preserving conversation through the immutable workspace.
+    task.instructions =
+        serde_json::to_string(&req.messages).map_err(|_| ApiError::invalid("Invalid messages"))?;
+    documents::manifest(app, client, id, task).await
+}
+
 async fn enqueue(
     app: &App,
     client: &TenantPrincipal,
     hash: String,
     key: Option<String>,
-    mut task: Task,
+    task: Task,
     req: ChatRequest,
     options: &WireOptions,
 ) -> Result<Submission> {
@@ -496,24 +532,8 @@ async fn enqueue(
     {
         return Ok(existing);
     }
-    task.model = Some(options.model.clone());
-    task.mode = if options.stream {
-        ExecutionMode::Sse
-    } else {
-        ExecutionMode::Sync
-    };
-    task.schema = execution::schema_format(&req);
-    if let Some(schema) = &task.schema {
-        let bytes =
-            serde_json::to_vec(schema).map_err(|_| ApiError::invalid("Invalid JSON Schema"))?;
-        agenthub_ingest::limits::parse_json_schema(&bytes, &app.cfg.ingest_limits)
-            .map_err(|_| ApiError::invalid("Invalid JSON Schema"))?;
-    }
-    // Native CLIs consume the role-preserving conversation through the immutable workspace.
-    task.instructions =
-        serde_json::to_string(&req.messages).map_err(|_| ApiError::invalid("Invalid messages"))?;
     let id = JobId::new_v4();
-    let manifest = documents::manifest(app, client, id, task).await?;
+    let manifest = build_enqueue_manifest(app, client, id, task, &req, options).await?;
     if req.max_tokens.is_some() {
         let context = manifest.context();
         let supports_limit = app.http_routes.iter().any(|route| route.permits(&context))
@@ -737,4 +757,96 @@ fn stream_response(
 
 pub(super) fn message(value: Value) -> Result<ChatMessage> {
     decode::<Message>(value)?.into_chat()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agenthub_core::{config::AgentHubConfig, models::ReasoningEffort};
+    use agenthub_db::clients::Client;
+    use rust_decimal::Decimal;
+    use sqlx::types::Json as SqlxJson;
+    use uuid::Uuid;
+
+    type TestResult<T = ()> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+    async fn unpinned_chat_manifest(
+        app: &App,
+        client: &TenantPrincipal,
+        raw: Value,
+    ) -> std::result::Result<execution::RequestManifest, ApiError> {
+        let body: ChatBody = decode(raw)?;
+        let effort = body.reasoning_effort.or(body.agenthub.reasoning_effort);
+        let headers = HeaderMap::new();
+        let (task, req, options) = unpinned_chat_inputs(&headers, body, effort)?;
+        build_enqueue_manifest(app, client, JobId::new_v4(), task, &req, &options).await
+    }
+
+    #[tokio::test]
+    async fn unpinned_chat_preserves_explicit_none_effort_and_leaves_omitted_as_none() -> TestResult
+    {
+        let dir = tempfile::tempdir()?;
+        let mut cfg: AgentHubConfig =
+            toml::from_str(include_str!("../../../../config/agenthub.example.toml"))?;
+        cfg.storage.uploads_dir = dir.path().join("uploads");
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://localhost/nonexistent")?;
+        pool.close().await;
+        let app = crate::app_for_config(cfg, pool)?;
+        let client = TenantPrincipal(Client {
+            tenant_id: Uuid::new_v4(),
+            key_id: "k".into(),
+            secret_hmac: "h".into(),
+            label: "test".into(),
+            scopes: SqlxJson(vec!["chat:write".into()]),
+            max_concurrent_jobs: 4,
+            max_cost_usd_per_job: Decimal::ONE,
+            allow_external_egress: true,
+        });
+
+        let explicit_none = json!({
+            "model": "gpt-5.4",
+            "messages": [{"role": "user", "content": "hello"}],
+            "reasoning_effort": "none"
+        });
+        let manifest_none = unpinned_chat_manifest(&app, &client, explicit_none)
+            .await
+            .map_err(|e| e.message)?;
+        assert_eq!(
+            manifest_none.effective_routing_policy.requested_effort,
+            Some(ReasoningEffort::None)
+        );
+        assert_eq!(
+            manifest_none.context().routing_policy.requested_effort,
+            Some(ReasoningEffort::None)
+        );
+
+        let agenthub_none = json!({
+            "model": "gpt-5.4",
+            "messages": [{"role": "user", "content": "hello"}],
+            "agenthub": {"reasoning_effort": "none"}
+        });
+        let manifest_agenthub_none = unpinned_chat_manifest(&app, &client, agenthub_none)
+            .await
+            .map_err(|e| e.message)?;
+        assert_eq!(
+            manifest_agenthub_none
+                .effective_routing_policy
+                .requested_effort,
+            Some(ReasoningEffort::None)
+        );
+
+        let omitted = json!({
+            "model": "gpt-5.4",
+            "messages": [{"role": "user", "content": "hello"}]
+        });
+        let manifest_omitted = unpinned_chat_manifest(&app, &client, omitted)
+            .await
+            .map_err(|e| e.message)?;
+        assert_eq!(
+            manifest_omitted.effective_routing_policy.requested_effort,
+            None
+        );
+        Ok(())
+    }
 }
