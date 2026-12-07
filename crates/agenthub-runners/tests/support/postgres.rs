@@ -221,6 +221,7 @@ async fn acquire_rejections_try_remaining_cli_before_paid_http() -> TestResult {
                 &[paid.route("paid")],
                 Arc::new(HttpFallbackContextBuilder {
                     compiled_system_prompt: "audit".into(),
+                    base_contains_task: true,
                 }),
             )?;
             let result = run.execute(&request()).await;

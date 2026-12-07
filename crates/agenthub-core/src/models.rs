@@ -30,6 +30,19 @@ impl ProviderKind {
     }
 }
 
+/// Returns true if `model_id` (with optional `models/` prefix) is on the banned-model denylist.
+pub fn is_banned_model_id(model_id: &str) -> bool {
+    let trimmed = model_id.trim();
+    let normalized = trimmed
+        .strip_prefix("models/")
+        .unwrap_or(trimmed)
+        .to_ascii_lowercase();
+    normalized == "gemini-4-argon"
+        || normalized.ends_with("-latest")
+        || normalized.ends_with("-healthcare")
+        || normalized.ends_with("-cyber")
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ContractTier {
@@ -568,5 +581,30 @@ mod tests {
         assert!(!account.allow_shared_tenants);
         assert_eq!(account.max_reasoning_effort, None);
         Ok(())
+    }
+
+    #[test]
+    fn banned_model_helper_strips_models_prefix_and_rejects_denylist() {
+        for banned in [
+            "gemini-4-argon",
+            "models/gemini-4-argon",
+            "GEMINI-4-ARGON",
+            "gpt-6.2-sol-latest",
+            "models/gemini-4-hydrogen-latest",
+            "gpt-6.2-sol-healthcare",
+            "gpt-6.2-sol-cyber",
+        ] {
+            assert!(is_banned_model_id(banned), "expected banned: {banned}");
+        }
+        for allowed in [
+            "gemini-4-hydrogen",
+            "models/gemini-4-neon",
+            "gpt-6.2-sol",
+            "gpt-6.2-astra",
+            "gpt-6-luna",
+            "gpt-6.1-terra",
+        ] {
+            assert!(!is_banned_model_id(allowed), "expected allowed: {allowed}");
+        }
     }
 }

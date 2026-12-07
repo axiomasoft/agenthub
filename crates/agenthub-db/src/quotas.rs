@@ -7,6 +7,8 @@ use uuid::Uuid;
 
 pub const FIVE_HOURS: i32 = 18_000;
 pub const SEVEN_DAYS: i32 = 604_800;
+pub const MIN_WINDOW_SECONDS: i32 = 60;
+pub const MAX_WINDOW_SECONDS: i32 = 2_678_400;
 
 #[derive(Clone, Debug, Default)]
 pub struct Usage {
@@ -125,7 +127,7 @@ pub(crate) async fn record_attempt_usage(
         && inserted == 1
     {
         let sql = "UPDATE account_quota_windows SET estimated_delta=estimated_delta+
-            CASE window_seconds WHEN 18000 THEN $3::float8 ELSE $4::float8 END, updated_at=clock_timestamp()
+            CASE window_seconds WHEN 18000 THEN $3::float8 WHEN 604800 THEN $4::float8 ELSE 0.0 END, updated_at=clock_timestamp()
             WHERE account_id=$1 AND model_group=$2 AND window_seconds IN (18000,604800)";
         sqlx::query(sql)
             .bind(account)
@@ -150,7 +152,15 @@ pub struct ProbeSnapshot<'a> {
     pub is_allowed: bool,
 }
 
+fn validate_window_seconds(window_seconds: i32) -> Result<(), DbError> {
+    if !(MIN_WINDOW_SECONDS..=MAX_WINDOW_SECONDS).contains(&window_seconds) {
+        return Err(DbError::Invalid("window_seconds"));
+    }
+    Ok(())
+}
+
 pub async fn apply_probe_snapshot(pool: &PgPool, p: &ProbeSnapshot<'_>) -> Result<bool, DbError> {
+    validate_window_seconds(p.window_seconds)?;
     let mut tx = begin(pool).await?;
     let changed = apply_snapshot(&mut tx, p, Some(p.quota_scope_id), Some(p.is_allowed)).await?;
     tx.commit().await?;
@@ -165,6 +175,9 @@ pub async fn apply_leased_probe(
     snapshots: &[ProbeSnapshot<'_>],
     allowed: Option<bool>,
 ) -> Result<(), DbError> {
+    for p in snapshots {
+        validate_window_seconds(p.window_seconds)?;
+    }
     let mut tx = begin(pool).await?;
     let live=sqlx::query_scalar::<_,bool>("SELECT lease_purpose='probe' AND clock_timestamp()<expires_at FROM account_leases
         WHERE id=$1 AND owner_instance=$2 AND generation=$3 AND state='ACTIVE' AND account_id=$4 FOR UPDATE")
@@ -188,9 +201,7 @@ async fn apply_snapshot(
     scope: Option<&str>,
     allowed: Option<bool>,
 ) -> Result<bool, DbError> {
-    if !matches!(p.window_seconds, FIVE_HOURS | SEVEN_DAYS) {
-        return Err(DbError::Invalid("window_seconds"));
-    }
+    validate_window_seconds(p.window_seconds)?;
     // Take the FK lock before inserting a missing window. Dispatchers take
     // the account lock before waiting for the same unique index entry.
     sqlx::query("SELECT id FROM cli_accounts WHERE id=$1 FOR KEY SHARE")
@@ -213,7 +224,7 @@ async fn apply_snapshot(
         provider_reported_used=$6, last_probed_at=$7, window_generation=window_generation+
         CASE WHEN $8::timestamptz IS NOT NULL AND (resets_at IS NULL OR $8>resets_at) THEN 1 ELSE 0 END,
         resets_at=$8,is_allowed=COALESCE($9,is_allowed),updated_at=clock_timestamp(),estimated_delta=(SELECT COALESCE(SUM(
-        CASE WHEN $3=18000 THEN estimated_5h_delta ELSE estimated_7d_delta END),0) FROM attempt_usage_log
+        CASE WHEN $3=18000 THEN estimated_5h_delta WHEN $3=604800 THEN estimated_7d_delta ELSE 0.0 END),0) FROM attempt_usage_log
         WHERE account_id=$1 AND model_group=$2 AND created_at>$7)
         WHERE account_id=$1 AND model_group=$2 AND window_seconds=$3 AND (last_probed_at IS NULL OR $7>last_probed_at)";
     let changed = sqlx::query(sql)
@@ -253,4 +264,43 @@ pub async fn apply_quota_cooldown(
         .rows_affected();
     tx.commit().await?;
     Ok(changed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn apply_probe_snapshot_rejects_out_of_range_window_seconds()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://localhost/nonexistent")?;
+        pool.close().await;
+        let account_id = AccountId::new_v4();
+        let now = Utc::now();
+        for bad in [0, -1, 59, 2_678_401] {
+            let err = apply_probe_snapshot(
+                &pool,
+                &ProbeSnapshot {
+                    account_id,
+                    model_group: "gemini",
+                    window_seconds: bad,
+                    quota_scope_id: "scope",
+                    window_state: "ACTIVE",
+                    reported_used: 0.25,
+                    probed_at: now,
+                    resets_at: None,
+                    is_allowed: true,
+                },
+            )
+            .await;
+            assert!(
+                matches!(err, Err(DbError::Invalid("window_seconds"))),
+                "expected Invalid(window_seconds) for {bad}, got: {err:?}"
+            );
+        }
+        let migration = include_str!("../../../migrations/0001_init_accounts_and_leases.sql");
+        assert!(migration.contains("CHECK (window_seconds BETWEEN 60 AND 2678400)"));
+        Ok(())
+    }
 }

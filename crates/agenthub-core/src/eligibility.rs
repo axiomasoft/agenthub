@@ -111,6 +111,7 @@ pub fn evaluate_candidate(
         .explicit_model
         .as_deref()
         .is_some_and(|model| model != target_model)
+        || crate::models::is_banned_model_id(target_model)
         || !account.allows_model(target_model)
     {
         return Err(PolicyDenyReason::ModelDenied(target_model.to_owned()));
@@ -123,7 +124,7 @@ pub fn check_model_effort(
     model: &str,
     effort: Option<crate::models::ReasoningEffort>,
 ) -> Result<(), PolicyDenyReason> {
-    if model != target.model_id {
+    if model != target.model_id || crate::models::is_banned_model_id(model) {
         return Err(PolicyDenyReason::ModelDenied(model.to_owned()));
     }
     if effort.is_some_and(|value| !target.allowed_efforts.contains(&value)) {

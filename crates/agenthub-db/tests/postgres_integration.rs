@@ -1943,3 +1943,141 @@ async fn migration_0002_and_0007_constraints_and_dedicated_listeners() -> TestRe
 
     db.close().await
 }
+
+#[tokio::test]
+async fn round2_mixed_windows_20m_slot_hold_banned_models_and_six_api_seed() -> TestResult {
+    let db = Database::open().await?;
+    let tenant = TenantId::new_v4();
+    let acc = profile(&db.pool, tenant).await?;
+    let now = Utc::now();
+
+    // Finding 12: Exact 6 active 2026 metered API models enabled on fresh seed (gpt-6.1-sol disabled).
+    let seeded_api: Vec<(String, String)> = sqlx::query_as(
+        "SELECT provider, model_id FROM provider_models
+         WHERE provider IN ('openai', 'gemini') AND enabled = true AND pricing IS NOT NULL
+         ORDER BY provider, model_id",
+    )
+    .fetch_all(&db.pool)
+    .await?;
+    assert_eq!(
+        seeded_api,
+        vec![
+            ("gemini".into(), "gemini-4-hydrogen".into()),
+            ("gemini".into(), "gemini-4-neon".into()),
+            ("openai".into(), "gpt-6-luna".into()),
+            ("openai".into(), "gpt-6.1-terra".into()),
+            ("openai".into(), "gpt-6.2-astra".into()),
+            ("openai".into(), "gpt-6.2-sol".into()),
+        ]
+    );
+    let sol_enabled: bool = sqlx::query_scalar(
+        "SELECT enabled FROM provider_models WHERE provider='openai' AND model_id='gpt-6.1-sol'",
+    )
+    .fetch_one(&db.pool)
+    .await?;
+    assert!(!sol_enabled);
+
+    // Finding 9: put_model rejects banned models on live DB.
+    let banned = ProviderModel {
+        provider: "gemini".into(),
+        model_id: "gemini-4-argon".into(),
+        display_name: "Argon".into(),
+        allowed_efforts: vec![ReasoningEffort::Medium],
+        default_effort: Some(ReasoningEffort::Medium),
+        capabilities: ModelCapabilities {
+            schema_mode: SchemaMode::NativeInline,
+            max_native_schema_bytes: None,
+            fallback_schema_mode: None,
+            normalized_files: true,
+            supports_attachments: true,
+            raw_pdf_vision: true,
+            enforces_output_token_cap: true,
+            context_window_tokens: Some(1_048_576),
+            max_output_tokens: Some(65_536),
+        },
+        pricing: Some(serde_json::json!({
+            "currency": "USD",
+            "input_per_million_usd": "1.00",
+            "cached_input_per_million_usd": "0.10",
+            "output_per_million_usd": "2.00"
+        })),
+        quota_group: "gemini".into(),
+        enabled: true,
+        sort_order: 99,
+    };
+    assert!(matches!(
+        catalog::put_model(&db.pool, &banned).await,
+        Err(DbError::Invalid(_))
+    ));
+
+    // Finding 5: Mixed-window probe (3600s + 18000s + 604800s) persists all windows
+    // and only applies estimated_5h_delta / estimated_7d_delta to 18000 / 604800.
+    for (secs, used) in [(3_600, 0.15), (18_000, 0.30), (604_800, 0.45)] {
+        let changed = quotas::apply_probe_snapshot(
+            &db.pool,
+            &quotas::ProbeSnapshot {
+                account_id: acc.account_id,
+                model_group: "gemini",
+                window_seconds: secs,
+                quota_scope_id: "scope",
+                window_state: "ACTIVE",
+                reported_used: used,
+                probed_at: now,
+                resets_at: Some(now + TimeDelta::seconds(secs as i64)),
+                is_allowed: true,
+            },
+        )
+        .await?;
+        assert!(changed);
+    }
+    let stored_windows: Vec<(i32, f64)> = sqlx::query_as(
+        "SELECT window_seconds, provider_reported_used FROM account_quota_windows
+         WHERE account_id=$1 AND model_group='gemini' ORDER BY window_seconds",
+    )
+    .bind(acc.account_id.0)
+    .fetch_all(&db.pool)
+    .await?;
+    assert_eq!(
+        stored_windows,
+        vec![(3_600, 0.15), (18_000, 0.30), (604_800, 0.45)]
+    );
+
+    // Finding 8: release_api_slot holds UNKNOWN_OUTCOME slots for 20 minutes.
+    let api_acc = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO accounts(id, kind, provider, contract_tier, label)
+         VALUES ($1, 'api', 'openai', 'api_key_paid', 'api-20m-hold')",
+    )
+    .bind(api_acc)
+    .execute(&db.pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO api_accounts(account_id, adapter, origin, secret_ref, timeout_secs)
+         VALUES ($1, 'openai', 'https://api.openai.com', 'env:KEY', 1200)",
+    )
+    .bind(api_acc)
+    .execute(&db.pool)
+    .await?;
+    let job = new_api_job(&db.pool, tenant).await?;
+    let att = attempt();
+    let generation = dispatch_api(&db.pool, &job, api_acc.into(), &att, Decimal::new(5, 2)).await?;
+    let zero_usage = Usage::default();
+    let mut params = publication(job.job_id, att.id, "api-worker", generation, &zero_usage);
+    params.result = AttemptResult::UnknownOutcome;
+    params.cost_confirmed = false;
+    params.result_artifact_path = None;
+    lease::finalize_http_attempt_and_publish(&db.pool, &params).await?;
+    let hold_secs: f64 = sqlx::query_scalar(
+        "SELECT EXTRACT(EPOCH FROM (api_slot_release_at - finished_at))::float8
+         FROM execution_attempts WHERE id=$1",
+    )
+    .bind(att.id.0)
+    .fetch_one(&db.pool)
+    .await?;
+    assert!(
+        (1190.0..=1210.0).contains(&hold_secs),
+        "expected ~1200s (20 min) slot hold, got {hold_secs}"
+    );
+
+    db.close().await
+}

@@ -4,7 +4,7 @@ use crate::{
     process::{bounded, record_identity},
     rpc::Wire,
     types::*,
-    warm_registry::LeaseHeartbeatHandle,
+    warm_registry::{LeaseHeartbeatHandle, WarmWorkerRegistry},
 };
 use agenthub_core::models::{AccountPolicy, ProviderKind};
 use agenthub_db::{
@@ -195,12 +195,29 @@ pub async fn probe_cancellable(
     rpc_timeout: Duration,
     stop: &tokio_util::sync::CancellationToken,
 ) -> Result<Option<ProbeResult>, DbError> {
+    probe_cancellable_with_warm(db, owner, sandbox, trigger, rpc_timeout, stop, None).await
+}
+
+pub async fn probe_cancellable_with_warm(
+    db: &PgPool,
+    owner: &ProfileOwner,
+    sandbox: &CliSandbox,
+    trigger: ProbeTrigger,
+    rpc_timeout: Duration,
+    stop: &tokio_util::sync::CancellationToken,
+    warm_workers: Option<&WarmWorkerRegistry>,
+) -> Result<Option<ProbeResult>, DbError> {
     if stop.is_cancelled() {
         return Err(DbError::Cancelled);
     }
     let account = agenthub_db::accounts::get(db, owner.account_id).await?;
     if !trigger.eligible(&account, Utc::now()) {
         return Ok(None);
+    }
+    if let Some(warm) = warm_workers {
+        warm.evict_account(owner.account_id)
+            .await
+            .map_err(|e| DbError::Io(std::io::Error::other(e)))?;
     }
     let (args, target, stdin_mode) = match account.provider {
         ProviderKind::Codex => (

@@ -361,6 +361,7 @@ else:
             codex_warm_thread_params: None,
             cli_env: Default::default(),
             effective_preset_hash: String::new(),
+            session_compatibility_hash: String::new(),
             tool_policy_hash: String::new(),
         },
     });

@@ -176,6 +176,7 @@ fn chain(exec: &Arc<SmetaRepairExecutor>, routes: &[Arc<HttpRoute>]) -> TestResu
         routes,
         Arc::new(HttpFallbackContextBuilder {
             compiled_system_prompt: "stable system prefix".into(),
+            base_contains_task: true,
         }),
     )?)
 }
@@ -419,6 +420,7 @@ async fn storage_and_lease_loss_never_dispatch_paid_http() -> TestResult {
         &[transport.route("paid")],
         Arc::new(HttpFallbackContextBuilder {
             compiled_system_prompt: "audit".into(),
+            base_contains_task: true,
         }),
     )?;
     assert!(matches!(

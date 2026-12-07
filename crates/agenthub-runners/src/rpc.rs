@@ -5,11 +5,12 @@ use std::sync::{Arc, Mutex as StdMutex};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     process::{ChildStdin, ChildStdout},
-    sync::Notify,
+    sync::mpsc,
     task::JoinHandle,
 };
 
 const STDERR_CAP_BYTES: usize = 64 * 1024;
+const AGY_ERROR_CHANNEL_CAPACITY: usize = 64;
 
 pub(crate) struct Wire {
     stdin: ChildStdin,
@@ -19,7 +20,7 @@ pub(crate) struct Wire {
     line: Vec<u8>,
     stderr: Option<JoinHandle<()>>,
     stderr_buf: Arc<StdMutex<Vec<u8>>>,
-    agy_error_notify: Arc<Notify>,
+    agy_error_rx: mpsc::Receiver<()>,
 }
 
 impl Wire {
@@ -42,9 +43,8 @@ impl Wire {
             .take()
             .ok_or_else(|| fault("missing stderr"))?;
         let stderr_buf = Arc::new(StdMutex::new(Vec::new()));
-        let agy_error_notify = Arc::new(Notify::new());
+        let (agy_error_tx, agy_error_rx) = mpsc::channel(AGY_ERROR_CHANNEL_CAPACITY);
         let buf_ref = stderr_buf.clone();
-        let notify_ref = agy_error_notify.clone();
         let stderr_task = tokio::spawn(async move {
             let mut reader = BufReader::new(stderr);
             let mut chunk = Vec::new();
@@ -73,7 +73,7 @@ impl Wire {
                     guard.extend_from_slice(&chunk[chunk.len() - take..]);
                 }
                 if has_agy_error {
-                    notify_ref.notify_waiters();
+                    let _ = agy_error_tx.try_send(());
                 }
             }
         });
@@ -85,7 +85,7 @@ impl Wire {
             limit,
             stderr: Some(stderr_task),
             stderr_buf,
-            agy_error_notify,
+            agy_error_rx,
         })
     }
     pub(crate) fn stderr_text(&self) -> String {
@@ -104,31 +104,38 @@ impl Wire {
         }
         self.stderr_text()
     }
-    pub(crate) fn agy_error_notifier(&self) -> Arc<Notify> {
-        self.agy_error_notify.clone()
-    }
     pub(crate) async fn send(&mut self, msg: Value) -> WireResult<()> {
         let mut data = msg.to_string().into_bytes();
         data.push(b'\n');
         self.stdin.write_all(&data).await.map_err(unknown)
     }
-    pub(crate) async fn read(&mut self) -> WireResult<Value> {
+    async fn read_frame(
+        stdout: &mut BufReader<ChildStdout>,
+        limit: u64,
+        line: &mut Vec<u8>,
+    ) -> WireResult<Value> {
         // read_until retains partial input when cancellation interrupts a frame.
-        (&mut self.stdout)
-            .take(
-                self.limit
-                    .saturating_add(1)
-                    .saturating_sub(self.line.len() as u64),
-            )
-            .read_until(b'\n', &mut self.line)
+        stdout
+            .take(limit.saturating_add(1).saturating_sub(line.len() as u64))
+            .read_until(b'\n', line)
             .await
             .map_err(unknown)?;
-        if self.line.len() as u64 > self.limit || self.line.last() != Some(&b'\n') {
+        if line.len() as u64 > limit || line.last() != Some(&b'\n') {
             return Err(unknown("truncated or oversized NDJSON frame"));
         }
-        let value = super::types::json(&self.line);
-        self.line.clear();
+        let value = super::types::json(line);
+        line.clear();
         value
+    }
+    pub(crate) async fn read(&mut self) -> WireResult<Value> {
+        Self::read_frame(&mut self.stdout, self.limit, &mut self.line).await
+    }
+    pub(crate) async fn read_or_agy_error(&mut self) -> WireResult<Result<Value, String>> {
+        tokio::select! {
+            biased;
+            Some(()) = self.agy_error_rx.recv() => Ok(Err(self.stderr_text())),
+            frame = Self::read_frame(&mut self.stdout, self.limit, &mut self.line) => frame.map(Ok),
+        }
     }
     pub(crate) async fn request(&mut self, method: &str, params: Value) -> WireResult<u64> {
         self.seq += 1;

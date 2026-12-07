@@ -244,6 +244,12 @@ pub(crate) fn prepare(
     require_native_schema: bool,
     raw_pdfs: &[crate::http_context::RawPdfAttachment],
 ) -> Result<ApiHttp, RunnerError> {
+    if agenthub_core::models::is_banned_model_id(&target.model_id) {
+        return Err(RunnerError::invalid_request(format!(
+            "API model '{}' is banned",
+            target.model_id
+        )));
+    }
     if !raw_pdfs.is_empty()
         && (!target.provider.supports_raw_pdf_vision() || !target.capabilities.raw_pdf_vision)
     {
@@ -911,11 +917,7 @@ pub(crate) async fn send(
 }
 
 fn is_blacklisted_model(model: &str) -> bool {
-    let lower = model.to_ascii_lowercase();
-    lower == "gemini-4-argon"
-        || lower.ends_with("-latest")
-        || lower.ends_with("-healthcare")
-        || lower.ends_with("-cyber")
+    agenthub_core::models::is_banned_model_id(model)
 }
 
 fn is_dated_snapshot(requested: &str, reported: &str) -> bool {
@@ -2512,6 +2514,7 @@ mod tests {
 
         let ctx_builder = crate::http_context::HttpFallbackContextBuilder {
             compiled_system_prompt: String::new(),
+            base_contains_task: false,
         };
         let base_req = ChatRequest::new(vec![]);
         let (built_req, raw_pdfs) =

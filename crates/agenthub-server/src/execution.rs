@@ -897,17 +897,18 @@ async fn execute(
         job.schema_sha256 = Some(storage::digest(&serde_json::to_vec(schema)?));
     }
 
-    let request = match read_artifact(
+    let (request, base_contains_task) = match read_artifact(
         &upload,
         Path::new(CHAT),
         app.cfg.server.max_request_body_bytes,
     ) {
-        Ok(bytes) => serde_json::from_slice::<ChatRequest>(&bytes)?,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+        Ok(bytes) => (serde_json::from_slice::<ChatRequest>(&bytes)?, true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => (
             ChatRequest::new(vec![ChatMessage::user(
                 agenthub_core::preset_compiler::BOOTSTRAP_PROMPT,
-            )])
-        }
+            )]),
+            false,
+        ),
         Err(error) => return Err(error.into()),
     };
     if row.request_body_sha256.is_some() || manifest.dialogue.is_some() {
@@ -1036,6 +1037,7 @@ async fn execute(
         &app.http_routes,
         Arc::new(HttpFallbackContextBuilder {
             compiled_system_prompt: preset.system_prompt,
+            base_contains_task,
         }),
         manifest
             .dialogue
@@ -1442,7 +1444,7 @@ async fn cli_routes(
             continue;
         }
         let model_group = target.quota_group;
-        let warm = account.provider == ProviderKind::Codex && compiled.warm_args.is_some();
+        let warm = supports_warm_dispatch(account.provider, &compiled);
         let candidate = candidate(app, &account, &model_group).await?;
         let sandbox = SandboxResources::new(app, bundle)?;
         resources.routes.push(Arc::new(CliRoute {
@@ -1458,6 +1460,13 @@ async fn cli_routes(
         resources.sandboxes.push(sandbox);
     }
     Ok(resources)
+}
+
+pub(crate) fn supports_warm_dispatch(
+    provider: ProviderKind,
+    compiled: &agenthub_core::preset_compiler::CompiledPreset,
+) -> bool {
+    matches!(provider, ProviderKind::Codex | ProviderKind::Agy) && compiled.warm_args.is_some()
 }
 
 type QuotaRow = (
@@ -1893,5 +1902,74 @@ mod tests {
             "## Attachments\n\n- `00000000-0000-0000-0000-000000000000` (primary): report.pdf"
         ));
         assert!(!md.contains("[{"));
+    }
+
+    #[test]
+    fn supports_warm_dispatch_enables_agy_and_codex_only() -> ServerResult<()> {
+        let mut preset = default_preset();
+        preset.preferred_models = [
+            (ProviderKind::Agy, "gemini-4-hydrogen".into()),
+            (ProviderKind::Codex, "gpt-6.1-sol".into()),
+            (ProviderKind::Claude, "sonnet".into()),
+            (ProviderKind::Gemini, "gemini-2.5-pro".into()),
+            (ProviderKind::Grok, "grok-4.7".into()),
+        ]
+        .into_iter()
+        .collect();
+        let tenant = TenantContext {
+            routing_policy: RoutingPolicy {
+                requested_account_id: None,
+                requested_effort: None,
+                failover_policy: agenthub_core::models::FailoverPolicy::None,
+                require_native_schema: false,
+                allowed_providers: vec![],
+                explicit_model: None,
+                requires_local_tools: false,
+                requires_raw_pdf_vision: false,
+                allow_external_egress: true,
+                allow_paid_fallback: false,
+                max_cost_usd: Default::default(),
+            },
+            project_instructions: String::new(),
+        };
+        for (provider, expected_warm) in [
+            (ProviderKind::Agy, true),
+            (ProviderKind::Codex, true),
+            (ProviderKind::Claude, false),
+            (ProviderKind::Gemini, false),
+            (ProviderKind::Grok, false),
+        ] {
+            let account = AccountPolicy {
+                account_id: Uuid::new_v4().into(),
+                provider,
+                contract_tier: agenthub_core::models::ContractTier::WorkspaceEnterprise,
+                node_id: "node".into(),
+                profile_dir: PathBuf::from("/tmp/profile"),
+                secret_ref: None,
+                status: AccountStatus::Active,
+                owner_tenant_id: None,
+                allowed_tenants: vec![],
+                allow_shared_tenants: true,
+                allow_auto_failover_on_429: false,
+                allow_background_probe: false,
+                allow_external_data_egress: true,
+                quota_scope_id: "scope".into(),
+                allowed_models: vec![],
+                denied_models: vec![],
+                max_reasoning_effort: None,
+                max_concurrency: 1,
+                lease_generation: 0,
+                auth_generation: 0,
+                cooldown_until: None,
+            };
+            let compiled =
+                PresetCompiler::compile(&account, &preset, &tenant, &serde_json::json!({}), 60)?;
+            assert_eq!(
+                supports_warm_dispatch(provider, &compiled),
+                expected_warm,
+                "unexpected warm dispatch decision for {provider:?}"
+            );
+        }
+        Ok(())
     }
 }

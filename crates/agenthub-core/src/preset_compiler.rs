@@ -92,6 +92,7 @@ pub struct CompiledPreset {
     pub codex_warm_thread_params: Option<Value>,
     pub cli_env: BTreeMap<String, String>,
     pub effective_preset_hash: String,
+    pub session_compatibility_hash: String,
     pub tool_policy_hash: String,
 }
 
@@ -220,7 +221,7 @@ impl PresetCompiler {
             .as_ref()
             .or_else(|| preset.preferred_models.get(&provider))
             .ok_or_else(|| DomainError::NoEligibleRoute(format!("no model for {provider:?}")))?;
-        if !account.allows_model(model) {
+        if crate::models::is_banned_model_id(model) || !account.allows_model(model) {
             return Err(DomainError::PolicyDenied(format!(
                 "model '{model}' is not allowed"
             )));
@@ -497,6 +498,23 @@ impl PresetCompiler {
         };
 
         let tool_policy_hash = sha256(&(provider, sandbox, &allowed_tools, skills, &mcp_servers))?;
+        let mut stable_files = files.clone();
+        stable_files.remove(std::path::Path::new("task_instructions.md"));
+        let session_compatibility_hash = sha256(&(
+            &preset.slug,
+            preset.version,
+            provider,
+            model,
+            effort,
+            routing,
+            overrides.routing_hint,
+            &tool_policy_hash,
+            &stable_files,
+            &schema_text,
+            preset.enable_smeta_validator,
+            preset.max_repair_turns,
+            &preset.methodology_config,
+        ))?;
         let effective_preset_hash = sha256(&(
             &preset.slug,
             preset.version,
@@ -529,6 +547,7 @@ impl PresetCompiler {
             codex_warm_thread_params,
             cli_env,
             effective_preset_hash,
+            session_compatibility_hash,
             tool_policy_hash,
         })
     }

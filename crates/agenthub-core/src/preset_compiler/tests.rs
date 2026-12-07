@@ -512,7 +512,11 @@ fn hashes_are_canonical_and_reflect_effective_changes_for_every_cli() -> TestRes
     for provider in PROVIDERS {
         let account = account(provider);
         let baseline = PresetCompiler::compile(&account, &preset, &tenant, &args_a, 31)?;
-        for hash in [&baseline.effective_preset_hash, &baseline.tool_policy_hash] {
+        for hash in [
+            &baseline.effective_preset_hash,
+            &baseline.session_compatibility_hash,
+            &baseline.tool_policy_hash,
+        ] {
             assert_eq!(hex::decode(hash)?.len(), 32);
         }
         preset.allowed_tools.reverse();
@@ -520,6 +524,10 @@ fn hashes_are_canonical_and_reflect_effective_changes_for_every_cli() -> TestRes
         let same = PresetCompiler::compile(&account, &preset, &tenant, &args_b, 17)?;
         assert_eq!(baseline.files_to_stage, same.files_to_stage);
         assert_eq!(baseline.effective_preset_hash, same.effective_preset_hash);
+        assert_eq!(
+            baseline.session_compatibility_hash,
+            same.session_compatibility_hash
+        );
         assert_eq!(baseline.tool_policy_hash, same.tool_policy_hash);
 
         let mut request = args_a.clone();
@@ -529,6 +537,10 @@ fn hashes_are_canonical_and_reflect_effective_changes_for_every_cli() -> TestRes
             baseline.effective_preset_hash,
             changed_task.effective_preset_hash
         );
+        assert_eq!(
+            baseline.session_compatibility_hash,
+            changed_task.session_compatibility_hash
+        );
         assert_eq!(baseline.tool_policy_hash, changed_task.tool_policy_hash);
 
         request = args_a.clone();
@@ -537,6 +549,10 @@ fn hashes_are_canonical_and_reflect_effective_changes_for_every_cli() -> TestRes
         assert_ne!(
             baseline.effective_preset_hash,
             changed_schema.effective_preset_hash
+        );
+        assert_ne!(
+            baseline.session_compatibility_hash,
+            changed_schema.session_compatibility_hash
         );
         assert_eq!(baseline.tool_policy_hash, changed_schema.tool_policy_hash);
 
@@ -549,6 +565,10 @@ fn hashes_are_canonical_and_reflect_effective_changes_for_every_cli() -> TestRes
         assert_ne!(
             baseline.effective_preset_hash,
             changed_tools.effective_preset_hash
+        );
+        assert_ne!(
+            baseline.session_compatibility_hash,
+            changed_tools.session_compatibility_hash
         );
         assert_ne!(baseline.tool_policy_hash, changed_tools.tool_policy_hash);
 
@@ -641,5 +661,29 @@ fn compile_for_target_requires_both_provider_and_target_raw_pdf_vision() -> Test
         ),
         Err(DomainError::PolicyDenied(_))
     ));
+    Ok(())
+}
+
+#[test]
+fn compiler_rejects_banned_models() -> TestResult {
+    let preset: AgentPreset = toml::from_str(ARCHITECT_PRESET)?;
+    let mut tenant = tenant();
+    let agy_account = account(ProviderKind::Agy);
+    for banned in [
+        "gemini-4-argon",
+        "models/gemini-4-argon",
+        "gemini-4-hydrogen-latest",
+        "gemini-4-hydrogen-healthcare",
+        "gemini-4-hydrogen-cyber",
+    ] {
+        tenant.routing_policy.explicit_model = Some(banned.into());
+        assert!(
+            matches!(
+                PresetCompiler::compile(&agy_account, &preset, &tenant, &json!({}), 31),
+                Err(DomainError::PolicyDenied(_))
+            ),
+            "expected PolicyDenied for {banned}"
+        );
+    }
     Ok(())
 }

@@ -58,6 +58,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
 /// Reads only artifacts named in the immutable, verified manifest.
 pub struct HttpFallbackContextBuilder {
     pub compiled_system_prompt: String,
+    pub base_contains_task: bool,
 }
 impl HttpFallbackContextBuilder {
     pub fn build(
@@ -118,11 +119,12 @@ impl HttpFallbackContextBuilder {
         let manifest = read(Path::new("manifest.json"), max_chars)?;
         let parsed: Manifest = serde_json::from_str(&manifest)
             .map_err(|e| RunnerError::invalid_request(e.to_string()))?;
-        let chat_only = parsed.files.as_ref().is_some_and(|files| files.is_empty())
-            && !base.messages.is_empty();
+        let base_has_task = self.base_contains_task && !base.messages.is_empty();
+        let chat_only =
+            parsed.files.as_ref().is_some_and(|files| files.is_empty()) && base_has_task;
         let mut context = if chat_only {
             String::new()
-        } else if !base.messages.is_empty() {
+        } else if base_has_task {
             format!("manifest.json\n{manifest}\n")
         } else {
             let task = read(Path::new("task_instructions.md"), max_chars)?;
@@ -255,6 +257,7 @@ mod tests {
 
         let builder = HttpFallbackContextBuilder {
             compiled_system_prompt: "system prompt".into(),
+            base_contains_task: true,
         };
         let job = test_job(dir.path().to_path_buf());
         let base = ChatRequest::new(vec![ChatMessage::user("UNIQUE_PROMPT_CANARY")]);
@@ -288,6 +291,7 @@ mod tests {
 
         let builder = HttpFallbackContextBuilder {
             compiled_system_prompt: "system prompt".into(),
+            base_contains_task: false,
         };
         let job = test_job(dir.path().to_path_buf());
         let base = ChatRequest::new(vec![]);
@@ -295,6 +299,54 @@ mod tests {
 
         assert_eq!(req.messages.len(), 2);
         let context_msg = &req.messages[1].content;
+        assert!(context_msg.contains("task_instructions.md"));
+        assert!(context_msg.contains("UNIQUE_PROMPT_CANARY"));
+        assert!(context_msg.contains("manifest.json"));
+        assert!(context_msg.contains("normalized content"));
+        Ok(())
+    }
+
+    #[test]
+    fn multipart_document_submission_with_bootstrap_prompt_includes_task_instructions_once()
+    -> TestResult {
+        let dir = tempfile::tempdir()?;
+        fs::create_dir(dir.path().join("normalized"))?;
+        fs::write(dir.path().join("normalized/doc.txt"), "normalized content")?;
+        fs::write(
+            dir.path().join("manifest.json"),
+            r#"{"files":[{"file_id":"f1"}],"normalized_artifacts":[{"path":"/workspace/normalized/doc.txt"}]}"#,
+        )?;
+        fs::write(
+            dir.path().join("task_instructions.md"),
+            "UNIQUE_PROMPT_CANARY",
+        )?;
+
+        let builder = HttpFallbackContextBuilder {
+            compiled_system_prompt: "system prompt".into(),
+            base_contains_task: false,
+        };
+        let job = test_job(dir.path().to_path_buf());
+        let base = ChatRequest::new(vec![ChatMessage::user(
+            agenthub_core::preset_compiler::BOOTSTRAP_PROMPT,
+        )]);
+        let req = builder.build(&job, &base, "gpt-6.1-sol", 128_000)?;
+
+        let task_hits: usize = req
+            .messages
+            .iter()
+            .map(|m| m.content.matches("UNIQUE_PROMPT_CANARY").count())
+            .sum();
+        assert_eq!(
+            task_hits, 1,
+            "multipart submission must include task_instructions.md exactly once: {:?}",
+            req.messages
+        );
+        let context_msg = req
+            .messages
+            .last()
+            .ok_or("missing context message")?
+            .content
+            .as_str();
         assert!(context_msg.contains("task_instructions.md"));
         assert!(context_msg.contains("UNIQUE_PROMPT_CANARY"));
         assert!(context_msg.contains("manifest.json"));
@@ -316,6 +368,7 @@ mod tests {
 
         let builder = HttpFallbackContextBuilder {
             compiled_system_prompt: "system prompt".into(),
+            base_contains_task: true,
         };
         let job = test_job(dir.path().to_path_buf());
         let base = ChatRequest::new(vec![ChatMessage::user("UNIQUE_PROMPT_CANARY")]);

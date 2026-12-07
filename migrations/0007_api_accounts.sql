@@ -167,7 +167,7 @@ CREATE INDEX execution_attempts_api_slot_expiry ON execution_attempts (account_i
 CREATE FUNCTION release_api_slot() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
     IF NEW.status = 'UNKNOWN_OUTCOME' THEN
-        NEW.api_slot_release_at := clock_timestamp() + interval '10 minutes';
+        NEW.api_slot_release_at := clock_timestamp() + interval '20 minutes';
     ELSE
         -- Match dispatch's lock order before the usage log takes its account FK lock.
         PERFORM 1 FROM accounts WHERE id=OLD.account_id FOR KEY SHARE;

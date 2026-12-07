@@ -188,15 +188,9 @@ pub(crate) async fn invoke_cold_with_fence(
             wait
         )?;
         let msg = String::from_utf8_lossy(&err);
-        if req.account.provider == ProviderKind::Agy
-            && status.code() == Some(3)
-            && !msg.lines().any(|s| s.starts_with("AGY_ERROR:"))
-        {
-            return Err(wire_error(
-                req,
-                "RESOURCE_EXHAUSTED",
-                &serde_json::Value::Null,
-            ));
+        if req.account.provider == ProviderKind::Agy && status.code() == Some(3) {
+            let detail = parse_agy_error_detail(&msg).unwrap_or_default();
+            return Err(wire_error(req, "RESOURCE_EXHAUSTED", &detail));
         }
         let process_failed =
             !status.success() || out.is_empty() || msg.lines().any(|s| s.starts_with("AGY_ERROR:"));
@@ -258,5 +252,118 @@ pub(crate) async fn record_identity(
         Ok(())
     } else {
         Err(CliInvokeError::LeaseLost)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_fixtures;
+    use agenthub_core::{
+        TenantId,
+        config::CgroupMode,
+        models::AgentPreset,
+        preset_compiler::{BOOTSTRAP_PROMPT, PresetCompiler, TenantContext},
+    };
+    use agenthub_sandbox::{CgroupManager, CliBundleMount};
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+    #[tokio::test]
+    async fn cold_agy_exit_3_with_non_429_agy_error_returns_quota_refusal() -> TestResult {
+        for (stderr_line, expected_group, expected_retry) in [
+            (
+                r#"AGY_ERROR: {"canonical_status":"INTERNAL","error_code":500,"model_group":"claude_gpt","retry_after_seconds":75}"#,
+                Some("claude_gpt"),
+                Some(75u64),
+            ),
+            ("AGY_ERROR: generic stderr message", None, None),
+        ] {
+            let root = tempfile::tempdir()?;
+            let dir = root.path();
+            for sub in ["bundle", "home", "profile", "snapshot", "out"] {
+                fs::create_dir(dir.join(sub))?;
+            }
+            fs::write(
+                dir.join("bundle/cli"),
+                format!("echo '{stderr_line}' >&2\nexit 3\n"),
+            )?;
+            fs::set_permissions(dir.join("bundle/cli"), fs::Permissions::from_mode(0o700))?;
+            let bwrap = dir.join("bwrap");
+            fs::write(
+                &bwrap,
+                "#!/bin/bash\nset -eu\ndir=\"$(dirname \"$0\")\"\nwhile [ \"$1\" != -- ]; do shift; done\nshift 2\nexec bash \"$dir/bundle/cli\" \"$@\"\n",
+            )?;
+            fs::set_permissions(&bwrap, fs::Permissions::from_mode(0o700))?;
+
+            let mut account = test_fixtures::account(ProviderKind::Agy, dir.join("profile"));
+            account.quota_scope_id = "scope-agy".into();
+            let routing_policy = test_fixtures::routing_policy(vec![ProviderKind::Agy]);
+            let preset: AgentPreset = serde_json::from_value(serde_json::json!({
+                "slug": "test",
+                "version": 1,
+                "title": "Test",
+                "system_prompt": "sys",
+                "preferred_models": {"agy": "gemini-4-hydrogen"},
+                "reasoning_effort": "medium",
+                "max_reasoning_effort": "high",
+                "sandbox_policy": "doc_read",
+                "allowed_tools": [],
+            }))?;
+            let compiled_preset = PresetCompiler::compile(
+                &account,
+                &preset,
+                &TenantContext {
+                    routing_policy: routing_policy.clone(),
+                    project_instructions: String::new(),
+                },
+                &serde_json::json!({}),
+                60,
+            )?;
+            let sandbox = CliSandbox {
+                bwrap_bin: bwrap,
+                bundle: CliBundleMount {
+                    host_bundle_dir: dir.join("bundle"),
+                    entrypoint_rel: "cli".into(),
+                },
+                ephemeral_home: dir.join("home"),
+                out_dir: dir.join("out"),
+                uid: 1000,
+                scratch_size_bytes: 1 << 20,
+                cgroups: CgroupManager::with_mode(dir.join("cg"), CgroupMode::FallbackPgroup)?,
+                leaf: None,
+                termination_grace: Duration::from_millis(50),
+                max_result_artifact_bytes: 1 << 20,
+            };
+            let job_ctx = test_fixtures::job_context(
+                account.owner_tenant_id.unwrap_or_else(TenantId::new_v4),
+                dir.join("snapshot"),
+                routing_policy,
+            );
+            let req = CliInvokeRequest {
+                lease: test_fixtures::lease(account.account_id),
+                account,
+                job_ctx: std::sync::Arc::new(job_ctx),
+                compiled_preset,
+                prompt_turn_text: BOOTSTRAP_PROMPT.into(),
+                remaining_deadline: Duration::from_secs(10),
+                cancel_token: tokio_util::sync::CancellationToken::new(),
+                quota_scope_id: "scope-agy".into(),
+            };
+            let err = invoke_cold(&req, &sandbox).await;
+            assert!(
+                matches!(
+                    err,
+                    Err(CliInvokeError::QuotaRefusal {
+                        ref model_group,
+                        retry_after_secs,
+                        ..
+                    }) if model_group.as_deref() == expected_group && retry_after_secs == expected_retry
+                ),
+                "expected QuotaRefusal for exit code 3 with stderr '{stderr_line}', got: {err:?}"
+            );
+        }
+        Ok(())
     }
 }

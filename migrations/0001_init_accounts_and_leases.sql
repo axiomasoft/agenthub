@@ -96,7 +96,7 @@ CREATE INDEX idx_account_leases_expiry
 CREATE TABLE account_quota_windows (
     account_id              UUID NOT NULL REFERENCES cli_accounts(id) ON DELETE CASCADE,
     model_group             TEXT NOT NULL,
-    window_seconds          INT NOT NULL CHECK (window_seconds > 0),
+    window_seconds          INT NOT NULL CHECK (window_seconds BETWEEN 60 AND 2678400),
     quota_scope_id          TEXT NOT NULL,
     window_state            TEXT NOT NULL DEFAULT 'UNKNOWN'
                             CHECK (window_state IN ('UNKNOWN', 'NOT_APPLICABLE', 'ACTIVE')),

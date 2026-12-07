@@ -136,10 +136,21 @@ pub async fn create_account(
         auth_generation: 0,
         cooldown_until: None,
     };
-    accounts::create(&app.db, &policy, &body.email_label).await?;
-    if body.provider == ProviderKind::Agy {
+    let created_dir = if body.provider == ProviderKind::Agy {
         crate::storage::private_dir(&policy.profile_dir).await?;
-        agenthub_auth::codex_device::configure_agy_settings(&policy.profile_dir)?;
+        if let Err(err) = agenthub_auth::codex_device::configure_agy_settings(&policy.profile_dir) {
+            let _ = crate::storage::remove_dir(&policy.profile_dir).await;
+            return Err(err.into());
+        }
+        true
+    } else {
+        false
+    };
+    if let Err(err) = accounts::create(&app.db, &policy, &body.email_label).await {
+        if created_dir {
+            let _ = crate::storage::remove_dir(&policy.profile_dir).await;
+        }
+        return Err(err.into());
     }
     let created_at: chrono::DateTime<Utc> =
         sqlx::query_scalar("SELECT created_at FROM cli_accounts WHERE id=$1")
@@ -206,13 +217,14 @@ pub async fn probe(State(app): State<App>, Path(id): Path<Uuid>) -> Result<Json<
             .map_err(|_| ApiError::internal())?,
     };
     let deadline = std::time::Duration::from_secs(app.cfg.timeouts.probe_rpc_timeout_secs);
-    let result = prober::probe_cancellable(
+    let result = prober::probe_cancellable_with_warm(
         &app.db,
         &owner,
         &sandbox.sandbox,
         ProbeTrigger::Admin,
         deadline,
         &app.stop,
+        Some(&app.warm_workers),
     )
     .await?;
     let windows: Vec<_> = result.into_iter().flat_map(|result|result.windows)
@@ -620,4 +632,59 @@ pub async fn delete_policy(
 ) -> Result<StatusCode> {
     agenthub_db::catalog::delete_policy(&app.db, id.into(), &model).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn create_account_initializes_agy_profile_before_touching_database()
+    -> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let dir = tempfile::tempdir()?;
+        let blocked_profiles_root = dir.path().join("profiles-is-a-file");
+        std::fs::write(&blocked_profiles_root, b"not-a-directory")?;
+
+        let mut cfg: agenthub_core::config::AgentHubConfig =
+            toml::from_str(include_str!("../../../../config/agenthub.example.toml"))?;
+        cfg.server.node_id = "node-test".into();
+        cfg.storage.profiles_dir = blocked_profiles_root;
+
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://localhost/nonexistent")?;
+        pool.close().await;
+        let app = crate::app_for_config(cfg.clone(), pool)?;
+
+        let body = serde_json::json!({
+            "provider": "agy",
+            "contract_tier": "personal_subscription",
+            "email_label": "agy-fail-test@example.com",
+            "node_id": "node-test",
+            "owner_tenant_id": Uuid::new_v4(),
+            "default_quota_scope_id": "scope-gemini"
+        });
+        let err = create_account(State(app), Ok(Json(serde_json::from_value(body.clone())?)))
+            .await
+            .err()
+            .ok_or("expected profile init failure")?;
+        // Failed on filesystem profile initialization, NOT on the closed database pool.
+        assert_ne!(err.code, "storage_unavailable");
+
+        // When profile init succeeds but DB insert fails, the created profile directory is cleaned up.
+        let mut cfg2 = cfg;
+        cfg2.storage.profiles_dir = dir.path().join("profiles-ok");
+        std::fs::create_dir(&cfg2.storage.profiles_dir)?;
+        let pool2 = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://localhost/nonexistent")?;
+        pool2.close().await;
+        let app2 = crate::app_for_config(cfg2.clone(), pool2)?;
+        let resp2 = create_account(State(app2), Ok(Json(serde_json::from_value(body)?))).await;
+        assert!(resp2.is_err());
+        assert_eq!(
+            std::fs::read_dir(&cfg2.storage.profiles_dir)?.count(),
+            0,
+            "profile directory must be cleaned up when DB insert fails"
+        );
+        Ok(())
+    }
 }

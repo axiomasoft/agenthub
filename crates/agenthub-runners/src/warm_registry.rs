@@ -9,7 +9,7 @@ use agenthub_db::lease::{LeaseFence, heartbeat_lease};
 use agenthub_sandbox::{ManagedChild, StdinMode};
 use dashmap::DashMap;
 use sqlx::PgPool;
-use std::{sync::Arc, time::Duration};
+use std::{path::PathBuf, sync::Arc, time::Duration};
 use tokio::{
     sync::Mutex,
     task::JoinHandle,
@@ -18,33 +18,82 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum WarmOwner {
+    Job(JobId),
+    Session {
+        tenant_id: TenantId,
+        session_id: String,
+    },
+}
+
+impl WarmOwner {
+    pub fn from_job(job: &agenthub_core::models::JobContext) -> Self {
+        match &job.session_affinity {
+            Some(session_id) => Self::Session {
+                tenant_id: job.tenant_id,
+                session_id: session_id.clone(),
+            },
+            None => Self::Job(job.job_id),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct WorkspaceIdentity {
+    pub snapshot_dir: PathBuf,
+    pub snapshot_sha256: String,
+    pub out_dir: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct WarmWorkerKey {
-    pub tenant_id: TenantId,
-    pub session_or_job_id: String,
+    pub owner: WarmOwner,
     pub account_id: AccountId,
     pub auth_generation: i64,
     pub provider: ProviderKind,
     pub model: String,
-    pub effective_preset_hash: String,
+    pub session_compatibility_hash: String,
     pub schema_hash: Option<String>,
     pub tool_policy_hash: String,
+    pub workspace_identity: WorkspaceIdentity,
 }
-impl From<&CliInvokeRequest> for WarmWorkerKey {
-    fn from(r: &CliInvokeRequest) -> Self {
+
+impl WarmWorkerKey {
+    pub fn for_request(r: &CliInvokeRequest, sandbox: &CliSandbox) -> Self {
         Self {
-            tenant_id: r.job_ctx.tenant_id,
-            session_or_job_id: r
-                .job_ctx
-                .session_affinity
-                .clone()
-                .unwrap_or_else(|| r.job_ctx.job_id.to_string()),
+            owner: WarmOwner::from_job(&r.job_ctx),
             account_id: r.account.account_id,
             auth_generation: r.account.auth_generation,
             provider: r.account.provider,
             model: r.compiled_preset.model.clone(),
-            effective_preset_hash: r.compiled_preset.effective_preset_hash.clone(),
+            session_compatibility_hash: r.compiled_preset.session_compatibility_hash.clone(),
             schema_hash: r.job_ctx.schema_sha256.clone(),
             tool_policy_hash: r.compiled_preset.tool_policy_hash.clone(),
+            workspace_identity: WorkspaceIdentity {
+                snapshot_dir: r.job_ctx.snapshot_dir.clone(),
+                snapshot_sha256: r.job_ctx.snapshot_sha256.clone(),
+                out_dir: sandbox.out_dir.clone(),
+            },
+        }
+    }
+}
+
+impl From<&CliInvokeRequest> for WarmWorkerKey {
+    fn from(r: &CliInvokeRequest) -> Self {
+        Self {
+            owner: WarmOwner::from_job(&r.job_ctx),
+            account_id: r.account.account_id,
+            auth_generation: r.account.auth_generation,
+            provider: r.account.provider,
+            model: r.compiled_preset.model.clone(),
+            session_compatibility_hash: r.compiled_preset.session_compatibility_hash.clone(),
+            schema_hash: r.job_ctx.schema_sha256.clone(),
+            tool_policy_hash: r.compiled_preset.tool_policy_hash.clone(),
+            workspace_identity: WorkspaceIdentity {
+                snapshot_dir: r.job_ctx.snapshot_dir.clone(),
+                snapshot_sha256: r.job_ctx.snapshot_sha256.clone(),
+                out_dir: r.job_ctx.out_dir.clone(),
+            },
         }
     }
 }
@@ -136,9 +185,7 @@ impl WarmWorkerRegistry {
             .entries
             .iter()
             .filter(|e| {
-                e.key().session_or_job_id == key.session_or_job_id
-                    && e.key().account_id == key.account_id
-                    && e.key() != key
+                e.key().owner == key.owner && e.key().account_id == key.account_id && e.key() != key
             })
             .map(|e| e.key().clone())
             .collect();
@@ -275,7 +322,7 @@ impl WarmWorkerRegistry {
                 stage: TimeoutStage::JobDeadline,
             });
         }
-        let key = WarmWorkerKey::from(req);
+        let key = WarmWorkerKey::for_request(req, sandbox);
         let slot = self.get_or_spawn(req, sandbox, &key).await?;
         let mut guard = slot.worker.lock().await;
         let worker = guard.as_mut().ok_or_else(|| fault("worker evicted"))?;
@@ -332,37 +379,30 @@ impl WarmWorkerRegistry {
                         }
                         return Err(err);
                     }
-                    let agy_error_notify = worker.wire.agy_error_notifier();
                     loop {
-                        tokio::select! {
-                            biased;
-                            () = agy_error_notify.notified() => {
-                                let stderr = worker.wire.stderr_text();
+                        match worker.wire.read_or_agy_error().await {
+                            Ok(Ok(event)) => {
+                                if event["event"] == "result" {
+                                    return agy::parse(req, &event);
+                                }
+                                if event["event"] == "error"
+                                    || event["type"] == "error"
+                                    || matches!(event["status"].as_str(), Some("ERROR" | "FAILED"))
+                                {
+                                    return agy::parse(req, &event);
+                                }
+                            }
+                            Ok(Err(stderr)) => {
                                 if let Some(classified) = classify_agy_stderr(req, &stderr, true) {
                                     return Err(classified);
                                 }
                             }
-                            r = worker.wire.read() => {
-                                match r {
-                                    Ok(event) => {
-                                        if event["event"] == "result" {
-                                            return agy::parse(req, &event);
-                                        }
-                                        if event["event"] == "error"
-                                            || event["type"] == "error"
-                                            || matches!(event["status"].as_str(), Some("ERROR" | "FAILED"))
-                                        {
-                                            return agy::parse(req, &event);
-                                        }
-                                    }
-                                    Err(err) => {
-                                        let stderr = worker.wire.drain_stderr().await;
-                                        if let Some(classified) = classify_agy_stderr(req, &stderr, true) {
-                                            return Err(classified);
-                                        }
-                                        return Err(err);
-                                    }
+                            Err(err) => {
+                                let stderr = worker.wire.drain_stderr().await;
+                                if let Some(classified) = classify_agy_stderr(req, &stderr, true) {
+                                    return Err(classified);
                                 }
+                                return Err(err);
                             }
                         }
                     }
@@ -431,11 +471,15 @@ impl WarmWorkerRegistry {
         }
         Ok(())
     }
-    async fn sweep(&self, session_or_job: Option<&str>, now: Option<Instant>) -> WireResult<()> {
+    async fn sweep_matching(
+        &self,
+        predicate: impl Fn(&WarmWorkerKey) -> bool,
+        now: Option<Instant>,
+    ) -> WireResult<()> {
         let slots: Vec<_> = self
             .entries
             .iter()
-            .filter(|e| session_or_job.is_none_or(|id| e.key().session_or_job_id == id))
+            .filter(|e| predicate(e.key()))
             .map(|e| (e.key().clone(), e.value().clone()))
             .collect();
         let mut result = Ok(());
@@ -451,18 +495,50 @@ impl WarmWorkerRegistry {
         }
         result
     }
-    pub async fn evict_job(&self, id: JobId) -> WireResult<()> {
-        let key = id.to_string();
-        self.sweep(Some(&key), None).await
+    pub async fn evict_account(&self, account_id: AccountId) -> WireResult<()> {
+        let _guard = self.policy_change.lock().await;
+        self.sweep_matching(|key| key.account_id == account_id, None)
+            .await
     }
-    pub async fn evict_session(&self, session_id: &str) -> WireResult<()> {
-        self.sweep(Some(session_id), None).await
+    pub async fn evict_account_except(
+        &self,
+        account_id: AccountId,
+        owner: &WarmOwner,
+    ) -> WireResult<()> {
+        let _guard = self.policy_change.lock().await;
+        self.sweep_matching(
+            |key| key.account_id == account_id && &key.owner != owner,
+            None,
+        )
+        .await
+    }
+    pub async fn evict_job(&self, id: JobId) -> WireResult<()> {
+        let _guard = self.policy_change.lock().await;
+        self.sweep_matching(|key| key.owner == WarmOwner::Job(id), None)
+            .await
+    }
+    pub async fn evict_session(&self, tenant_id: TenantId, session_id: &str) -> WireResult<()> {
+        let _guard = self.policy_change.lock().await;
+        self.sweep_matching(
+            |key| {
+                matches!(
+                    &key.owner,
+                    WarmOwner::Session {
+                        tenant_id: owner_tenant,
+                        session_id: owner_session,
+                    } if *owner_tenant == tenant_id && owner_session == session_id
+                )
+            },
+            None,
+        )
+        .await
     }
     pub async fn reap_idle_expired(&self, now: Instant) -> WireResult<()> {
-        self.sweep(None, Some(now)).await
+        self.sweep_matching(|_| true, Some(now)).await
     }
     pub async fn shutdown_all(&self) -> WireResult<()> {
-        self.sweep(None, None).await
+        let _guard = self.policy_change.lock().await;
+        self.sweep_matching(|_| true, None).await
     }
 }
 
@@ -498,8 +574,19 @@ mod tests {
 set -eu
 dir="$(dirname "$0")"
 echo "$$" >> "$dir/pids"
-while [ "$1" != -- ]; do shift; done
-shift 2
+workspace_src=""
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "--" ]; then
+    shift 2
+    break
+  elif [ "$1" = "--ro-bind" ] && [ "${3:-}" = "/workspace" ]; then
+    workspace_src="$2"
+    shift 3
+  else
+    shift
+  fi
+done
+export WORKSPACE_MOUNT="$workspace_src"
 exec bash "$dir/bundle/cli" "$@"
 "#,
         )?;
@@ -566,21 +653,27 @@ exec bash "$dir/bundle/cli" "$@"
 
     #[test]
     fn warm_worker_key_uses_session_id_or_falls_back_to_job_id() -> TestResult {
-        let (_root, _sandbox, mut req) = test_harness("exit 0", Some("session-42".into()))?;
-        let key1 = WarmWorkerKey::from(&req);
-        assert_eq!(key1.session_or_job_id, "session-42");
+        let (_root, sandbox, mut req) = test_harness("exit 0", Some("session-42".into()))?;
+        let key1 = WarmWorkerKey::for_request(&req, &sandbox);
+        assert_eq!(
+            key1.owner,
+            WarmOwner::Session {
+                tenant_id: req.job_ctx.tenant_id,
+                session_id: "session-42".into()
+            }
+        );
 
         std::sync::Arc::make_mut(&mut req.job_ctx).job_id = JobId::new_v4();
-        let key2 = WarmWorkerKey::from(&req);
+        let key2 = WarmWorkerKey::for_request(&req, &sandbox);
         assert_eq!(key1, key2);
 
         std::sync::Arc::make_mut(&mut req.job_ctx).session_affinity = None;
-        let key3 = WarmWorkerKey::from(&req);
-        assert_eq!(key3.session_or_job_id, req.job_ctx.job_id.to_string());
+        let key3 = WarmWorkerKey::for_request(&req, &sandbox);
+        assert_eq!(key3.owner, WarmOwner::Job(req.job_ctx.job_id));
         assert_ne!(key3, key1);
 
         std::sync::Arc::make_mut(&mut req.job_ctx).job_id = JobId::new_v4();
-        let key4 = WarmWorkerKey::from(&req);
+        let key4 = WarmWorkerKey::for_request(&req, &sandbox);
         assert_ne!(key3, key4);
         Ok(())
     }
@@ -637,6 +730,219 @@ exit 3
                 })
             ),
             "expected QuotaRefusal from warm AGY_ERROR, got: {err:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn warm_worker_reuses_process_across_turns_with_different_instructions() -> TestResult {
+        let script = r#"
+while IFS= read -r line; do
+  [ -z "$line" ] && continue
+  printf '{"event":"result","status":"SUCCESS","response":"ok","usage":{"input_tokens":10,"output_tokens":5}}\n'
+done
+"#;
+        let (root, sandbox, mut req) = test_harness(script, Some("dialogue-session".into()))?;
+        let preset: AgentPreset = serde_json::from_value(serde_json::json!({
+            "slug": "test",
+            "version": 1,
+            "title": "Test",
+            "system_prompt": "sys",
+            "preferred_models": {"agy": "gemini-4-hydrogen"},
+            "reasoning_effort": "medium",
+            "max_reasoning_effort": "high",
+            "sandbox_policy": "doc_read",
+            "allowed_tools": [],
+        }))?;
+        let tenant = TenantContext {
+            routing_policy: req.job_ctx.routing_policy.clone(),
+            project_instructions: String::new(),
+        };
+        req.compiled_preset = PresetCompiler::compile(
+            &req.account,
+            &preset,
+            &tenant,
+            &serde_json::json!({"instructions": "Turn 1 instructions"}),
+            60,
+        )?;
+        req.prompt_turn_text = "Turn 1 instructions".into();
+
+        let registry = WarmWorkerRegistry::new(Duration::from_secs(30));
+        let out1 = registry.invoke(&req, &sandbox).await?;
+        assert_eq!(out1.content, "ok");
+
+        req.compiled_preset = PresetCompiler::compile(
+            &req.account,
+            &preset,
+            &tenant,
+            &serde_json::json!({"instructions": "Turn 2 instructions"}),
+            60,
+        )?;
+        req.prompt_turn_text = "Turn 2 instructions".into();
+        let out2 = registry.invoke(&req, &sandbox).await?;
+        assert_eq!(out2.content, "ok");
+
+        let pids = fs::read_to_string(root.path().join("pids"))?;
+        assert_eq!(
+            pids.lines().count(),
+            1,
+            "warm worker must be reused when only per-turn instructions change"
+        );
+        registry.shutdown_all().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn warm_worker_recreates_sandbox_when_attachment_workspace_changes() -> TestResult {
+        let script = r#"
+marker=$(cat "$WORKSPACE_MOUNT/attachment.txt")
+while IFS= read -r line; do
+  [ -z "$line" ] && continue
+  printf '{"event":"result","status":"SUCCESS","response":"%s","usage":{"input_tokens":10,"output_tokens":5}}\n' "$marker"
+done
+"#;
+        let (root, sandbox, mut req) = test_harness(script, Some("attach-session".into()))?;
+        let snap1 = root.path().join("snapshot1");
+        let snap2 = root.path().join("snapshot2");
+        fs::create_dir(&snap1)?;
+        fs::create_dir(&snap2)?;
+        fs::write(snap1.join("attachment.txt"), "TURN_1_MARKER")?;
+        fs::write(snap2.join("attachment.txt"), "TURN_2_MARKER")?;
+
+        {
+            let ctx = std::sync::Arc::make_mut(&mut req.job_ctx);
+            ctx.snapshot_dir = snap1;
+            ctx.snapshot_sha256 = "sha-turn-1".into();
+        }
+        let registry = WarmWorkerRegistry::new(Duration::from_secs(30));
+        let out1 = registry.invoke(&req, &sandbox).await?;
+        assert_eq!(out1.content, "TURN_1_MARKER");
+
+        {
+            let ctx = std::sync::Arc::make_mut(&mut req.job_ctx);
+            ctx.job_id = JobId::new_v4();
+            ctx.snapshot_dir = snap2;
+            ctx.snapshot_sha256 = "sha-turn-2".into();
+        }
+        let out2 = registry.invoke(&req, &sandbox).await?;
+        assert_eq!(out2.content, "TURN_2_MARKER");
+        assert_ne!(out2.content, "TURN_1_MARKER");
+
+        let pids: Vec<u32> = fs::read_to_string(root.path().join("pids"))?
+            .lines()
+            .map(str::parse)
+            .collect::<Result<_, _>>()?;
+        assert_eq!(pids.len(), 2);
+        assert!(
+            !std::path::Path::new(&format!("/proc/{}", pids[0])).exists(),
+            "old warm worker must be terminated when workspace changes"
+        );
+        registry.shutdown_all().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn warm_agy_captures_immediate_stderr_error_while_streams_stay_open() -> TestResult {
+        let script = r#"
+echo 'AGY_ERROR: {"canonical_status":"RESOURCE_EXHAUSTED","error_code":429,"model_group":"gemini","retry_after_seconds":95}' >&2
+sleep 30
+"#;
+        let (_root, sandbox, req) = test_harness(script, None)?;
+        let registry = WarmWorkerRegistry::new(Duration::from_secs(10));
+        let err = timeout(Duration::from_secs(3), registry.invoke(&req, &sandbox))
+            .await
+            .map_err(|_| "timed out waiting for immediate AGY_ERROR")?;
+        assert!(
+            matches!(
+                err,
+                Err(CliInvokeError::QuotaRefusal {
+                    retry_after_secs: Some(95),
+                    ..
+                })
+            ),
+            "expected immediate QuotaRefusal while stdout/stderr stay open, got: {err:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn warm_registry_same_session_name_different_tenants_never_evict_each_other() -> TestResult
+    {
+        let script = r#"
+while IFS= read -r line; do
+  [ -z "$line" ] && continue
+  printf '{"event":"result","status":"SUCCESS","response":"ok","usage":{"input_tokens":10,"output_tokens":5}}\n'
+done
+"#;
+        let (root, sandbox, mut req_a) = test_harness(script, Some("shared-session".into()))?;
+        let mut req_b = req_a.clone();
+        let tenant_a = TenantId::new_v4();
+        let tenant_b = TenantId::new_v4();
+        std::sync::Arc::make_mut(&mut req_a.job_ctx).tenant_id = tenant_a;
+        std::sync::Arc::make_mut(&mut req_b.job_ctx).tenant_id = tenant_b;
+        std::sync::Arc::make_mut(&mut req_b.job_ctx).job_id = JobId::new_v4();
+
+        let registry = WarmWorkerRegistry::new(Duration::from_secs(30));
+        assert_eq!(registry.invoke(&req_a, &sandbox).await?.content, "ok");
+        assert_eq!(registry.invoke(&req_b, &sandbox).await?.content, "ok");
+
+        let pids: Vec<u32> = fs::read_to_string(root.path().join("pids"))?
+            .lines()
+            .map(str::parse)
+            .collect::<Result<_, _>>()?;
+        assert_eq!(pids.len(), 2);
+        assert!(
+            std::path::Path::new(&format!("/proc/{}", pids[0])).exists(),
+            "Tenant A warm worker must NOT be evicted by Tenant B"
+        );
+        assert!(
+            std::path::Path::new(&format!("/proc/{}", pids[1])).exists(),
+            "Tenant B warm worker must be alive"
+        );
+
+        registry.evict_session(tenant_a, "shared-session").await?;
+        assert!(
+            !std::path::Path::new(&format!("/proc/{}", pids[0])).exists(),
+            "Tenant A warm worker should stop on tenant-scoped eviction"
+        );
+        assert!(
+            std::path::Path::new(&format!("/proc/{}", pids[1])).exists(),
+            "Tenant B warm worker must remain alive after Tenant A eviction"
+        );
+        registry.shutdown_all().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn warm_worker_evict_account_confirms_termination_before_intervening_caller() -> TestResult
+    {
+        let script = r#"
+while IFS= read -r line; do
+  [ -z "$line" ] && continue
+  printf '{"event":"result","status":"SUCCESS","response":"ok","usage":{"input_tokens":10,"output_tokens":5}}\n'
+done
+"#;
+        let (root, sandbox, req) = test_harness(script, Some("session-1".into()))?;
+        let registry = WarmWorkerRegistry::new(Duration::from_secs(30));
+        registry.invoke(&req, &sandbox).await?;
+        let pid: u32 = fs::read_to_string(root.path().join("pids"))?
+            .trim()
+            .parse()?;
+        assert!(std::path::Path::new(&format!("/proc/{pid}")).exists());
+
+        // An intervening login, probe, or other session on this account must terminate the child first.
+        registry
+            .evict_account_except(
+                req.account.account_id,
+                &WarmOwner::Session {
+                    tenant_id: TenantId::new_v4(),
+                    session_id: "session-2".into(),
+                },
+            )
+            .await?;
+        assert!(
+            !std::path::Path::new(&format!("/proc/{pid}")).exists(),
+            "warm worker child must be confirmed dead before intervening session acquires profile"
         );
         Ok(())
     }

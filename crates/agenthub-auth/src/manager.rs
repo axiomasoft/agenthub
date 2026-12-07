@@ -22,9 +22,11 @@ use serde::Serialize;
 use sqlx::PgPool;
 use std::{
     fs::{self, File},
+    future::Future,
     io,
     os::unix::fs::{DirBuilderExt, PermissionsExt},
     path::{Path, PathBuf},
+    pin::Pin,
     sync::Arc,
     time::Duration,
 };
@@ -72,6 +74,10 @@ struct ActiveAuthHandle {
     // The lock covers the listener lifetime AND any in-flight HTTP request.
     _ports: Option<LoopbackLock>,
 }
+type WarmEvictor = Arc<
+    dyn Fn(AccountId) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>> + Send + Sync,
+>;
+
 #[derive(Clone)]
 pub struct AuthManager {
     pool: PgPool,
@@ -82,6 +88,7 @@ pub struct AuthManager {
     ports: Arc<Mutex<()>>,
     shutdown: CancellationToken,
     tasks: TaskTracker,
+    warm_evictor: Option<WarmEvictor>,
 }
 fn db_error(e: DbError) -> AuthError {
     match e {
@@ -113,7 +120,22 @@ impl AuthManager {
             ports: Default::default(),
             shutdown: CancellationToken::new(),
             tasks: TaskTracker::new(),
+            warm_evictor: None,
         })
+    }
+    pub fn with_warm_evictor<F, Fut>(mut self, evictor: F) -> Self
+    where
+        F: Fn(AccountId) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<(), String>> + Send + 'static,
+    {
+        self.warm_evictor = Some(Arc::new(move |id| Box::pin(evictor(id))));
+        self
+    }
+    async fn evict_warm(&self, account: AccountId) -> Result<(), AuthError> {
+        if let Some(evictor) = &self.warm_evictor {
+            evictor(account).await.map_err(fault)?;
+        }
+        Ok(())
     }
     fn handle(&self, id: AuthSessionId) -> Result<Arc<ActiveAuthHandle>, AuthError> {
         self.active
@@ -264,6 +286,7 @@ impl AuthManager {
                 .fetch_one(&self.pool)
                 .await
                 .map_err(fault)?;
+        self.evict_warm(account).await?;
         let lease =
             lease::start_auth_session(&self.pool, &owner, id, user, flow.db(), expires_at, refresh)
                 .await
@@ -885,6 +908,40 @@ mod tests {
                 [br#"{"command":{"data":{"groups":[]}}}"#, b""]
             ),
             Err(AuthError::AuthRequired)
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn auth_manager_warm_evictor_invokes_and_propagates_cleanup_failure()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let mut cfg: AgentHubConfig =
+            toml::from_str(include_str!("../../../config/agenthub.example.toml"))?;
+        cfg.sandbox.cgroup_mode = CgroupMode::FallbackPgroup;
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://localhost/nonexistent")?;
+        pool.close().await;
+        let called = Arc::new(AtomicBool::new(false));
+        let flag = called.clone();
+        let target = AccountId::new_v4();
+        let manager = AuthManager::new(pool.clone(), Arc::new(cfg.clone()), "owner".into())?
+            .with_warm_evictor(move |id| {
+                let flag = flag.clone();
+                async move {
+                    assert_eq!(id, target);
+                    flag.store(true, Ordering::SeqCst);
+                    Ok(())
+                }
+            });
+        manager.evict_warm(target).await?;
+        assert!(called.load(Ordering::SeqCst));
+
+        let failing = AuthManager::new(pool, Arc::new(cfg), "owner".into())?
+            .with_warm_evictor(|_| async { Err("child still alive".to_owned()) });
+        assert!(matches!(
+            failing.evict_warm(target).await,
+            Err(AuthError::Internal(_))
         ));
         Ok(())
     }

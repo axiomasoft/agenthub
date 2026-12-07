@@ -11,6 +11,7 @@ use agenthub_core::{
     errors::DomainError,
     models::{
         CatalogTarget, FailoverPolicy, JobContext, ProviderKind, ReasoningEffort, TargetSelector,
+        is_banned_model_id,
     },
 };
 use agenthub_db::{DbError, api_accounts, catalog, lease::AttemptResult};
@@ -49,6 +50,7 @@ pub(crate) fn filter_targets(
     }
     targets.retain(|target| {
         target.kind == "api"
+            && !is_banned_model_id(&target.model_id)
             && (!p.requires_raw_pdf_vision
                 || (target.provider.supports_raw_pdf_vision()
                     && target.capabilities.raw_pdf_vision))
@@ -140,6 +142,12 @@ impl ApiTier {
         target: &CatalogTarget,
         request: &ChatRequest,
     ) -> Result<ChatResponse, RunnerError> {
+        if is_banned_model_id(&target.model_id) {
+            return Err(self.repair.abort.record(DomainError::PolicyDenied(format!(
+                "model '{}' is banned",
+                target.model_id
+            ))));
+        }
         let context_window = target_context_window(target);
         let (mut request, raw_pdfs) = self.context.build_for_api_with_pdfs(
             &self.repair.job,
@@ -793,6 +801,7 @@ mod tests {
                 database: db,
                 context: Arc::new(HttpFallbackContextBuilder {
                     compiled_system_prompt: "system".into(),
+                    base_contains_task: true,
                 }),
                 selector: None,
                 has_attachments: false,
@@ -986,6 +995,7 @@ mod tests {
             database: db,
             context: Arc::new(HttpFallbackContextBuilder {
                 compiled_system_prompt: "system".into(),
+                base_contains_task: true,
             }),
             selector: None,
             has_attachments: false,
@@ -1034,6 +1044,67 @@ mod tests {
                 retry_after_secs: None,
                 ..
             })
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn api_tier_rejects_banned_model_gemini_4_argon() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let mut job = make_job(false);
+        job.routing_policy.allowed_providers = vec![ProviderKind::Gemini];
+        let banned_raw = make_target(ProviderKind::Gemini, "gemini-4-argon", false, None);
+        let banned_prefixed =
+            make_target(ProviderKind::Gemini, "models/gemini-4-argon", false, None);
+        let valid = make_target(ProviderKind::Gemini, "gemini-4-hydrogen", false, None);
+
+        let filtered = filter_targets(
+            &job,
+            false,
+            None,
+            vec![banned_raw.clone(), banned_prefixed.clone(), valid.clone()],
+        );
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].model_id, "gemini-4-hydrogen");
+
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://localhost/nonexistent")?;
+        pool.close().await;
+        let job = Arc::new(job);
+        let db = Arc::new(JobDatabase::new(
+            pool,
+            job.clone(),
+            "node".into(),
+            "owner".into(),
+            0,
+            1,
+            PathBuf::from("/tmp/results"),
+        ));
+        let repair = Arc::new(
+            SmetaRepairExecutor::new(job, None, Default::default()).with_database(db.clone())?,
+        );
+        let tier = ApiTier {
+            repair: repair.clone(),
+            database: db,
+            context: Arc::new(HttpFallbackContextBuilder {
+                compiled_system_prompt: "system".into(),
+                base_contains_task: true,
+            }),
+            selector: None,
+            has_attachments: false,
+            max_reasoning_effort: ReasoningEffort::High,
+            client: api_http::client()?,
+        };
+        let req = ChatRequest::new(vec![ChatMessage::user("audit")]);
+        assert!(tier.run_account(&banned_raw, &req).await.is_err());
+        assert!(matches!(
+            repair.abort.take(),
+            Some(DomainError::PolicyDenied(_))
+        ));
+        assert!(tier.run_account(&banned_prefixed, &req).await.is_err());
+        assert!(matches!(
+            repair.abort.take(),
+            Some(DomainError::PolicyDenied(_))
         ));
         Ok(())
     }

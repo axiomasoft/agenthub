@@ -227,6 +227,11 @@ pub async fn resolve_model_for_account(
     model: &str,
     effort: Option<ReasoningEffort>,
 ) -> Result<CatalogTarget, DbError> {
+    if agenthub_core::models::is_banned_model_id(model) {
+        return Err(DbError::Ineligible(PolicyDenyReason::ModelDenied(
+            model.to_owned(),
+        )));
+    }
     let sql = format!(
         "SELECT to_jsonb(t) - 'sort_order' FROM ({TARGET} WHERE e.account_id=$1 AND e.model_id=$2 UNION ALL {API_TARGET} WHERE e.account_id=$1 AND e.model_id=$2) t"
     );
@@ -277,6 +282,7 @@ pub async fn put_model(pool: &PgPool, model: &ProviderModel) -> Result<(), DbErr
         || model.model_id.trim().is_empty()
         || model.model_id.starts_with('-')
         || model.model_id.len() > 128
+        || agenthub_core::models::is_banned_model_id(&model.model_id)
         || model.display_name.trim().is_empty()
         || model.display_name.len() > 128
         || model.quota_group.trim().is_empty()
@@ -409,5 +415,80 @@ mod tests {
             Some(Decimal::new(15, 1))
         );
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn put_model_rejects_banned_models()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        use agenthub_core::models::{ModelCapabilities, ProviderModel, SchemaMode};
+
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://localhost/nonexistent")?;
+        pool.close().await;
+        for bad_id in [
+            "gemini-4-argon",
+            "models/gemini-4-argon",
+            "gpt-6.2-sol-latest",
+            "gpt-6.2-sol-healthcare",
+            "gpt-6.2-sol-cyber",
+        ] {
+            let model = ProviderModel {
+                provider: "gemini".into(),
+                model_id: bad_id.into(),
+                display_name: "Banned".into(),
+                allowed_efforts: vec![],
+                default_effort: None,
+                capabilities: ModelCapabilities {
+                    schema_mode: SchemaMode::NativeInline,
+                    max_native_schema_bytes: None,
+                    fallback_schema_mode: None,
+                    normalized_files: true,
+                    supports_attachments: true,
+                    raw_pdf_vision: false,
+                    enforces_output_token_cap: true,
+                    context_window_tokens: Some(100_000),
+                    max_output_tokens: Some(8_192),
+                },
+                pricing: Some(json!({
+                    "currency": "USD",
+                    "input_per_million_usd": "1.00",
+                    "cached_input_per_million_usd": "0.10",
+                    "output_per_million_usd": "2.00"
+                })),
+                quota_group: "gemini".into(),
+                enabled: true,
+                sort_order: 10,
+            };
+            let err = super::put_model(&pool, &model).await;
+            assert!(
+                matches!(err, Err(crate::DbError::Invalid(_))),
+                "expected put_model to reject {bad_id}, got: {err:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn seed_migration_enables_exact_six_2026_metered_api_models_and_20m_slot_hold() {
+        let m6 = include_str!("../../../migrations/0006_provider_models_and_policy.sql");
+        assert!(
+            m6.contains("'openai', 'gpt-6.1-sol'") && m6.contains("'openai', false, 30"),
+            "gpt-6.1-sol must be disabled as A/B reserve for openai in 0006"
+        );
+        for enabled_api in [
+            "('openai', 'gpt-6-luna'",
+            "('openai', 'gpt-6.1-terra'",
+            "('openai', 'gpt-6.2-sol'",
+            "('openai', 'gpt-6.2-astra'",
+            "('gemini', 'gemini-4-hydrogen'",
+            "('gemini', 'gemini-4-neon'",
+        ] {
+            assert!(m6.contains(enabled_api), "missing {enabled_api}");
+        }
+        let m7 = include_str!("../../../migrations/0007_api_accounts.sql");
+        assert!(
+            m7.contains("clock_timestamp() + interval '20 minutes'"),
+            "UNKNOWN_OUTCOME API slot hold must be 20 minutes"
+        );
     }
 }

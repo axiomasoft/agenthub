@@ -259,7 +259,24 @@ async fn start(
         CgroupManager::with_mode(cfg.sandbox.cgroup_root.clone(), cfg.sandbox.cgroup_mode).ok();
     lifecycle::reconcile(&cfg, &db, cgroups.as_ref()).await?;
     let preflight = lifecycle::preflight(&cfg, &bin, false).await?;
-    let auth = AuthManager::new(db.clone(), cfg.clone(), owner.clone()).ok();
+    let warm_workers = Arc::new(WarmWorkerRegistry::with_leases(
+        Duration::from_secs(cfg.scheduler.warm_worker_idle_ttl_secs),
+        db.clone(),
+        i32::try_from(cfg.leases.ttl_secs)?,
+    ));
+    let warm_for_auth = warm_workers.clone();
+    let auth = AuthManager::new(db.clone(), cfg.clone(), owner.clone())
+        .ok()
+        .map(|manager| {
+            manager.with_warm_evictor(move |account_id| {
+                let warm = warm_for_auth.clone();
+                async move {
+                    warm.evict_account(account_id)
+                        .await
+                        .map_err(|e| e.to_string())
+                }
+            })
+        });
 
     let mut fallback_configs = Vec::new();
     let mut fallback_keys = std::collections::HashMap::new();
@@ -282,11 +299,6 @@ async fn start(
     .collect();
 
     let manifest_validator = manifest_validator()?;
-    let warm_workers = Arc::new(WarmWorkerRegistry::with_leases(
-        Duration::from_secs(cfg.scheduler.warm_worker_idle_ttl_secs),
-        db.clone(),
-        i32::try_from(cfg.leases.ttl_secs)?,
-    ));
     let app = App(Arc::new(Server {
         cfg,
         owner,

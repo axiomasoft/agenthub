@@ -739,6 +739,7 @@ mod tests {
 
         let builder = HttpFallbackContextBuilder {
             compiled_system_prompt: String::new(),
+            base_contains_task: false,
         };
         let (built_req, raw_pdfs) = builder.build_for_api_with_pdfs(
             &ctx,

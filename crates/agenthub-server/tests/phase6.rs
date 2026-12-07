@@ -1361,6 +1361,7 @@ async fn s16_two_dispatchers_can_only_commit_one_physical_claim() -> TestResult 
             &[],
             Arc::new(HttpFallbackContextBuilder {
                 compiled_system_prompt: String::new(),
+                base_contains_task: true,
             }),
         )?);
         directories.push(dirs);

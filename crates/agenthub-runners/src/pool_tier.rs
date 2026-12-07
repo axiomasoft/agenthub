@@ -4,12 +4,12 @@ use crate::{
     process::invoke_cold_with_fence,
     repair::{JobAbortLatch, SmetaRepairExecutor},
     types::*,
-    warm_registry::{LeaseHeartbeatHandle, WarmWorkerRegistry},
+    warm_registry::{LeaseHeartbeatHandle, WarmOwner, WarmWorkerRegistry},
 };
 use agenthub_core::{
     eligibility::{EligibilityMatrix, FailoverContext},
     errors::DomainError,
-    models::AccountPolicy,
+    models::{AccountPolicy, is_banned_model_id},
     pamws::{AccountCandidate, SchedulerConfig, rank_candidates, score_account},
     preset_compiler::{BOOTSTRAP_PROMPT, CompiledPreset},
 };
@@ -189,6 +189,12 @@ impl LlmProvider for PinnedCli {
         Ok(true)
     }
     async fn complete(&self, chat: &ChatRequest) -> Result<ChatResponse, RunnerError> {
+        if is_banned_model_id(&self.req.compiled_preset.model) {
+            return Err(self.repair.abort.record(DomainError::PolicyDenied(format!(
+                "model '{}' is banned",
+                self.req.compiled_preset.model
+            ))));
+        }
         let mut req = self.req.clone();
         if self.started.swap(true, std::sync::atomic::Ordering::AcqRel)
             && let Some((last, history)) = chat.messages.split_last()
@@ -322,6 +328,7 @@ impl LlmProvider for PoolTierProvider {
         let now = Utc::now();
         let eligible = |r: &CliRoute, f: Option<&FailoverContext>| {
             r.candidate.account_id == r.account.account_id
+                && !is_banned_model_id(&r.preset.model)
                 && EligibilityMatrix::evaluate_candidate(
                     &r.account,
                     &r.quota_scope_id,
@@ -387,6 +394,20 @@ impl LlmProvider for PoolTierProvider {
             else {
                 continue;
             };
+            if let Some(registry) = &self.warm_workers {
+                if !route.warm || self.repair.job.session_affinity.is_none() {
+                    registry
+                        .evict_account(*id)
+                        .await
+                        .map_err(|e| self.repair.abort.record(e.into()))?;
+                } else {
+                    let owner = WarmOwner::from_job(&self.repair.job);
+                    registry
+                        .evict_account_except(*id, &owner)
+                        .await
+                        .map_err(|e| self.repair.abort.record(e.into()))?;
+                }
+            }
             let profile = ProfileOwner {
                 account_id: *id,
                 node_id: db.node.clone(),
@@ -542,7 +563,7 @@ impl LlmProvider for PoolTierProvider {
                 return result;
             }
             if let Some(registry) = &pinned.warm
-                && self.repair.job.session_affinity.is_none()
+                && (self.warm_workers.is_none() || self.repair.job.session_affinity.is_none())
             {
                 registry
                     .evict_job(self.repair.job.job_id)
@@ -674,5 +695,322 @@ mod tests {
             lease_conflict_backoff(0, 25),
             "jitter should vary delay across seeds"
         );
+    }
+
+    #[tokio::test]
+    async fn pool_tier_rejects_banned_model_gemini_4_argon_before_dispatch()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        use agenthub_core::{
+            TenantId,
+            config::CgroupMode,
+            models::{AgentPreset, ProviderKind, QuotaSnapshot, QuotaWindowState},
+            pamws::AccountCandidate,
+            preset_compiler::{BOOTSTRAP_PROMPT, CompiledPreset},
+        };
+        use agenthub_sandbox::{CgroupManager, CliBundleMount};
+
+        let root = tempfile::tempdir()?;
+        let marker = root.path().join("invoked");
+        let bundle_dir = root.path().join("bundle");
+        let profile_dir = root.path().join("profile");
+        let snapshot_dir = root.path().join("snapshot");
+        let out_dir = root.path().join("out");
+        let home_dir = root.path().join("home");
+        for d in [
+            &bundle_dir,
+            &profile_dir,
+            &snapshot_dir,
+            &out_dir,
+            &home_dir,
+        ] {
+            fs::create_dir(d)?;
+        }
+        fs::write(
+            bundle_dir.join("cli"),
+            format!("#!/bin/bash\ntouch {}\nexit 0\n", marker.display()),
+        )?;
+
+        let mut account = crate::test_fixtures::account(ProviderKind::Agy, profile_dir);
+        account.node_id = "node".into();
+        let routing_policy = crate::test_fixtures::routing_policy(vec![ProviderKind::Agy]);
+        let job = Arc::new(crate::test_fixtures::job_context(
+            TenantId::new_v4(),
+            snapshot_dir,
+            routing_policy.clone(),
+        ));
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://localhost/nonexistent")?;
+        pool.close().await;
+        let db = Arc::new(crate::journal::JobDatabase::new(
+            pool,
+            job.clone(),
+            "node".into(),
+            "owner".into(),
+            0,
+            1,
+            out_dir.clone(),
+        ));
+        let repair = Arc::new(
+            SmetaRepairExecutor::new(job.clone(), None, Default::default()).with_database(db)?,
+        );
+        let preset_model: AgentPreset = serde_json::from_value(serde_json::json!({
+            "slug": "test",
+            "version": 1,
+            "title": "Test",
+            "system_prompt": "sys",
+            "preferred_models": {"agy": "gemini-4-hydrogen"},
+            "reasoning_effort": "medium",
+            "max_reasoning_effort": "high",
+            "sandbox_policy": "doc_read",
+            "allowed_tools": [],
+        }))?;
+        let mut compiled: CompiledPreset = agenthub_core::preset_compiler::PresetCompiler::compile(
+            &account,
+            &preset_model,
+            &agenthub_core::preset_compiler::TenantContext {
+                routing_policy: routing_policy.clone(),
+                project_instructions: String::new(),
+            },
+            &serde_json::json!({}),
+            60,
+        )?;
+        compiled.model = "gemini-4-argon".into();
+
+        let route = Arc::new(CliRoute {
+            name: "agy",
+            account: account.clone(),
+            candidate: AccountCandidate {
+                account_id: account.account_id,
+                is_active: true,
+                is_allowed: true,
+                cooldown_until: None,
+                has_free_slot: true,
+                owns_warm_lease_for_job: false,
+                window_5h: QuotaWindowState::Unknown,
+                window_7d: QuotaWindowState::Unknown,
+                last_dispatched_at: None,
+            },
+            model_group: "gemini".into(),
+            quota_scope_id: "scope".into(),
+            preset: compiled,
+            sandbox: CliSandbox {
+                bwrap_bin: Path::new("/bin/true").to_path_buf(),
+                bundle: CliBundleMount {
+                    host_bundle_dir: bundle_dir,
+                    entrypoint_rel: "cli".into(),
+                },
+                ephemeral_home: home_dir,
+                out_dir,
+                uid: 1000,
+                scratch_size_bytes: 1 << 20,
+                cgroups: CgroupManager::with_mode(
+                    root.path().join("cg"),
+                    CgroupMode::FallbackPgroup,
+                )?,
+                leaf: None,
+                termination_grace: Duration::from_millis(50),
+                max_result_artifact_bytes: 1 << 20,
+            },
+            warm: true,
+        });
+        let _ = QuotaSnapshot {
+            account_id: account.account_id,
+            model_group: "gemini".into(),
+            quota_scope_id: "scope".into(),
+            window_5h: QuotaWindowState::Unknown,
+            window_7d: QuotaWindowState::Unknown,
+        };
+        let provider = PoolTierProvider::new(
+            repair.clone(),
+            vec![route.clone()],
+            Default::default(),
+            30,
+            CancellationToken::new(),
+        )?;
+        let req = ChatRequest::new(vec![ChatMessage::user(BOOTSTRAP_PROMPT)]);
+        let err = provider.complete(&req).await;
+        assert!(
+            matches!(err, Err(ref e) if e.kind == ErrorKind::ModelUnavailable),
+            "expected PoolTierProvider to reject banned model before dispatch, got: {err:?}"
+        );
+        let pinned = PinnedCli {
+            route: route.clone(),
+            req: CliInvokeRequest {
+                account,
+                lease: crate::test_fixtures::lease(route.account.account_id),
+                job_ctx: job,
+                compiled_preset: route.preset.clone(),
+                prompt_turn_text: BOOTSTRAP_PROMPT.into(),
+                remaining_deadline: Duration::from_secs(10),
+                cancel_token: CancellationToken::new(),
+                quota_scope_id: "scope".into(),
+            },
+            warm: None,
+            repair,
+            error: Mutex::new(None),
+            lost: CancellationToken::new(),
+            cleanup_pending: Default::default(),
+            started: Default::default(),
+        };
+        assert!(pinned.complete(&req).await.is_err());
+        assert!(!marker.exists(), "banned model must never be dispatched");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pool_tier_evicts_prior_session_warm_worker_before_acquiring_account_for_new_session()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        use agenthub_core::{
+            TenantId,
+            config::CgroupMode,
+            models::{AgentPreset, ProviderKind, QuotaWindowState},
+            pamws::AccountCandidate,
+            preset_compiler::BOOTSTRAP_PROMPT,
+        };
+        use agenthub_sandbox::{CgroupManager, CliBundleMount};
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir()?;
+        let dir = root.path();
+        for sub in ["bundle", "home", "profile", "snapshot", "out"] {
+            fs::create_dir(dir.join(sub))?;
+        }
+        let script = r#"
+while IFS= read -r line; do
+  [ -z "$line" ] && continue
+  printf '{"event":"result","status":"SUCCESS","response":"ok","usage":{"input_tokens":10,"output_tokens":5}}\n'
+done
+"#;
+        fs::write(dir.join("bundle/cli"), script)?;
+        fs::set_permissions(dir.join("bundle/cli"), fs::Permissions::from_mode(0o700))?;
+        let bwrap = dir.join("bwrap");
+        fs::write(
+            &bwrap,
+            "#!/bin/bash\nset -eu\ndir=\"$(dirname \"$0\")\"\necho \"$$\" >> \"$dir/pids\"\nwhile [ \"$1\" != -- ]; do shift; done\nshift 2\nexec bash \"$dir/bundle/cli\" \"$@\"\n",
+        )?;
+        fs::set_permissions(&bwrap, fs::Permissions::from_mode(0o700))?;
+
+        let mut account = crate::test_fixtures::account(ProviderKind::Agy, dir.join("profile"));
+        account.node_id = "node".into();
+        account.allow_shared_tenants = true;
+        account.contract_tier = agenthub_core::models::ContractTier::WorkspaceEnterprise;
+        let routing_policy = crate::test_fixtures::routing_policy(vec![ProviderKind::Agy]);
+        let preset_model: AgentPreset = serde_json::from_value(serde_json::json!({
+            "slug": "test",
+            "version": 1,
+            "title": "Test",
+            "system_prompt": "sys",
+            "preferred_models": {"agy": "gemini-4-hydrogen"},
+            "reasoning_effort": "medium",
+            "max_reasoning_effort": "high",
+            "sandbox_policy": "doc_read",
+            "allowed_tools": [],
+        }))?;
+        let compiled = agenthub_core::preset_compiler::PresetCompiler::compile(
+            &account,
+            &preset_model,
+            &agenthub_core::preset_compiler::TenantContext {
+                routing_policy: routing_policy.clone(),
+                project_instructions: String::new(),
+            },
+            &serde_json::json!({}),
+            60,
+        )?;
+        let sandbox = CliSandbox {
+            bwrap_bin: bwrap,
+            bundle: CliBundleMount {
+                host_bundle_dir: dir.join("bundle"),
+                entrypoint_rel: "cli".into(),
+            },
+            ephemeral_home: dir.join("home"),
+            out_dir: dir.join("out"),
+            uid: 1000,
+            scratch_size_bytes: 1 << 20,
+            cgroups: CgroupManager::with_mode(dir.join("cg"), CgroupMode::FallbackPgroup)?,
+            leaf: None,
+            termination_grace: Duration::from_millis(50),
+            max_result_artifact_bytes: 1 << 20,
+        };
+
+        let registry = Arc::new(WarmWorkerRegistry::new(Duration::from_secs(30)));
+        let mut job_session_1 = crate::test_fixtures::job_context(
+            TenantId::new_v4(),
+            dir.join("snapshot"),
+            routing_policy.clone(),
+        );
+        job_session_1.session_affinity = Some("session-1".into());
+        let req1 = CliInvokeRequest {
+            lease: crate::test_fixtures::lease(account.account_id),
+            account: account.clone(),
+            job_ctx: Arc::new(job_session_1),
+            compiled_preset: compiled.clone(),
+            prompt_turn_text: BOOTSTRAP_PROMPT.into(),
+            remaining_deadline: Duration::from_secs(10),
+            cancel_token: CancellationToken::new(),
+            quota_scope_id: "scope".into(),
+        };
+        assert_eq!(registry.invoke(&req1, &sandbox).await?.content, "ok");
+        let pid: u32 = fs::read_to_string(dir.join("pids"))?.trim().parse()?;
+        assert!(Path::new(&format!("/proc/{pid}")).exists());
+
+        // Now an intervening job from session-2 targets the SAME account via PoolTierProvider.
+        let mut job_session_2 = crate::test_fixtures::job_context(
+            TenantId::new_v4(),
+            dir.join("snapshot"),
+            routing_policy,
+        );
+        job_session_2.session_affinity = Some("session-2".into());
+        let job2 = Arc::new(job_session_2);
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://localhost/nonexistent")?;
+        pool.close().await;
+        let db = Arc::new(crate::journal::JobDatabase::new(
+            pool,
+            job2.clone(),
+            "node".into(),
+            "owner".into(),
+            0,
+            1,
+            dir.join("out"),
+        ));
+        let repair =
+            Arc::new(SmetaRepairExecutor::new(job2, None, Default::default()).with_database(db)?);
+        let route = Arc::new(CliRoute {
+            name: "agy",
+            account: account.clone(),
+            candidate: AccountCandidate {
+                account_id: account.account_id,
+                is_active: true,
+                is_allowed: true,
+                cooldown_until: None,
+                has_free_slot: true,
+                owns_warm_lease_for_job: false,
+                window_5h: QuotaWindowState::Unknown,
+                window_7d: QuotaWindowState::Unknown,
+                last_dispatched_at: None,
+            },
+            model_group: "gemini".into(),
+            quota_scope_id: "scope".into(),
+            preset: compiled,
+            sandbox,
+            warm: true,
+        });
+        let provider = PoolTierProvider::new(
+            repair,
+            vec![route],
+            Default::default(),
+            30,
+            CancellationToken::new(),
+        )?
+        .with_warm_registry(registry.clone());
+
+        let _ = provider
+            .complete(&ChatRequest::new(vec![ChatMessage::user(BOOTSTRAP_PROMPT)]))
+            .await;
+        assert!(
+            !Path::new(&format!("/proc/{pid}")).exists(),
+            "PoolTierProvider must evict and terminate session-1 warm worker BEFORE attempting to acquire account lease for session-2"
+        );
+        Ok(())
     }
 }
