@@ -113,6 +113,7 @@ fn example_config_deserializes_with_all_limits() -> Result<(), toml::de::Error> 
     assert_eq!(ingest_limits.max_zip_entry_uncompressed_bytes, 33_554_432);
     assert_eq!(ingest_limits.max_zip_total_uncompressed_bytes, 134_217_728);
     assert_eq!(ingest_limits.max_zip_compression_ratio, 100);
+    assert_eq!(ingest_limits.max_xlsx_compression_ratio, 500);
     assert_eq!(ingest_limits.max_sheets, 64);
     assert_eq!(ingest_limits.max_rows_per_sheet, 50_000);
     assert_eq!(ingest_limits.max_cols_per_sheet, 256);

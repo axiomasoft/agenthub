@@ -73,6 +73,8 @@ pub struct RequestManifest {
     pub allow_external_egress: bool,
     pub allow_paid_fallback: bool,
     pub allow_retry_on_unknown_outcome: bool,
+    #[serde(default)]
+    pub pass_through: bool,
     pub deadline_at: DateTime<Utc>,
     pub uploaded_files: Vec<storage::InputFile>,
 }
@@ -921,10 +923,12 @@ async fn execute(
         let accepted: agenthub_core::models::RequestedTarget =
             serde_json::from_value(d.request["target"].clone())?;
         let paid = d.request["allow_paid_fallback"].as_bool().unwrap_or(false);
+        let pass_through = d.request["pass_through"].as_bool().unwrap_or(false);
         if accepted != d.requested_target
             || accepted.failover_policy != routing.failover_policy
             || routing.allow_paid_fallback != paid
             || manifest.allow_paid_fallback != paid
+            || manifest.pass_through != pass_through
             || d.max_repair_turns.map(u64::from) != d.request["max_repair_turns"].as_u64()
             || row.request_body_sha256.as_ref() != Some(&body_hash)
             || d.body_sha256 != body_hash
@@ -1081,7 +1085,7 @@ async fn stage(
             job_id: request.job_id.0,
             created_at: Utc::now(),
             limits: app.cfg.ingest_limits.clone(),
-            pass_through: false,
+            pass_through: request.pass_through,
             files: request
                 .uploaded_files
                 .iter()
@@ -1971,6 +1975,170 @@ mod tests {
                 "unexpected warm dispatch decision for {provider:?}"
             );
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pass_through_job_submission_propagates_to_ingest_spec_and_publishes_untouched_artifacts()
+    -> TestResult {
+        use agenthub_core::config::AgentHubConfig;
+        use agenthub_db::clients::Client;
+        use agenthub_ingest::worker::{IngestSpec, run_worker};
+        use agenthub_sandbox::{SnapshotPublisher, UploadRecord, UploadRegistry};
+        use axum::{extract::FromRequest, http::header};
+        use rust_decimal::Decimal;
+        use sqlx::types::Json as SqlxJson;
+
+        let dir = tempfile::tempdir()?;
+        let mut cfg: AgentHubConfig =
+            toml::from_str(include_str!("../../../config/agenthub.example.toml"))?;
+        cfg.storage.uploads_dir = dir.path().join("uploads");
+        cfg.storage.staging_dir = dir.path().join("staging");
+        cfg.storage.snapshots_dir = dir.path().join("snapshots");
+        std::fs::create_dir_all(&cfg.storage.uploads_dir)?;
+        std::fs::create_dir_all(&cfg.storage.staging_dir)?;
+        std::fs::create_dir_all(&cfg.storage.snapshots_dir)?;
+
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://localhost/nonexistent")?;
+        pool.close().await;
+        let app = crate::app_for_config(cfg.clone(), pool)?;
+        let client = crate::auth_mw::TenantPrincipal(Client {
+            tenant_id: Uuid::new_v4(),
+            key_id: "k".into(),
+            secret_hmac: "h".into(),
+            label: "test".into(),
+            scopes: SqlxJson(vec!["documents:analyze".into(), "chat:write".into()]),
+            max_concurrent_jobs: 4,
+            max_cost_usd_per_job: Decimal::ONE,
+            allow_external_egress: true,
+        });
+
+        let job_req_schema: Value = serde_json::from_str(include_str!(
+            "../../../config/schemas/agenthub_job_request.v1.schema.json"
+        ))?;
+        let job_req_validator = jsonschema::options()
+            .should_validate_formats(true)
+            .build(&job_req_schema)?;
+        let req_with_pt = json!({
+            "messages": [{"role": "user", "content": "Review"}],
+            "target": {"route_id": "openai", "model": "gpt-5.4"},
+            "pass_through": true
+        });
+        assert!(job_req_validator.is_valid(&req_with_pt));
+        let req_default = json!({
+            "messages": [{"role": "user", "content": "Review"}],
+            "target": {"route_id": "openai", "model": "gpt-5.4"}
+        });
+        assert!(job_req_validator.is_valid(&req_default));
+
+        // Submit multipart job with pass_through=true
+        let id = JobId::new_v4();
+        let upload = cfg.storage.uploads_dir.join(id.0.to_string());
+        storage::private_dir(&upload).await?;
+        let raw_txt = b"Original normalized text, untouched;";
+        let raw_pdf = b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\n%%EOF\n";
+        let boundary = "ageltonpassboundary";
+        let mut body = Vec::new();
+        for (fname, ctype, data) in [
+            ("notes.txt", "text/plain", raw_txt.as_slice()),
+            ("scan.pdf", "application/pdf", raw_pdf.as_slice()),
+        ] {
+            body.extend_from_slice(
+                format!(
+                    "--{boundary}\r\nContent-Disposition: form-data; name=\"files[]\"; filename=\"{fname}\"\r\nContent-Type: {ctype}\r\n\r\n"
+                )
+                .as_bytes(),
+            );
+            body.extend_from_slice(data);
+            body.extend_from_slice(b"\r\n");
+        }
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"pass_through\"\r\n\r\ntrue\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"instructions\"\r\n\r\nAudit\r\n--{boundary}--\r\n"
+            )
+            .as_bytes(),
+        );
+        let http_req = axum::http::Request::builder()
+            .method("POST")
+            .header(
+                header::CONTENT_TYPE,
+                format!("multipart/form-data; boundary={boundary}"),
+            )
+            .body(axum::body::Body::from(body))?;
+        let multipart = axum::extract::Multipart::from_request(http_req, &()).await?;
+        let task = crate::routes::documents::read_multipart(multipart, &app, &upload)
+            .await
+            .map_err(|e| e.message)?;
+        assert!(task.pass_through);
+        let manifest = crate::routes::documents::manifest(&app, &client, id, task)
+            .await
+            .map_err(|e| e.message)?;
+        assert!(manifest.pass_through);
+        assert!(
+            app.manifest_validator
+                .is_valid(&serde_json::to_value(&manifest)?)
+        );
+
+        let staging = cfg.storage.staging_dir.join(id.0.to_string());
+        stage(&app, &manifest, &upload, &staging).await?;
+        let spec_path = upload.join("ingest_spec.json");
+        let spec: IngestSpec = serde_json::from_slice(&std::fs::read(&spec_path)?)?;
+        assert!(spec.pass_through);
+
+        let ingest_manifest = run_worker(&spec_path, &staging).await?;
+        assert!(ingest_manifest.normalized_artifacts.is_empty());
+        let registry: UploadRegistry = manifest
+            .uploaded_files
+            .iter()
+            .map(|f| {
+                (
+                    f.file_id,
+                    UploadRecord {
+                        size_bytes: f.size_bytes,
+                        sha256: f.sha256.clone(),
+                    },
+                )
+            })
+            .collect();
+        let snapshot = SnapshotPublisher::publish(
+            &staging,
+            &cfg.storage.snapshots_dir,
+            id.0,
+            &registry,
+            &BTreeMap::new(),
+        )?;
+        for (file, expected) in ingest_manifest
+            .files
+            .iter()
+            .zip([raw_txt.as_slice(), raw_pdf.as_slice()])
+        {
+            let rel = file
+                .raw_path
+                .strip_prefix("/workspace/")
+                .ok_or("invalid raw_path")?;
+            assert_eq!(std::fs::read(snapshot.dir.join(rel))?, expected);
+        }
+
+        // Default job without pass_through keeps pass_through = false
+        let default_id = JobId::new_v4();
+        let default_upload = cfg.storage.uploads_dir.join(default_id.0.to_string());
+        storage::private_dir(&default_upload).await?;
+        let default_task = crate::routes::documents::Task {
+            files: manifest.uploaded_files.clone(),
+            instructions: "Default".into(),
+            ..Default::default()
+        };
+        let default_manifest =
+            crate::routes::documents::manifest(&app, &client, default_id, default_task)
+                .await
+                .map_err(|e| e.message)?;
+        assert!(!default_manifest.pass_through);
+        let default_staging = cfg.storage.staging_dir.join(default_id.0.to_string());
+        stage(&app, &default_manifest, &default_upload, &default_staging).await?;
+        let default_spec: IngestSpec =
+            serde_json::from_slice(&std::fs::read(default_upload.join("ingest_spec.json"))?)?;
+        assert!(!default_spec.pass_through);
         Ok(())
     }
 }

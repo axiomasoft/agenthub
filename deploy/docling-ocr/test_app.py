@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+import time
 import types
 import unittest
 
@@ -208,6 +209,13 @@ class DoclingOcrPoolTests(unittest.IsolatedAsyncioTestCase):
     async def test_lifespan_preloads_and_reuses_worker_and_rotates_on_max_tasks(self) -> None:
         async with self.app_mod.lifespan(self.app_mod.app):
             self.assertIsNotNone(self.app_mod._executor)
+            # Pre-warm must initialize DocumentConverter during lifespan startup BEFORE first request
+            prewarm_pids = self.init_log.read_text(encoding="utf-8").strip().splitlines()
+            self.assertEqual(
+                len(prewarm_pids),
+                1,
+                f"Expected converter prewarmed at lifespan startup, got {prewarm_pids}",
+            )
             for _ in range(3):
                 res = await self.app_mod.extract_tables(FakeUpload(b"%PDF-1.4\nfast"))
                 self.assertEqual(res["page_count"], 1)
@@ -227,6 +235,17 @@ class DoclingOcrPoolTests(unittest.IsolatedAsyncioTestCase):
         rotated_pids = self.init_log.read_text(encoding="utf-8").strip().splitlines()
         self.assertEqual(len(rotated_pids), 2, f"Expected worker rotation after 2 tasks, got {rotated_pids}")
         self.assertNotEqual(rotated_pids[0], rotated_pids[1])
+
+    async def test_lifespan_prewarms_all_spawn_workers_when_multi_worker(self) -> None:
+        self.app_mod.OCR_WORKERS = 2
+        self.app_mod._loop_states.clear()
+        async with self.app_mod.lifespan(self.app_mod.app):
+            prewarm_pids = self.init_log.read_text(encoding="utf-8").strip().splitlines()
+            self.assertEqual(
+                len(set(prewarm_pids)),
+                2,
+                f"Expected 2 distinct prewarmed workers before first request, got {prewarm_pids}",
+            )
 
     async def test_wait_queue_waits_instead_of_instant_503_and_times_out(self) -> None:
         async with self.app_mod.lifespan(self.app_mod.app):
@@ -278,6 +297,85 @@ class DoclingOcrPoolTests(unittest.IsolatedAsyncioTestCase):
             self.app_mod.CONVERT_TIMEOUT_SECS = 5.0
             recovered = await self.app_mod.extract_tables(FakeUpload(b"%PDF-1.4\nFAST"))
             self.assertEqual(recovered["table_count"], 1)
+
+    async def test_queued_request_cancellation_does_not_leak_semaphore_permit(self) -> None:
+        self.app_mod.QUEUE_WAIT_SECONDS = 2.0
+        async with self.app_mod.lifespan(self.app_mod.app):
+            holder = asyncio.create_task(
+                self.app_mod.extract_tables(FakeUpload(b"%PDF-1.4\nSLOW"))
+            )
+            await asyncio.sleep(0.03)
+            waiter = asyncio.create_task(
+                self.app_mod.extract_tables(FakeUpload(b"%PDF-1.4\nFAST"))
+            )
+            await asyncio.sleep(0.03)
+            waiter.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await waiter
+            await holder
+
+            # Slot must be released immediately once holder finishes; next request succeeds
+            state = self.app_mod._get_loop_state()
+            self.assertEqual(state.slots._value, self.app_mod.OCR_WORKERS)
+            follow_up = await self.app_mod.extract_tables(FakeUpload(b"%PDF-1.4\nFAST"))
+            self.assertEqual(follow_up["table_count"], 1)
+
+    async def test_cancel_mid_conversion_preserves_ownership_and_bounds_shutdown(self) -> None:
+        self.app_mod.QUEUE_WAIT_SECONDS = 2.0
+        self.app_mod.CONVERT_TIMEOUT_SECS = 5.0
+        async with self.app_mod.lifespan(self.app_mod.app):
+            active = asyncio.create_task(
+                self.app_mod.extract_tables(FakeUpload(b"%PDF-1.4\nSLOW"))
+            )
+            await asyncio.sleep(0.05)
+            active.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await active
+
+            # While worker is still finishing SLOW (~0.35s), slot must remain held and tempdir intact;
+            # subsequent request queues safely and succeeds once owned conversion completes.
+            follow_up = await self.app_mod.extract_tables(FakeUpload(b"%PDF-1.4\nFAST"))
+            self.assertEqual(follow_up["table_count"], 1)
+
+        # Now cancel mid-conversion of a 10s STUCK PDF and ensure lifespan shutdown is bounded
+        self.app_mod.SHUTDOWN_TIMEOUT_SECS = 0.5
+        self.app_mod.CONVERT_TIMEOUT_SECS = 10.0
+        shutdown_start = 0.0
+        async with self.app_mod.lifespan(self.app_mod.app):
+            stuck = asyncio.create_task(
+                self.app_mod.extract_tables(FakeUpload(b"%PDF-1.4\nSTUCK"))
+            )
+            await asyncio.sleep(0.05)
+            stuck.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await stuck
+            shutdown_start = time.monotonic()
+        elapsed_shutdown = time.monotonic() - shutdown_start
+        self.assertLess(
+            elapsed_shutdown,
+            2.0,
+            f"Lifespan shutdown should terminate stuck worker quickly, took {elapsed_shutdown:.2f}s",
+        )
+        self.assertIsNone(self.app_mod._executor)
+
+    async def test_shared_end_to_end_deadline_subtracts_queue_wait(self) -> None:
+        self.app_mod.TOTAL_TIMEOUT_SECS = 1.4
+        self.app_mod.CONVERT_TIMEOUT_SECS = 110.0
+        self.app_mod.QUEUE_WAIT_SECONDS = 2.0
+        async with self.app_mod.lifespan(self.app_mod.app):
+            holder = asyncio.create_task(
+                self.app_mod.extract_tables(FakeUpload(b"%PDF-1.4\nSLOW"))
+            )
+            await asyncio.sleep(0.03)
+            t0 = time.monotonic()
+            with self.assertRaises(self.app_mod.HTTPException) as ctx:
+                await self.app_mod.extract_tables(FakeUpload(b"%PDF-1.4\nSTUCK"))
+            elapsed = time.monotonic() - t0
+            self.assertEqual(ctx.exception.status_code, 504)
+            # Total end-to-end (queue wait + remaining convert timeout) is bounded by ~1.4s (+ reap overhead),
+            # not 0.35s + 1.4s = 1.75s+
+            self.assertLess(elapsed, 1.75)
+            await holder
 
 
 if __name__ == "__main__":

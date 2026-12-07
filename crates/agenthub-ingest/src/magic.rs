@@ -16,7 +16,6 @@ const OLE: &[u8] = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1";
 const OLE_END: u32 = 0xffff_fffe;
 const OLE_FREE: u32 = 0xffff_ffff;
 const MAX_OLE_DIR_ENTRIES: usize = 16_384;
-const XLSX_MAX_ZIP_COMPRESSION_RATIO: u64 = 500;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -191,11 +190,9 @@ fn detect_ole_format(bytes: &[u8], limits: &IngestLimits) -> Result<DetectedForm
         return Err(IngestError::invalid("incomplete OLE2 FAT sector table"));
     }
 
-    let mut has_workbook = false;
-    let mut has_word_document = false;
+    let mut dir_entries = Vec::new();
     let mut dir_sector = first_dir_sector;
     let mut seen_dir = HashSet::new();
-    let mut entries_visited = 0usize;
     while dir_sector != OLE_END {
         if dir_sector == OLE_FREE || !seen_dir.insert(dir_sector) || seen_dir.len() > total_sectors
         {
@@ -203,35 +200,73 @@ fn detect_ole_format(bytes: &[u8], limits: &IngestLimits) -> Result<DetectedForm
         }
         let sector = ole_sector(sectors, sector_size, dir_sector)?;
         for entry in sector.as_chunks::<128>().0 {
-            entries_visited += 1;
-            if entries_visited > MAX_OLE_DIR_ENTRIES {
+            if dir_entries.len() >= MAX_OLE_DIR_ENTRIES {
                 return Err(IngestError::Limit("max_ole_streams"));
             }
-            // Only inspect stream entries (ObjectType == 2).
-            if entry[66] != 2 {
-                continue;
-            }
-            let name_bytes = usize::from(u16::from_le_bytes([entry[64], entry[65]]));
-            if !(2..=64).contains(&name_bytes) || !name_bytes.is_multiple_of(2) {
-                continue;
-            }
-            let raw_name = &entry[..name_bytes - 2];
-            let (name, _) = encoding_rs::UTF_16LE.decode_without_bom_handling(raw_name);
-            if name.eq_ignore_ascii_case("Workbook") || name.eq_ignore_ascii_case("Book") {
-                has_workbook = true;
-            } else if name.eq_ignore_ascii_case("WordDocument") {
-                has_word_document = true;
-            }
+            dir_entries.push(entry);
         }
         dir_sector = ole_fat_next(&difat, sectors, sector_size, dir_sector)?;
     }
 
-    if has_workbook {
-        Ok(DetectedFormat::Xls)
-    } else if has_word_document {
+    let root = dir_entries
+        .first()
+        .copied()
+        .filter(|entry| entry[66] == 5)
+        .ok_or_else(|| IngestError::invalid("missing OLE2 root storage entry"))?;
+    let root_child = ole_u32(root, 76)?;
+
+    let mut has_workbook = false;
+    let mut has_conflicting_marker = false;
+    let mut visited = HashSet::new();
+    let mut stack = Vec::new();
+    if root_child != OLE_FREE {
+        stack.push(root_child);
+    }
+    while let Some(id) = stack.pop() {
+        if !visited.insert(id) {
+            return Err(IngestError::invalid("cyclic OLE2 root directory tree"));
+        }
+        let entry = dir_entries
+            .get(id as usize)
+            .copied()
+            .ok_or_else(|| IngestError::invalid("out-of-bounds OLE2 directory entry"))?;
+        if entry[66] == 0 {
+            return Err(IngestError::invalid("unallocated OLE2 directory entry"));
+        }
+        // Walk ONLY root storage's sibling red-black tree (left/right links);
+        // never descend into child_id of nested sub-storages.
+        let left_id = ole_u32(entry, 68)?;
+        let right_id = ole_u32(entry, 72)?;
+        if left_id != OLE_FREE {
+            stack.push(left_id);
+        }
+        if right_id != OLE_FREE {
+            stack.push(right_id);
+        }
+        if entry[66] != 2 {
+            continue;
+        }
+        let name_bytes = usize::from(u16::from_le_bytes([entry[64], entry[65]]));
+        if !(2..=64).contains(&name_bytes) || !name_bytes.is_multiple_of(2) {
+            continue;
+        }
+        let raw_name = &entry[..name_bytes - 2];
+        let (name, _) = encoding_rs::UTF_16LE.decode_without_bom_handling(raw_name);
+        if name.eq_ignore_ascii_case("Workbook") || name.eq_ignore_ascii_case("Book") {
+            has_workbook = true;
+        } else if name.eq_ignore_ascii_case("WordDocument")
+            || name.eq_ignore_ascii_case("PowerPoint Document")
+        {
+            has_conflicting_marker = true;
+        }
+    }
+
+    if has_conflicting_marker {
         Err(IngestError::unsupported(
-            "unsupported OLE2 Word document (.doc)",
+            "unsupported OLE2 document (non-Excel top-level stream)",
         ))
+    } else if has_workbook {
+        Ok(DetectedFormat::Xls)
     } else {
         Err(IngestError::unsupported(
             "unsupported OLE2 compound document",
@@ -396,9 +431,9 @@ fn directory_bounds(bytes: &[u8], max_entries: u64) -> Result<(u64, u64)> {
     Ok((start, entries))
 }
 
-fn is_xl_embeddings_entry(name: &str) -> bool {
-    let normalized = name.trim_end_matches('/').to_ascii_lowercase();
-    normalized == "xl/embeddings" || normalized.starts_with("xl/embeddings/")
+pub(crate) fn is_xl_embeddings_entry(name: &str, is_dir: bool) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with("xl/embeddings/") || (is_dir && lower == "xl/embeddings")
 }
 
 pub fn verify_zip_bounds(bytes: &[u8], limits: &IngestLimits) -> Result<DetectedFormat> {
@@ -432,9 +467,7 @@ pub fn verify_zip_bounds(bytes: &[u8], limits: &IngestLimits) -> Result<Detected
         _ => return Err(IngestError::invalid("unknown or ambiguous workbook ZIP")),
     };
     let max_ratio = if format == DetectedFormat::Xlsx {
-        limits
-            .max_zip_compression_ratio
-            .max(XLSX_MAX_ZIP_COMPRESSION_RATIO)
+        limits.max_xlsx_compression_ratio
     } else {
         limits.max_zip_compression_ratio
     };
@@ -443,9 +476,18 @@ pub fn verify_zip_bounds(bytes: &[u8], limits: &IngestLimits) -> Result<Detected
     for index in 0..archive.len() {
         let mut entry = archive.by_index(index)?;
         let name = entry.name().to_owned();
-        if format == DetectedFormat::Xlsx && is_xl_embeddings_entry(&name) {
-            // Skip embedded OLE objects under xl/embeddings/ without extracting
-            // or flagging them as nested archives.
+        if format == DetectedFormat::Xlsx && is_xl_embeddings_entry(&name, entry.is_dir()) {
+            // Count skipped xl/embeddings/ entries' declared uncompressed sizes
+            // against the total archive byte budget without extracting them.
+            let next_total = total.checked_add(entry.size()).ok_or(IngestError::Limit(
+                "ZIP entry size, total size or compression ratio",
+            ))?;
+            bound(
+                next_total,
+                limits.max_zip_total_uncompressed_bytes,
+                "ZIP entry size, total size or compression ratio",
+            )?;
+            total = next_total;
             continue;
         }
         let allowed = limits
@@ -476,7 +518,9 @@ pub fn verify_zip_bounds(bytes: &[u8], limits: &IngestLimits) -> Result<Detected
         if actual != entry.size() {
             return Err(IngestError::invalid("ZIP entry size mismatch"));
         }
-        total += actual;
+        total = total.checked_add(actual).ok_or(IngestError::Limit(
+            "ZIP entry size, total size or compression ratio",
+        ))?;
     }
     Ok(format)
 }

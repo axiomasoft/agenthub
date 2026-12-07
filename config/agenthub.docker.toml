@@ -108,6 +108,7 @@ max_zip_entries = 2000
 max_zip_entry_uncompressed_bytes = 33554432
 max_zip_total_uncompressed_bytes = 134217728
 max_zip_compression_ratio = 100
+max_xlsx_compression_ratio = 500
 max_sheets = 64
 max_rows_per_sheet = 50000
 max_cols_per_sheet = 256

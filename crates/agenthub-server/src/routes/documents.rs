@@ -36,6 +36,7 @@ pub struct Task {
     pub mode: ExecutionMode,
     pub files: Vec<storage::InputFile>,
     pub allow_paid_fallback: bool,
+    pub pass_through: bool,
     pub model: Option<String>,
     pub requires_raw_pdf_vision: bool,
 }
@@ -53,6 +54,7 @@ impl Default for Task {
             files: Vec::new(),
             // The legacy automatic routing contract includes configured HTTP routes.
             allow_paid_fallback: true,
+            pass_through: false,
             model: None,
             requires_raw_pdf_vision: false,
         }
@@ -174,6 +176,7 @@ pub async fn manifest(
         allow_external_egress,
         allow_paid_fallback,
         allow_retry_on_unknown_outcome: false,
+        pass_through: task.pass_through,
         deadline_at: execution::deadline(app.cfg.timeouts.job_deadline_secs)?,
         dialogue: None,
         uploaded_files: task.files,
@@ -211,7 +214,7 @@ fn task_hash(task: &Task) -> String {
         .collect();
     hash(
         json!({"preset_slug":task.preset,"instructions":task.instructions,"json_schema":task.schema,
-        "overrides":task.overrides,"execution_mode":task.mode,"files":files}),
+        "overrides":task.overrides,"execution_mode":task.mode,"pass_through":task.pass_through,"files":files}),
     )
 }
 
@@ -251,7 +254,7 @@ pub async fn analyze(
     };
     if let Some(target) = task.target.as_ref() {
         let mut raw = json!({"target":target,"messages":[{"role":"user","content":if task.instructions.is_empty() {"Analyze the attached documents."} else {&task.instructions}}],
-            "execution_mode":task.mode,"preset":task.preset,"attachments":task.attachments,"allow_paid_fallback":false});
+            "execution_mode":task.mode,"preset":task.preset,"attachments":task.attachments,"allow_paid_fallback":false,"pass_through":task.pass_through});
         if let Some(schema) = task.schema {
             raw["response_format"] =
                 json!({"type":"json_schema","json_schema":{"name":"document","schema":schema}});
@@ -361,7 +364,11 @@ pub fn upload_permit(
     })
 }
 
-async fn read_multipart(mut form: Multipart, app: &App, dir: &std::path::Path) -> Result<Task> {
+pub(crate) async fn read_multipart(
+    mut form: Multipart,
+    app: &App,
+    dir: &std::path::Path,
+) -> Result<Task> {
     let limits = &app.cfg.ingest_limits;
     let mut task = Task::default();
     let mut total = 0u64;
@@ -393,6 +400,7 @@ async fn read_multipart(mut form: Multipart, app: &App, dir: &std::path::Path) -
         }
         let bound = match name.as_str() {
             "preset" | "execution_mode" => 128,
+            "pass_through" => 16,
             "instructions" => 1_048_576,
             "json_schema" => limits.max_schema_bytes,
             "overrides" | "attachments" | "target" => 16_384,
@@ -411,6 +419,12 @@ async fn read_multipart(mut form: Multipart, app: &App, dir: &std::path::Path) -
                     .map_err(|_| ApiError::invalid("Invalid attachments"))?
             }
             "preset" => task.preset = Some(value),
+            "pass_through" => {
+                task.pass_through = value
+                    .trim()
+                    .parse::<bool>()
+                    .map_err(|_| ApiError::invalid("Invalid pass_through flag"))?;
+            }
             "instructions" => task.instructions = value,
             "json_schema" => {
                 task.schema = Some(
@@ -695,6 +709,7 @@ mod tests {
             job_id: id.0,
             created_at: chrono::Utc::now(),
             limits: cfg.ingest_limits.clone(),
+            pass_through: req_manifest.pass_through,
             files: req_manifest
                 .uploaded_files
                 .iter()

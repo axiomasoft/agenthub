@@ -140,38 +140,75 @@ fn validate_utf8_text(bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+fn reject_binary_signature(bytes: &[u8]) -> Result<()> {
+    const BINARY_SIGNATURES: &[&[u8]] = &[
+        b"%PDF-",
+        b"PK\x03\x04",
+        b"PK\x05\x06",
+        b"PK\x07\x08",
+        b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1",
+        b"Rar!",
+        b"7z\xbc\xaf\x27\x1c",
+        b"\x89PNG\r\n\x1a\n",
+        b"\xff\xd8\xff",
+    ];
+    let without_bom = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+    let trimmed = without_bom.trim_ascii_start();
+    if BINARY_SIGNATURES
+        .iter()
+        .any(|sig| bytes.starts_with(sig) || without_bom.starts_with(sig))
+        || trimmed.starts_with(b"%PDF-")
+    {
+        return Err(IngestError::invalid(
+            "binary file signature does not match text extension",
+        ));
+    }
+    Ok(())
+}
+
+fn pass_through_extension(filename: &str) -> Option<String> {
+    Path::new(filename)
+        .extension()
+        .and_then(|value| value.to_str())
+        .map(str::to_ascii_lowercase)
+        .filter(|ext| matches!(ext.as_str(), "pdf" | "md" | "markdown" | "json" | "txt"))
+}
+
+fn file_uses_pass_through(spec: &IngestSpec, filename: &str) -> bool {
+    spec.pass_through && pass_through_extension(filename).is_some()
+}
+
 fn detect_pass_through_format(
     filename: &str,
     bytes: &[u8],
     limits: &IngestLimits,
-) -> Result<DetectedFormat> {
+) -> Result<(DetectedFormat, bool)> {
     bound(bytes.len() as u64, limits.max_part_bytes, "max_part_bytes")?;
-    let ext = Path::new(filename)
-        .extension()
-        .and_then(|value| value.to_str())
-        .map(str::to_ascii_lowercase);
-    match ext.as_deref() {
+    match pass_through_extension(filename).as_deref() {
         Some("pdf") => {
             if !bytes.starts_with(b"%PDF-") {
                 return Err(IngestError::invalid("invalid PDF magic header"));
             }
-            Ok(DetectedFormat::Pdf)
+            Ok((DetectedFormat::Pdf, true))
         }
         Some("md" | "markdown") => {
+            reject_binary_signature(bytes)?;
             validate_utf8_text(bytes)?;
-            Ok(DetectedFormat::Md)
+            Ok((DetectedFormat::Md, true))
         }
         Some("json") => {
+            reject_binary_signature(bytes)?;
             validate_utf8_text(bytes)?;
             let stripped = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
             serde_json::from_slice::<serde::de::IgnoredAny>(stripped)?;
-            Ok(DetectedFormat::Json)
+            Ok((DetectedFormat::Json, true))
         }
         Some("txt") => {
+            reject_binary_signature(bytes)?;
             validate_utf8_text(bytes)?;
-            Ok(DetectedFormat::Txt)
+            Ok((DetectedFormat::Txt, true))
         }
-        _ => detect_format(bytes, limits),
+        _ => Ok((detect_format(bytes, limits)?, false)),
     }
 }
 
@@ -224,10 +261,10 @@ pub async fn run_worker(spec_path: &Path, out: &Path) -> Result<Manifest> {
             .min(spec.limits.max_total_upload_bytes.saturating_sub(total));
         let bytes = read_artifact(input, Path::new(&format!("{id}.bin")), max)?;
         total += bytes.len() as u64;
-        let format = if spec.pass_through {
+        let (format, file_pass_through) = if spec.pass_through {
             detect_pass_through_format(&file.original_filename, &bytes, &spec.limits)?
         } else {
-            detect_format(&bytes, &spec.limits)?
+            (detect_format(&bytes, &spec.limits)?, false)
         };
         let raw_path = format!("raw/{id}.{}", format.extension());
         File::create_new(out.join(&raw_path))?.write_all(&bytes)?;
@@ -285,7 +322,7 @@ pub async fn run_worker(spec_path: &Path, out: &Path) -> Result<Manifest> {
                     None,
                 )?;
             }
-            DetectedFormat::Pdf if spec.pass_through => {}
+            DetectedFormat::Pdf if file_pass_through => {}
             DetectedFormat::Pdf => {
                 let pages = split_pdf(
                     &out.join(&raw_path),
@@ -509,17 +546,16 @@ impl IngestSupervisor<'_> {
         })
         .await??;
         verify_worker_manifest(&manifest, &spec, registry)?;
-        if !spec.pass_through
-            && self.ocr.enabled
-            && manifest
-                .files
-                .iter()
-                .any(|file| file.detected_format == DetectedFormat::Pdf)
+        if self.ocr.enabled
+            && manifest.files.iter().any(|file| {
+                file.detected_format == DetectedFormat::Pdf
+                    && !file_uses_pass_through(&spec, &file.original_filename)
+            })
         {
             tokio::select! {
                 biased;
                 () = cancel.cancelled() => return Err(io::Error::from(io::ErrorKind::Interrupted).into()),
-                result = self.add_ocr(staging, manifest, registry, &spec.limits) => result?,
+                result = self.add_ocr(staging, manifest, &spec, registry, &spec.limits) => result?,
             }
         }
         let (staging, snapshots) = (staging.to_owned(), snapshots.to_owned());
@@ -569,6 +605,7 @@ impl IngestSupervisor<'_> {
         &self,
         staging: &Path,
         mut manifest: Manifest,
+        spec: &IngestSpec,
         registry: &UploadRegistry,
         limits: &IngestLimits,
     ) -> Result<()> {
@@ -576,11 +613,10 @@ impl IngestSupervisor<'_> {
             return Err(IngestError::invalid("unsafe OCR output directory"));
         }
         let ocr = PdfSidecar::new(self.ocr, limits.clone())?;
-        for file in manifest
-            .files
-            .iter()
-            .filter(|f| f.detected_format == DetectedFormat::Pdf)
-        {
+        for file in manifest.files.iter().filter(|f| {
+            f.detected_format == DetectedFormat::Pdf
+                && !file_uses_pass_through(spec, &f.original_filename)
+        }) {
             let id = file.file_id;
             let record = registry
                 .get(&id)

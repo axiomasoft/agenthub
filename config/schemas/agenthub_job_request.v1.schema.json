@@ -84,6 +84,7 @@
     "preset": { "type": ["string", "null"], "minLength": 1, "maxLength": 128 },
     "max_repair_turns": { "type": "integer", "minimum": 0, "maximum": 2, "default": 0 },
     "allow_paid_fallback": { "type": "boolean", "default": false },
+    "pass_through": { "type": "boolean", "default": false },
     "max_cost_usd": { "type": ["string", "null"], "pattern": "^[0-9]+(\\.[0-9]{1,6})?$" },
     "previous_job_id": { "type": ["string", "null"], "format": "uuid" },
     "session_id": { "type": ["string", "null"], "minLength": 1, "maxLength": 128 }

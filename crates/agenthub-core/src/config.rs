@@ -139,6 +139,8 @@ pub struct IngestLimits {
     pub max_zip_entry_uncompressed_bytes: u64,
     pub max_zip_total_uncompressed_bytes: u64,
     pub max_zip_compression_ratio: u64,
+    #[serde(default = "default_max_xlsx_compression_ratio")]
+    pub max_xlsx_compression_ratio: u64,
     pub max_sheets: u64,
     pub max_rows_per_sheet: u64,
     pub max_cols_per_sheet: u64,
@@ -169,6 +171,7 @@ impl Default for IngestLimits {
             max_zip_entry_uncompressed_bytes: 32 * MIB,
             max_zip_total_uncompressed_bytes: 128 * MIB,
             max_zip_compression_ratio: 100,
+            max_xlsx_compression_ratio: default_max_xlsx_compression_ratio(),
             max_sheets: 64,
             max_rows_per_sheet: 50_000,
             max_cols_per_sheet: 256,
@@ -295,6 +298,10 @@ pub struct DeclarativeAccountConfig {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_max_xlsx_compression_ratio() -> u64 {
+    500
 }
 
 fn default_max_concurrent_workers() -> usize {

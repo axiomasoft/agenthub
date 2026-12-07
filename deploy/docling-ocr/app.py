@@ -26,6 +26,7 @@ import os
 from pathlib import Path
 import tempfile
 import threading
+import time
 import weakref
 
 from fastapi import FastAPI, File, HTTPException, UploadFile
@@ -34,7 +35,11 @@ MAX_UPLOAD_BYTES = int(os.environ.get("OCR_MAX_UPLOAD_BYTES", str(50 * 1024 * 10
 MAX_PAGES = int(os.environ.get("OCR_MAX_PAGES", "200"))
 MAX_PIXELS_PER_PAGE = int(os.environ.get("OCR_MAX_PIXELS_PER_PAGE", "25000000"))
 MAX_OUTPUT_BYTES = int(os.environ.get("OCR_MAX_OUTPUT_BYTES", str(32 * 1024 * 1024)))
-CONVERT_TIMEOUT_SECS = float(os.environ.get("OCR_CONVERT_TIMEOUT_SECS", "110"))
+TOTAL_TIMEOUT_SECS = float(os.environ.get("DOCLING_OCR_TOTAL_TIMEOUT_SECS", "110.0"))
+CONVERT_TIMEOUT_SECS = float(
+    os.environ.get("OCR_CONVERT_TIMEOUT_SECS", str(TOTAL_TIMEOUT_SECS))
+)
+SHUTDOWN_TIMEOUT_SECS = float(os.environ.get("DOCLING_OCR_SHUTDOWN_TIMEOUT_SECS", "2.0"))
 RENDER_DPI = int(os.environ.get("OCR_RENDER_DPI", "200"))
 ARTIFACTS_PATH = os.environ.get("DOCLING_ARTIFACTS_PATH", "/models")
 OCR_WORKERS = max(1, int(os.environ.get("DOCLING_OCR_WORKERS", "1")))
@@ -55,6 +60,7 @@ _WORKER_TASKS: int = 0
 class _LoopQueueState:
     slots: asyncio.Semaphore = field(default_factory=lambda: asyncio.Semaphore(OCR_WORKERS))
     waiting: int = 0
+    active_tasks: set[asyncio.Task[dict[str, object]]] = field(default_factory=set)
 
 
 _loop_states: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, _LoopQueueState] = (
@@ -106,15 +112,47 @@ def _ensure_executor() -> concurrent.futures.ProcessPoolExecutor:
         return _executor
 
 
-def _kill_executor_processes(executor: concurrent.futures.ProcessPoolExecutor) -> None:
-    processes = getattr(executor, "_processes", None)
-    if not processes:
+def _warmup_worker(pause_secs: float = 0.0) -> int:
+    if pause_secs > 0.0:
+        time.sleep(pause_secs)
+    return _WORKER_PID or os.getpid()
+
+
+def _warmup_executor() -> None:
+    executor = _ensure_executor()
+    pause_secs = 0.05 if OCR_WORKERS > 1 else 0.0
+    futures = [executor.submit(_warmup_worker, pause_secs) for _ in range(OCR_WORKERS)]
+    try:
+        for fut in futures:
+            fut.result()
+    except Exception:
+        _shutdown_executor(force=True)
+        raise
+
+
+def _terminate_and_reap_procs(procs: list[object], *, grace_secs: float) -> None:
+    if not procs:
         return
-    for proc in list(processes.values()):
+    if grace_secs > 0.0:
+        for proc in procs:
+            try:
+                if proc.is_alive():  # type: ignore[attr-defined]
+                    proc.terminate()  # type: ignore[attr-defined]
+            except Exception:  # pragma: no cover
+                pass
+        deadline = time.monotonic() + grace_secs
+        for proc in procs:
+            remaining = max(0.0, deadline - time.monotonic())
+            try:
+                if proc.is_alive():  # type: ignore[attr-defined]
+                    proc.join(timeout=remaining)  # type: ignore[attr-defined]
+            except Exception:  # pragma: no cover
+                pass
+    for proc in procs:
         try:
-            if proc.is_alive():
-                proc.kill()
-            proc.join(timeout=2)
+            if proc.is_alive():  # type: ignore[attr-defined]
+                proc.kill()  # type: ignore[attr-defined]
+            proc.join(timeout=0.5)  # type: ignore[attr-defined]
         except Exception:  # pragma: no cover
             pass
 
@@ -127,8 +165,10 @@ def _shutdown_executor(*, force: bool = False) -> None:
     if executor is None:
         return
     if force:
-        _kill_executor_processes(executor)
+        processes = getattr(executor, "_processes", None)
+        procs = list(processes.values()) if processes else []
         executor.shutdown(wait=False, cancel_futures=True)
+        _terminate_and_reap_procs(procs, grace_secs=min(0.25, SHUTDOWN_TIMEOUT_SECS))
     else:
         executor.shutdown(wait=True, cancel_futures=True)
 
@@ -139,17 +179,29 @@ def _reset_executor(failed_executor: concurrent.futures.ProcessPoolExecutor) -> 
         if _executor is not failed_executor:
             return
         _executor = None
-    _kill_executor_processes(failed_executor)
+    processes = getattr(failed_executor, "_processes", None)
+    procs = list(processes.values()) if processes else []
     failed_executor.shutdown(wait=False, cancel_futures=True)
+    _terminate_and_reap_procs(procs, grace_secs=0.0)
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
-    await asyncio.to_thread(_ensure_executor)
+    await asyncio.to_thread(_warmup_executor)
     try:
         yield
     finally:
-        await asyncio.to_thread(_shutdown_executor)
+        state = _loop_states.get(asyncio.get_running_loop())
+        if state is not None and state.active_tasks:
+            active = list(state.active_tasks)
+            for task in active:
+                task.cancel()
+            try:
+                async with asyncio.timeout(SHUTDOWN_TIMEOUT_SECS):
+                    await asyncio.gather(*active, return_exceptions=True)
+            except TimeoutError:
+                pass
+        await asyncio.to_thread(_shutdown_executor, force=True)
 
 
 app = FastAPI(title="agenthub-docling-ocr", version="0.4.0", lifespan=lifespan)
@@ -229,39 +281,53 @@ async def extract_tables(file: UploadFile = File(...)) -> dict[str, object]:
     if state.waiting >= MAX_QUEUE_DEPTH:
         raise HTTPException(status_code=503, detail="OCR worker queue is full")
 
+    request_started = time.monotonic()
     state.waiting += 1
     acquired = False
-    acquire_task = asyncio.ensure_future(state.slots.acquire())
     try:
         try:
-            await asyncio.wait_for(asyncio.shield(acquire_task), timeout=QUEUE_WAIT_SECONDS)
+            async with asyncio.timeout(QUEUE_WAIT_SECONDS):
+                await state.slots.acquire()
             acquired = True
         except TimeoutError as exc:
-            if (
-                acquire_task.done()
-                and not acquire_task.cancelled()
-                and acquire_task.exception() is None
-            ):
-                state.slots.release()
-            else:
-                acquire_task.cancel()
             raise HTTPException(status_code=503, detail="OCR worker is busy") from exc
     finally:
         state.waiting -= 1
 
+    slot_handed_off = False
     try:
         data = await file.read(MAX_UPLOAD_BYTES + 1)
         if len(data) > MAX_UPLOAD_BYTES:
             raise HTTPException(status_code=413, detail="PDF exceeds MAX_UPLOAD_BYTES")
         if not data.startswith(b"%PDF-"):
             raise HTTPException(status_code=400, detail="Invalid PDF magic header")
-        return await _extract(data)
+
+        elapsed_queue_wait = time.monotonic() - request_started
+        remaining_convert_timeout = min(
+            CONVERT_TIMEOUT_SECS,
+            max(1.0, TOTAL_TIMEOUT_SECS - elapsed_queue_wait),
+        )
+
+        task = asyncio.create_task(_extract(data, remaining_convert_timeout))
+        state.active_tasks.add(task)
+
+        def _on_done(done_task: asyncio.Task[dict[str, object]]) -> None:
+            state.active_tasks.discard(done_task)
+            try:
+                if not done_task.cancelled():
+                    _ = done_task.exception()
+            finally:
+                state.slots.release()
+
+        task.add_done_callback(_on_done)
+        slot_handed_off = True
+        return await asyncio.shield(task)
     finally:
-        if acquired:
+        if acquired and not slot_handed_off:
             state.slots.release()
 
 
-async def _extract(data: bytes) -> dict[str, object]:
+async def _extract(data: bytes, convert_timeout: float) -> dict[str, object]:
     with tempfile.TemporaryDirectory(prefix="docling-") as tmp_dir:
         pdf_path = Path(tmp_dir) / "input.pdf"
         result_path = Path(tmp_dir) / "result.json"
@@ -270,10 +336,10 @@ async def _extract(data: bytes) -> dict[str, object]:
         executor = _ensure_executor()
         loop = asyncio.get_running_loop()
         try:
-            await asyncio.wait_for(
-                loop.run_in_executor(executor, _worker_convert, str(pdf_path), str(result_path)),
-                timeout=CONVERT_TIMEOUT_SECS,
-            )
+            async with asyncio.timeout(convert_timeout):
+                await loop.run_in_executor(
+                    executor, _worker_convert, str(pdf_path), str(result_path)
+                )
         except TimeoutError as exc:
             await asyncio.to_thread(_reset_executor, executor)
             raise HTTPException(
@@ -286,6 +352,9 @@ async def _extract(data: bytes) -> dict[str, object]:
                 status_code=502,
                 detail="OCR worker terminated without result (OOM or crash)",
             ) from exc
+        except asyncio.CancelledError:
+            await asyncio.to_thread(_reset_executor, executor)
+            raise
 
         if not result_path.exists():
             raise HTTPException(status_code=502, detail="OCR worker terminated without result (OOM or crash)")

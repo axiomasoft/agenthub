@@ -43,6 +43,7 @@
     "allow_external_egress": { "type": "boolean" },
     "allow_paid_fallback": { "type": "boolean" },
     "allow_retry_on_unknown_outcome": { "type": "boolean" },
+    "pass_through": { "type": "boolean", "default": false },
     "deadline_at": { "type": "string", "format": "date-time" },
     "dialogue": { "type": "object", "required": ["requested_target", "request", "body_sha256"] },
     "uploaded_files": {

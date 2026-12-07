@@ -438,6 +438,8 @@ struct DialogueRequest {
     max_repair_turns: Option<u8>,
     #[serde(default)]
     allow_paid_fallback: bool,
+    #[serde(default)]
+    pass_through: bool,
     max_cost_usd: Option<String>,
     previous_job_id: Option<JobId>,
     session_id: Option<String>,
@@ -551,6 +553,7 @@ pub(super) async fn enqueue_dialogue_inputs(
         mode,
         preset: req.preset.clone(),
         allow_paid_fallback: req.allow_paid_fallback,
+        pass_through: req.pass_through,
         ..Default::default()
     };
     let mut messages = Vec::new();
@@ -1348,6 +1351,21 @@ mod tests {
             }]
         });
         assert!(catalog_validator.is_valid(&catalog));
+
+        // Verify DialogueRequest + schemas default pass_through=false and accept pass_through=true
+        let req_pt = json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "target": {"route_id": "openai", "model": "gpt-5.4"},
+            "pass_through": true
+        });
+        assert!(validator.is_valid(&req_pt));
+        let parsed_pt: DialogueRequest = serde_json::from_value(req_pt)?;
+        assert!(parsed_pt.pass_through);
+        let parsed_default: DialogueRequest = serde_json::from_value(json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "target": {"route_id": "openai", "model": "gpt-5.4"}
+        }))?;
+        assert!(!parsed_default.pass_through);
         Ok(())
     }
 }

@@ -94,7 +94,7 @@ pub(super) fn preflight_xlsb(
     mut zip: WorkbookZip<'_>,
     limits: &IngestLimits,
 ) -> Result<BTreeMap<String, Vec<Dimensions>>> {
-    scan_package_xml(&mut zip, limits, |_| false)?;
+    scan_package_xml(&mut zip, limits, false, |_| false)?;
     let mut shared_count = 0_u64;
     if let Some(index) = zip.index_for_name("xl/sharedStrings.bin") {
         bound(

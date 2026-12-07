@@ -159,6 +159,71 @@ fn local_name(name: &str) -> &str {
     name.rsplit(':').next().unwrap_or(name)
 }
 
+fn is_valid_xml_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\t' | '\n' | '\r' | '\u{20}'..='\u{D7FF}' | '\u{E000}'..='\u{FFFD}' | '\u{10000}'..='\u{10FFFF}'
+    )
+}
+
+fn decode_pi_pseudo_attr(raw: &str) -> Result<String> {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after_amp = &rest[amp + 1..];
+        let Some(semi) = after_amp.find(';') else {
+            return Err(IngestError::invalid(
+                "malformed XML entity reference in processing instruction",
+            ));
+        };
+        let entity = &after_amp[..semi];
+        let ch = match entity {
+            "amp" => '&',
+            "lt" => '<',
+            "gt" => '>',
+            "quot" => '"',
+            "apos" => '\'',
+            _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+                let hex = &entity[2..];
+                if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err(IngestError::invalid(
+                        "malformed hexadecimal XML character reference",
+                    ));
+                }
+                let code = u32::from_str_radix(hex, 16)
+                    .map_err(|_| IngestError::invalid("out-of-range XML character reference"))?;
+                char::from_u32(code)
+                    .filter(|&c| is_valid_xml_char(c))
+                    .ok_or_else(|| IngestError::invalid("invalid XML character reference"))?
+            }
+            _ if entity.starts_with('#') => {
+                let dec = &entity[1..];
+                if dec.is_empty() || !dec.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(IngestError::invalid(
+                        "malformed decimal XML character reference",
+                    ));
+                }
+                let code = dec
+                    .parse::<u32>()
+                    .map_err(|_| IngestError::invalid("out-of-range XML character reference"))?;
+                char::from_u32(code)
+                    .filter(|&c| is_valid_xml_char(c))
+                    .ok_or_else(|| IngestError::invalid("invalid XML character reference"))?
+            }
+            _ => {
+                return Err(IngestError::invalid(
+                    "unsupported XML entity reference in processing instruction",
+                ));
+            }
+        };
+        out.push(ch);
+        rest = &after_amp[semi + 1..];
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
 fn validate_pi(pi: &[u8]) -> Result<()> {
     let text = std::str::from_utf8(pi)
         .map_err(|_| IngestError::invalid("non-UTF-8 XML processing instruction"))?;
@@ -200,7 +265,11 @@ fn validate_pi(pi: &[u8]) -> Result<()> {
                 "XML processing instructions are forbidden",
             ));
         };
-        let value = after_quote[..end_quote].trim();
+        let decoded = decode_pi_pseudo_attr(&after_quote[..end_quote])?;
+        let value = decoded.trim();
+        if value.chars().any(char::is_control) {
+            return Err(IngestError::invalid("external XML reference"));
+        }
         let lower = value.to_ascii_lowercase();
         if lower.contains("://")
             || lower.contains("file:")
@@ -209,7 +278,7 @@ fn validate_pi(pi: &[u8]) -> Result<()> {
             || lower.contains("ftp:")
             || lower.contains("data:")
             || lower.contains("javascript:")
-            || lower.contains("\\\\")
+            || lower.contains('\\')
             || lower.contains("..")
         {
             return Err(IngestError::invalid("external XML reference"));
@@ -218,11 +287,20 @@ fn validate_pi(pi: &[u8]) -> Result<()> {
             key.to_ascii_lowercase().as_str(),
             "href" | "src" | "url" | "base" | "system"
         ) && !value.starts_with('#')
-            && (value.starts_with(['/', '\\']) || value.contains(':'))
+            && (value.is_empty()
+                || value.starts_with(['/', '\\'])
+                || value.contains("//")
+                || value.contains(':'))
         {
             return Err(IngestError::invalid("external XML reference"));
         }
-        cursor = after_quote[end_quote + quote.len_utf8()..].trim_start();
+        let remainder = &after_quote[end_quote + quote.len_utf8()..];
+        if !remainder.is_empty() && !remainder.starts_with(char::is_whitespace) {
+            return Err(IngestError::invalid(
+                "XML processing instructions are forbidden",
+            ));
+        }
+        cursor = remainder.trim_start();
     }
     Ok(())
 }

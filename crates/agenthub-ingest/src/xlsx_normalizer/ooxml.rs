@@ -12,7 +12,7 @@ use crate::{
     IngestError, IngestLimits, Result,
     gge_xml::{attributes, scan_xml},
     limits::bound,
-    magic::safe_zip_name,
+    magic::{is_xl_embeddings_entry, safe_zip_name},
 };
 
 pub(super) fn relationships(
@@ -39,7 +39,10 @@ pub(super) fn relationships(
             } else {
                 format!("xl/{target}")
             };
-            if !safe_zip_name(&target) || relationships.insert(id, target).is_some() {
+            if !safe_zip_name(&target)
+                || (!binary && is_xl_embeddings_entry(&target, false))
+                || relationships.insert(id, target).is_some()
+            {
                 return Err(IngestError::invalid(
                     "unsafe or duplicate workbook relationship",
                 ));
@@ -53,11 +56,12 @@ pub(super) fn relationships(
 pub(super) fn scan_package_xml(
     archive: &mut WorkbookZip<'_>,
     limits: &IngestLimits,
+    skip_embeddings: bool,
     handled: impl Fn(&str) -> bool,
 ) -> Result<()> {
     for index in 0..archive.len() {
         let entry = archive.by_index(index)?;
-        if entry.is_dir() {
+        if entry.is_dir() || (skip_embeddings && is_xl_embeddings_entry(entry.name(), false)) {
             continue;
         }
         let name = entry.name().to_ascii_lowercase();
@@ -94,10 +98,14 @@ pub(super) fn preflight_xlsx(
     mut zip: WorkbookZip<'_>,
     limits: &IngestLimits,
 ) -> Result<BTreeMap<String, WorksheetCells>> {
-    let package_paths: BTreeMap<_, _> = zip
-        .file_names()
-        .map(|path| (path.to_ascii_lowercase(), path.to_owned()))
-        .collect();
+    let mut package_paths = BTreeMap::new();
+    for index in 0..zip.len() {
+        let entry = zip.by_index(index)?;
+        let path = entry.name();
+        if !is_xl_embeddings_entry(path, entry.is_dir()) {
+            package_paths.insert(path.to_ascii_lowercase(), path.to_owned());
+        }
+    }
     let rels_path = package_paths
         .get("xl/_rels/workbook.xml.rels")
         .ok_or_else(|| IngestError::invalid("missing workbook relationships"))?;
@@ -152,7 +160,7 @@ pub(super) fn preflight_xlsx(
         )?;
         shared_strings = count_shared_strings(BufReader::new(entry), limits)?;
     }
-    scan_package_xml(&mut zip, limits, |path| {
+    scan_package_xml(&mut zip, limits, true, |path| {
         path == "xl/workbook.xml"
             || package_paths
                 .get("xl/sharedstrings.xml")

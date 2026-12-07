@@ -87,6 +87,7 @@ struct ChatOptions {
     target: Option<Value>,
     attachments: Option<Value>,
     allow_paid_fallback: Option<bool>,
+    pass_through: Option<bool>,
     preset: Option<String>,
     reasoning_effort: Option<agenthub_core::models::ReasoningEffort>,
     routing_hint: Option<agenthub_core::models::ProviderKind>,
@@ -135,6 +136,7 @@ pub async fn submit_chat(
                 "target",
                 "attachments",
                 "allow_paid_fallback",
+                "pass_through",
                 "idempotency_key",
             ],
         )?;
@@ -194,6 +196,7 @@ pub async fn submit_chat(
         let mut dialogue = json!({"target":target,"messages":body.messages,"preset":body.agenthub.preset,
             "attachments":body.attachments.or(body.agenthub.attachments).unwrap_or_else(||json!([])),
             "allow_paid_fallback":body.agenthub.allow_paid_fallback.unwrap_or(false),
+            "pass_through":body.agenthub.pass_through.unwrap_or(false),
             "execution_mode":if body.stream{"sse"}else{"sync"}});
         if let Some(format) = body.response_format {
             dialogue["response_format"] = format;
@@ -252,6 +255,7 @@ fn unpinned_chat_inputs(
     let task = Task {
         preset: body.agenthub.preset,
         allow_paid_fallback: body.agenthub.allow_paid_fallback.unwrap_or(true),
+        pass_through: body.agenthub.pass_through.unwrap_or(false),
         overrides: Value::Object(overrides),
         ..Task::default()
     };

@@ -422,5 +422,84 @@ async fn pass_through_preserves_normalized_txt_md_json_pdf_with_bounds() -> Test
             "{filename} should be rejected"
         );
     }
+
+    // Disguised binary magic signatures renamed to .txt/.md/.json MUST be rejected even if valid UTF-8
+    for (filename, disguised) in [
+        (
+            "disguised.txt",
+            b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\n%%EOF\n".as_slice(),
+        ),
+        (
+            "disguised.md",
+            b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\n%%EOF\n".as_slice(),
+        ),
+        (
+            "bom_disguised.md",
+            b"\xef\xbb\xbf %PDF-1.4\n%%EOF\n".as_slice(),
+        ),
+        ("zip_as_txt.txt", b"PK\x03\x04plain-ascii-zip".as_slice()),
+        ("rar_as_md.md", b"Rar!ascii-rar".as_slice()),
+        (
+            "ole_as_txt.txt",
+            b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1".as_slice(),
+        ),
+    ] {
+        let bad_dir = tempfile::tempdir()?;
+        let bad_root = bad_dir.path();
+        let (mut bad_spec, _) = setup(bad_root, &[(filename, disguised)], IngestLimits::default())?;
+        bad_spec.pass_through = true;
+        let bad_spec_path = bad_root.join("uploads/ingest_spec.json");
+        fs::write(&bad_spec_path, serde_json::to_vec(&bad_spec)?)?;
+        assert!(
+            run_worker(&bad_spec_path, &bad_root.join("staging"))
+                .await
+                .is_err(),
+            "{filename} with binary magic should be rejected"
+        );
+    }
+
+    // Unrecognized extension PDF in pass_through mode falls back to normal PDF splitting (file_pass_through=false)
+    let split_pdf_bytes = {
+        use std::fmt::Write;
+        let objects = [
+            "<</Type /Catalog /Pages 2 0 R>>",
+            "<</Type /Pages /Count 1 /Kids [3 0 R]>>",
+            "<</Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources <<>>>>",
+        ];
+        let mut pdf = "%PDF-1.4\n".to_owned();
+        let mut offsets = String::new();
+        for (i, object) in objects.iter().enumerate() {
+            writeln!(offsets, "{:010} 00000 n ", pdf.len())?;
+            writeln!(pdf, "{} 0 obj\n{object}\nendobj", i + 1)?;
+        }
+        let start = pdf.len();
+        write!(
+            pdf,
+            "xref\n0 4\n0000000000 65535 f \n{offsets}trailer\n<</Size 4 /Root 1 0 R>>\nstartxref\n{start}\n%%EOF\n"
+        )?;
+        pdf.into_bytes()
+    };
+    let fallback_dir = tempfile::tempdir()?;
+    let fallback_root = fallback_dir.path();
+    let (mut fallback_spec, _) = setup(
+        fallback_root,
+        &[("opaque.bin", &split_pdf_bytes)],
+        IngestLimits::default(),
+    )?;
+    fallback_spec.pass_through = true;
+    let fallback_spec_path = fallback_root.join("uploads/ingest_spec.json");
+    fs::write(&fallback_spec_path, serde_json::to_vec(&fallback_spec)?)?;
+    let fallback_manifest = run_worker(&fallback_spec_path, &fallback_root.join("staging")).await?;
+    assert_eq!(
+        fallback_manifest.files[0].detected_format,
+        DetectedFormat::Pdf
+    );
+    assert!(
+        fallback_manifest
+            .normalized_artifacts
+            .iter()
+            .any(|artifact| artifact.kind == ArtifactKind::PdfPageRef),
+        "unrecognized extension PDF must run normal PDF page splitting"
+    );
     Ok(())
 }

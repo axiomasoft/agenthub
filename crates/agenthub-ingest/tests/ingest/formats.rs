@@ -62,7 +62,44 @@ fn ole_with_stream(stream_name: &str, _extra: &[u8]) -> TestResult<Vec<u8>> {
 
     let mut directory = vec![0_u8; 512];
     ole_entry(&mut directory[..128], "Root Entry", 5, end, 0)?;
+    directory[76..80].copy_from_slice(&1_u32.to_le_bytes());
     ole_entry(&mut directory[128..256], stream_name, 2, end, 0)?;
+
+    header.extend(fat);
+    header.extend(directory);
+    Ok(header)
+}
+
+fn ole_with_tree(entries: &[(&str, u8, u32, u32, u32)]) -> TestResult<Vec<u8>> {
+    let end = 0xffff_fffe_u32;
+    let mut header = vec![0_u8; 512];
+    header[..8].copy_from_slice(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1");
+    header[24..34].copy_from_slice(&[0x3e, 0, 3, 0, 0xfe, 0xff, 9, 0, 6, 0]);
+    header[44..48].copy_from_slice(&1_u32.to_le_bytes());
+    header[48..52].copy_from_slice(&1_u32.to_le_bytes());
+    header[56..60].copy_from_slice(&4096_u32.to_le_bytes());
+    header[60..64].copy_from_slice(&end.to_le_bytes());
+    header[68..72].copy_from_slice(&end.to_le_bytes());
+    header[80..].fill(0xff);
+
+    let dir_sectors = entries.len().div_ceil(4).max(1);
+    let mut fat = vec![0xff; 512];
+    fat[..4].copy_from_slice(&0xffff_fffd_u32.to_le_bytes());
+    for i in 0..dir_sectors {
+        let sector = (i + 1) as u32;
+        let next = if i + 1 < dir_sectors { sector + 1 } else { end };
+        let off = sector as usize * 4;
+        fat[off..off + 4].copy_from_slice(&next.to_le_bytes());
+    }
+
+    let mut directory = vec![0_u8; dir_sectors * 512];
+    for (idx, &(name, kind, left, right, child)) in entries.iter().enumerate() {
+        let slot = &mut directory[idx * 128..(idx + 1) * 128];
+        ole_entry(slot, name, kind, end, 0)?;
+        slot[68..72].copy_from_slice(&left.to_le_bytes());
+        slot[72..76].copy_from_slice(&right.to_le_bytes());
+        slot[76..80].copy_from_slice(&child.to_le_bytes());
+    }
 
     header.extend(fat);
     header.extend(directory);
@@ -72,6 +109,7 @@ fn ole_with_stream(stream_name: &str, _extra: &[u8]) -> TestResult<Vec<u8>> {
 #[test]
 fn ole2_stream_detection_distinguishes_xls_from_doc_and_corrupt() -> TestResult {
     let limits = IngestLimits::default();
+    let free = 0xffff_ffff_u32;
     for name in ["Workbook", "Book", "wOrKbOoK", "bOoK"] {
         let bytes = ole_with_stream(name, b"")?;
         assert_eq!(
@@ -84,6 +122,39 @@ fn ole2_stream_detection_distinguishes_xls_from_doc_and_corrupt() -> TestResult 
         let bytes = ole_with_stream(unsupported, b"")?;
         assert!(detect_format(&bytes, &limits).is_err(), "{unsupported}");
     }
+
+    // Root storage has WordDocument while nested sub-storage has Workbook -> MUST be rejected
+    let nested_workbook = ole_with_tree(&[
+        ("Root Entry", 5, free, free, 1),
+        ("WordDocument", 2, free, 2, free),
+        ("ObjectPool", 1, free, free, 3),
+        ("Workbook", 2, free, free, free),
+    ])?;
+    assert!(detect_format(&nested_workbook, &limits).is_err());
+
+    // Even without WordDocument, Workbook only inside a nested sub-storage MUST NOT classify as Xls
+    let only_nested_workbook = ole_with_tree(&[
+        ("Root Entry", 5, free, free, 1),
+        ("ObjectPool", 1, free, free, 2),
+        ("Workbook", 2, free, free, free),
+    ])?;
+    assert!(detect_format(&only_nested_workbook, &limits).is_err());
+
+    // Conflicting top-level markers (WordDocument + Workbook both in root storage) -> rejected
+    let conflicting_root = ole_with_tree(&[
+        ("Root Entry", 5, free, free, 1),
+        ("Workbook", 2, free, 2, free),
+        ("WordDocument", 2, free, free, free),
+    ])?;
+    assert!(detect_format(&conflicting_root, &limits).is_err());
+
+    // Cyclic sibling tree in root directory must fail cleanly without looping
+    let cyclic_tree = ole_with_tree(&[
+        ("Root Entry", 5, free, free, 1),
+        ("Workbook", 2, 2, free, free),
+        ("SummaryInformation", 2, 1, free, free),
+    ])?;
+    assert!(detect_format(&cyclic_tree, &limits).is_err());
 
     // Truncated header / missing sectors
     assert!(detect_format(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1", &limits).is_err());
@@ -177,6 +248,107 @@ fn xlsx_allows_500_compression_ratio_and_ignores_xl_embeddings() -> TestResult {
         CompressionMethod::Stored,
     )?;
     assert!(verify_zip_bounds(&outside_embeddings, &limits).is_err());
+
+    // A regular file named literally "xl/embeddings" (without trailing slash) MUST NOT be skipped
+    let regular_file_named_embeddings = archive(
+        &[
+            ("xl/workbook.xml", b"<workbook/>"),
+            ("xl/embeddings", &ole_payload),
+        ],
+        CompressionMethod::Stored,
+    )?;
+    assert!(verify_zip_bounds(&regular_file_named_embeddings, &limits).is_err());
+
+    // Explicit directory entry "xl/embeddings/" is allowed
+    let mut dir_writer = ZipWriter::new(Cursor::new(Vec::new()));
+    dir_writer.add_directory("xl/embeddings/", SimpleFileOptions::default())?;
+    dir_writer.start_file("xl/workbook.xml", SimpleFileOptions::default())?;
+    std::io::Write::write_all(&mut dir_writer, b"<workbook/>")?;
+    dir_writer.start_file("xl/embeddings/oleObject1.bin", SimpleFileOptions::default())?;
+    std::io::Write::write_all(&mut dir_writer, &ole_payload)?;
+    assert_eq!(
+        verify_zip_bounds(&dir_writer.finish()?.into_inner(), &limits)?,
+        DetectedFormat::Xlsx
+    );
+
+    // Custom max_xlsx_compression_ratio=50 applies directly to .xlsx while .xlsb keeps max_zip_compression_ratio=100
+    let mut ratio_75 = Vec::with_capacity(64 << 10);
+    let mut rng = 0x1234_5678_u32;
+    for _ in 0..850 {
+        rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        ratio_75.push((rng >> 24) as u8);
+    }
+    ratio_75.resize(64 << 10, b'x');
+    let xlsx_75 = archive(
+        &[
+            ("xl/workbook.xml", b"<workbook/>"),
+            ("xl/worksheets/sheet1.xml", &ratio_75),
+        ],
+        CompressionMethod::Deflated,
+    )?;
+    let xlsb_75 = archive(
+        &[
+            ("xl/workbook.bin", b"records"),
+            ("xl/worksheets/sheet1.bin", &ratio_75),
+        ],
+        CompressionMethod::Deflated,
+    )?;
+    let xlsx_50_limits = IngestLimits {
+        max_xlsx_compression_ratio: 50,
+        ..limits.clone()
+    };
+    assert!(matches!(
+        verify_zip_bounds(&xlsx_75, &xlsx_50_limits),
+        Err(IngestError::Limit(_))
+    ));
+    assert_eq!(
+        verify_zip_bounds(&xlsb_75, &xlsx_50_limits)?,
+        DetectedFormat::Xlsb
+    );
+    Ok(())
+}
+
+#[test]
+fn xlsx_embeddings_count_against_total_budget_and_skip_downstream_xml_scans() -> TestResult {
+    // 1) Embedded XML/rels/VML inside xl/embeddings/ are never decompressed or parsed by scan_package_xml
+    let embedded_bad_xml = br#"<!DOCTYPE evil><evil attr="https://evil.example"/>"#;
+    let embedded_bad_rels =
+        br#"<Relationships><Relationship Id="r1" Target="https://evil.example/x" TargetMode="External"/></Relationships>"#;
+    let embedded_bad_vml = br#"<!DOCTYPE vml><vml>not-scanned</vml>"#;
+    let valid_with_embeddings = xlsx_with_parts(
+        WORKSHEET,
+        &[
+            ("xl/embeddings/item1.xml", embedded_bad_xml),
+            ("xl/embeddings/item1.rels", embedded_bad_rels),
+            ("xl/embeddings/drawing1.vml", embedded_bad_vml),
+        ],
+    )?;
+    let artifacts = normalize_workbook(&valid_with_embeddings, &IngestLimits::default())?;
+    assert_eq!(artifacts.workbook_summary.sheets.len(), 1);
+
+    // 2) Skipped xl/embeddings/ entries count against max_zip_total_uncompressed_bytes via normalize_workbook
+    let big_embedding = vec![0x41_u8; 4096];
+    let over_budget_xlsx =
+        xlsx_with_parts(WORKSHEET, &[("xl/embeddings/huge.bin", &big_embedding)])?;
+    let tight_budget = IngestLimits {
+        max_zip_total_uncompressed_bytes: 3000,
+        ..IngestLimits::default()
+    };
+    assert!(matches!(
+        normalize_workbook(&over_budget_xlsx, &tight_budget),
+        Err(IngestError::Limit(_))
+    ));
+
+    // 3) Workbook relationships MUST NOT select any XML part inside xl/embeddings/
+    let rel_to_embeddings = archive(
+        &[
+            ("xl/workbook.xml", br#"<workbook xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Estimate" sheetId="1" r:id="rId1"/></sheets></workbook>"#),
+            ("xl/_rels/workbook.xml.rels", br#"<Relationships><Relationship Id="rId1" Target="embeddings/sheet1.xml"/></Relationships>"#),
+            ("xl/embeddings/sheet1.xml", WORKSHEET.as_bytes()),
+        ],
+        CompressionMethod::Stored,
+    )?;
+    assert!(normalize_workbook(&rel_to_embeddings, &IngestLimits::default()).is_err());
     Ok(())
 }
 
@@ -696,6 +868,16 @@ fn gge_indexes_source_and_rejects_xml_external_inputs_and_limits() -> TestResult
         r#"<Object><include href="https://invalid.example/data"/></Object>"#,
         r#"<?xml-stylesheet href="file:///private"?><Object/>"#,
         r#"<?xml-stylesheet type="text/xsl" href="https://evil.example/a.xsl"?><Object/>"#,
+        r#"<?xml-stylesheet href="http&#x3a;//evil.example/a.xsl"?><Object/>"#,
+        r#"<?xml-stylesheet href="&#x68;&#x74;&#x74;&#x70;://evil.example/a.xsl"?><Object/>"#,
+        r#"<?xml-stylesheet href="&#46;&#46;/secret.xsl"?><Object/>"#,
+        r#"<?xml-stylesheet href="&#x2f;etc/passwd"?><Object/>"#,
+        r#"<?xml-stylesheet href="&#x2f;&#x2f;evil.example/a.xsl"?><Object/>"#,
+        r#"<?xml-stylesheet href="&#x5c;share\a.xsl"?><Object/>"#,
+        r#"<?xml-stylesheet href="http&#x09;://evil.example/a.xsl"?><Object/>"#,
+        r#"<?xml-stylesheet href="style&unknown;.xsl"?><Object/>"#,
+        r#"<?xml-stylesheet href="&#xZZ;.xsl"?><Object/>"#,
+        r#"<?xml-stylesheet href="&#0;style.xsl"?><Object/>"#,
         r#"<?evil-pi foo="bar"?><Object/>"#,
         "<Object/><Object/>",
         "<Object><open></Object>",
