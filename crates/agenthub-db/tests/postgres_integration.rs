@@ -1680,8 +1680,13 @@ async fn dispatch_balances_tenants_and_obeys_queue_wait_at_claim() -> TestResult
     let ids = |rows: Vec<jobs::QueueEntry>| rows.into_iter().map(|row| row.id).collect::<Vec<_>>();
 
     assert_eq!(
-        ids(jobs::dispatch_candidates(&db.pool, "node", &[], 3).await?),
+        ids(jobs::dispatch_candidates(&db.pool, "node", &[], &[], 3).await?),
         [a1.job_id.0, b1.job_id.0, a2.job_id.0]
+    );
+    // A backed-off queued job is excluded from candidates without counting as an occupied tenant slot.
+    assert_eq!(
+        ids(jobs::dispatch_candidates(&db.pool, "node", &[], &[a1.job_id.0], 3).await?),
+        [a2.job_id.0, b1.job_id.0, a3.job_id.0]
     );
     let active = jobs::claim_job_for_ingest_with_timeout(
         &db.pool,
@@ -1694,7 +1699,7 @@ async fn dispatch_balances_tenants_and_obeys_queue_wait_at_claim() -> TestResult
     .await?;
     assert_eq!(active, 1);
     assert_eq!(
-        ids(jobs::dispatch_candidates(&db.pool, "node", &[a1.job_id.0], 3).await?),
+        ids(jobs::dispatch_candidates(&db.pool, "node", &[a1.job_id.0], &[], 3).await?),
         [b1.job_id.0, a2.job_id.0, b2.job_id.0]
     );
     sqlx::query(
@@ -1853,19 +1858,25 @@ async fn migration_0002_and_0007_constraints_and_dedicated_listeners() -> TestRe
     let tenant = TenantId::new_v4();
 
     // Finding 1: Docker HTTP webhook endpoint succeeds while non-HTTP/HTTPS schemes fail CHECK.
+    let valid_secret = "0123456789abcdef".repeat(4);
     let http_endpoint = outbox::register_managed_endpoint(
         &db.pool,
         tenant,
         "http://app/api/agenthub/v1/webhook",
-        "sec",
+        &valid_secret,
     )
     .await?;
     assert_ne!(http_endpoint, Uuid::nil());
-    assert!(
-        outbox::register_managed_endpoint(&db.pool, tenant, "ftp://app/webhook", "sec")
+    let ftp_err =
+        outbox::register_managed_endpoint(&db.pool, tenant, "ftp://app/webhook", &valid_secret)
             .await
-            .is_err()
-    );
+            .err()
+            .ok_or("expected ftp URL to fail webhook_endpoints_url_check")?;
+    let DbError::Sql(sqlx::Error::Database(db_err)) = ftp_err else {
+        return Err(format!("expected database error for ftp URL, got {ftp_err}").into());
+    };
+    assert_eq!(db_err.code().as_deref(), Some("23514"));
+    assert_eq!(db_err.constraint(), Some("webhook_endpoints_url_check"));
 
     // Finding 8: Anchored origin CHECK rejects lookalike public domains and accepts Docker/loopback.
     let account_id = Uuid::new_v4();

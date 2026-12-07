@@ -193,31 +193,36 @@ pub struct QueueEntry {
     pub preset_version: Option<i32>,
 }
 
+const DISPATCH_CANDIDATES_SQL: &str = "WITH queued AS (
+    SELECT j.*, row_number() OVER (PARTITION BY tenant_id ORDER BY created_at,id) AS position
+    FROM execution_jobs j
+    WHERE node_id=$1 AND status='QUEUED' AND id<>ALL($2) AND id<>ALL($3)
+), occupied AS (
+    SELECT tenant_id,count(*) AS slots FROM execution_jobs WHERE id=ANY($2) GROUP BY tenant_id
+)
+SELECT q.request_sha256,q.request_body_sha256,q.requested_account_id,q.requested_model,q.requested_effort,q.failover_policy,q.previous_job_id,q.session_id,
+q.id,q.tenant_id,q.job_generation,q.request_manifest_path,q.deadline_at,q.preset_slug,q.preset_version
+FROM queued q LEFT JOIN occupied o USING (tenant_id)
+ORDER BY q.position+COALESCE(o.slots,0),q.created_at,q.id LIMIT $4";
+
 /// Apply PAMWS tenant order with each preceding selection counted as an
 /// occupied slot. This lets a single batch distribute free workers across tenants.
+/// Both `active` and `backed_off` jobs are excluded from candidate selection, while
+/// only `active` worker jobs count toward occupied tenant slots.
 pub async fn dispatch_candidates(
     pool: &PgPool,
     node: &str,
     active: &[Uuid],
+    backed_off: &[Uuid],
     slots: i64,
 ) -> Result<Vec<QueueEntry>, DbError> {
-    Ok(sqlx::query_as(
-        "WITH queued AS (
-            SELECT j.*, row_number() OVER (PARTITION BY tenant_id ORDER BY created_at,id) AS position
-            FROM execution_jobs j WHERE node_id=$1 AND status='QUEUED' AND id<>ALL($2)
-        ), occupied AS (
-            SELECT tenant_id,count(*) AS slots FROM execution_jobs WHERE id=ANY($2) GROUP BY tenant_id
-        )
-        SELECT q.request_sha256,q.request_body_sha256,q.requested_account_id,q.requested_model,q.requested_effort,q.failover_policy,q.previous_job_id,q.session_id,
-        q.id,q.tenant_id,q.job_generation,q.request_manifest_path,q.deadline_at,q.preset_slug,q.preset_version
-        FROM queued q LEFT JOIN occupied o USING (tenant_id)
-        ORDER BY q.position+COALESCE(o.slots,0),q.created_at,q.id LIMIT $3",
-    )
-    .bind(node)
-    .bind(active)
-    .bind(slots)
-    .fetch_all(pool)
-    .await?)
+    Ok(sqlx::query_as(DISPATCH_CANDIDATES_SQL)
+        .bind(node)
+        .bind(active)
+        .bind(backed_off)
+        .bind(slots)
+        .fetch_all(pool)
+        .await?)
 }
 
 pub async fn claim_job_for_ingest(
@@ -502,4 +507,16 @@ pub async fn load_terminal_receipt(
         'output_tokens',output_tokens,'reasoning_tokens',reasoning_tokens)) ORDER BY attempt_number),'[]') attempts FROM execution_attempts WHERE job_id=j.id) a
         WHERE j.id=$1 AND j.tenant_id=$2 AND j.finished_at IS NOT NULL")
         .bind(id.0).bind(tenant.0).fetch_optional(pool).await?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DISPATCH_CANDIDATES_SQL;
+
+    #[test]
+    fn dispatch_candidates_sql_excludes_backed_off_without_counting_as_occupied() {
+        assert!(DISPATCH_CANDIDATES_SQL.contains("id<>ALL($2) AND id<>ALL($3)"));
+        assert!(DISPATCH_CANDIDATES_SQL.contains("WHERE id=ANY($2) GROUP BY tenant_id"));
+        assert!(!DISPATCH_CANDIDATES_SQL.contains("ANY($3)"));
+    }
 }

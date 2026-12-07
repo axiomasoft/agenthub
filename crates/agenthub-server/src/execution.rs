@@ -345,6 +345,7 @@ enum WorkerOutcome {
 struct ContentionEntry {
     retry_at: tokio::time::Instant,
     attempts: u32,
+    wakeup_pending: bool,
 }
 
 #[derive(Default)]
@@ -367,6 +368,7 @@ impl ContentionTracker {
             ContentionEntry {
                 retry_at: now + delay,
                 attempts,
+                wakeup_pending: true,
             },
         );
         delay
@@ -379,18 +381,39 @@ impl ContentionTracker {
     fn excluded_ids(&mut self, now: tokio::time::Instant) -> Vec<Uuid> {
         self.entries
             .retain(|_, entry| entry.retry_at + CONTENTION_STALE_TTL > now);
-        self.entries
-            .iter()
-            .filter_map(|(&id, entry)| (entry.retry_at > now).then_some(id))
-            .collect()
+        let mut excluded = Vec::new();
+        for (&id, entry) in &mut self.entries {
+            if entry.retry_at > now {
+                excluded.push(id);
+            } else {
+                // The upcoming scheduling query considers this job, so consume its retry wakeup
+                // while retaining attempt history until CONTENTION_STALE_TTL expires.
+                entry.wakeup_pending = false;
+            }
+        }
+        excluded
     }
 
-    fn next_wakeup(&self, now: tokio::time::Instant) -> Option<tokio::time::Instant> {
-        self.entries
-            .values()
-            .filter(|entry| entry.retry_at > now)
-            .map(|entry| entry.retry_at)
-            .min()
+    fn next_wakeup(&mut self, now: tokio::time::Instant) -> Option<Duration> {
+        let mut expired_pending = false;
+        let mut earliest_future: Option<tokio::time::Instant> = None;
+        for entry in self.entries.values_mut() {
+            if !entry.wakeup_pending {
+                continue;
+            }
+            if entry.retry_at <= now {
+                entry.wakeup_pending = false;
+                expired_pending = true;
+            } else {
+                earliest_future =
+                    Some(earliest_future.map_or(entry.retry_at, |cur| cur.min(entry.retry_at)));
+            }
+        }
+        if expired_pending {
+            Some(Duration::ZERO)
+        } else {
+            earliest_future.map(|deadline| deadline.saturating_duration_since(now))
+        }
     }
 }
 
@@ -506,8 +529,8 @@ pub async fn dispatch(app: App) {
                 }
             },
             _ = async {
-                if let Some(deadline) = next_retry {
-                    tokio::time::sleep_until(deadline).await;
+                if let Some(delay) = next_retry {
+                    tokio::time::sleep(delay).await;
                 } else {
                     std::future::pending::<()>().await;
                 }
@@ -519,6 +542,21 @@ pub async fn dispatch(app: App) {
         }
     }
     while workers.join_next().await.is_some() {}
+}
+
+async fn select_dispatch_candidates<F, Fut>(
+    active_worker_ids: Vec<Uuid>,
+    contended: &mut ContentionTracker,
+    slots: usize,
+    now: tokio::time::Instant,
+    fetch_candidates: F,
+) -> Result<Vec<jobs::QueueEntry>, DbError>
+where
+    F: FnOnce(Vec<Uuid>, Vec<Uuid>, i64) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<jobs::QueueEntry>, DbError>>,
+{
+    let backed_off_ids = contended.excluded_ids(now);
+    fetch_candidates(active_worker_ids, backed_off_ids, slots as i64).await
 }
 
 async fn schedule(
@@ -535,14 +573,24 @@ async fn schedule(
     if slots == 0 || app.stop.is_cancelled() {
         return;
     }
-    let mut excluded: Vec<Uuid> = app.active.iter().map(|entry| *entry.key()).collect();
-    for id in contended.excluded_ids(tokio::time::Instant::now()) {
-        if !excluded.contains(&id) {
-            excluded.push(id);
-        }
-    }
-    let jobs =
-        jobs::dispatch_candidates(&app.db, &app.cfg.server.node_id, &excluded, slots as i64).await;
+    let active_worker_ids: Vec<Uuid> = app.active.iter().map(|entry| *entry.key()).collect();
+    let jobs = select_dispatch_candidates(
+        active_worker_ids,
+        contended,
+        slots,
+        tokio::time::Instant::now(),
+        |active, backed_off, limit| async move {
+            jobs::dispatch_candidates(
+                &app.db,
+                &app.cfg.server.node_id,
+                &active,
+                &backed_off,
+                limit,
+            )
+            .await
+        },
+    )
+    .await;
     let Ok(jobs) = jobs else {
         tracing::warn!("could not read job queue");
         return;
@@ -1633,10 +1681,7 @@ mod tests {
             Duration::from_millis(250)
         );
         assert_eq!(tracker.excluded_ids(t0), vec![job_a]);
-        assert_eq!(
-            tracker.next_wakeup(t0),
-            Some(t0 + Duration::from_millis(250))
-        );
+        assert_eq!(tracker.next_wakeup(t0), Some(Duration::from_millis(250)));
 
         // After 250ms expires, job_a is eligible again while job_b is not excluded.
         let t1 = t0 + Duration::from_millis(250);
@@ -1665,5 +1710,76 @@ mod tests {
         tracker.clear(job_a);
         assert!(tracker.excluded_ids(t3).is_empty());
         assert_eq!(tracker.next_wakeup(t3), None);
+    }
+
+    #[test]
+    fn contention_tracker_wakes_immediately_once_when_deadline_expires_during_query() {
+        let mut tracker = ContentionTracker::default();
+        let job_a = Uuid::new_v4();
+        let job_b = Uuid::new_v4();
+        let t0 = tokio::time::Instant::now();
+
+        assert_eq!(
+            tracker.record_contended(job_a, t0),
+            Duration::from_millis(250)
+        );
+        assert_eq!(
+            tracker.record_contended(job_b, t0 + Duration::from_millis(100)),
+            Duration::from_millis(250)
+        );
+
+        // Scheduling query starts at t0 + 240ms while both jobs are still excluded.
+        let query_start = t0 + Duration::from_millis(240);
+        let excluded = tracker.excluded_ids(query_start);
+        assert!(excluded.contains(&job_a));
+        assert!(excluded.contains(&job_b));
+
+        // By the time the query finishes at t0 + 260ms, job_a's deadline has passed.
+        // next_wakeup must fire immediately once (Duration::ZERO) and consume job_a's wakeup,
+        // then report the remaining future wakeup for job_b without resetting job_a's attempt count.
+        let query_end = t0 + Duration::from_millis(260);
+        assert_eq!(tracker.next_wakeup(query_end), Some(Duration::ZERO));
+        assert_eq!(
+            tracker.next_wakeup(query_end),
+            Some(Duration::from_millis(90))
+        );
+        assert_eq!(tracker.excluded_ids(query_end), vec![job_b]);
+        assert_eq!(
+            tracker.record_contended(job_a, query_end),
+            Duration::from_millis(500)
+        );
+    }
+
+    #[tokio::test]
+    async fn select_dispatch_candidates_separates_active_workers_from_backed_off_jobs() -> TestResult
+    {
+        let mut tracker = ContentionTracker::default();
+        let active_job = Uuid::new_v4();
+        let backed_off_job = Uuid::new_v4();
+        let t0 = tokio::time::Instant::now();
+        tracker.record_contended(backed_off_job, t0);
+
+        let mut seen_active = Vec::new();
+        let mut seen_backed_off = Vec::new();
+        let mut seen_slots = 0;
+        let result = select_dispatch_candidates(
+            vec![active_job],
+            &mut tracker,
+            3,
+            t0,
+            |active, backed_off, slots| {
+                seen_active = active;
+                seen_backed_off = backed_off;
+                seen_slots = slots;
+                async move { Ok(Vec::new()) }
+            },
+        )
+        .await?;
+
+        assert!(result.is_empty());
+        assert_eq!(seen_active, vec![active_job]);
+        assert_eq!(seen_backed_off, vec![backed_off_job]);
+        assert_eq!(seen_slots, 3);
+        Ok(())
     }
 }

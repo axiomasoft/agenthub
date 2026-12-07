@@ -338,31 +338,83 @@ async fn connect_outbox_listener(db: &PgPool) -> Option<DedicatedPgListener> {
     }
 }
 
-impl WebhookOutboxWorker {
-    pub async fn run(self, stop: CancellationToken) {
-        let mut listener = connect_outbox_listener(&self.db).await;
-        self.drain_pending(&stop).await;
-        let mut interval = tokio::time::interval(Duration::from_secs(
-            self.config.worker_poll_interval_secs.max(15),
-        ));
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        interval.tick().await;
-        loop {
-            if let Some(active_listener) = listener.as_mut() {
+#[async_trait]
+trait OutboxListener: Send {
+    type Error: fmt::Display + Send;
+
+    async fn try_recv(&mut self) -> Result<Option<()>, Self::Error>;
+    async fn close(self);
+}
+
+#[async_trait]
+impl OutboxListener for DedicatedPgListener {
+    type Error = sqlx::Error;
+
+    async fn try_recv(&mut self) -> Result<Option<()>, Self::Error> {
+        DedicatedPgListener::try_recv(self)
+            .await
+            .map(|note| note.map(|_| ()))
+    }
+
+    async fn close(self) {
+        DedicatedPgListener::close(self).await;
+    }
+}
+
+#[async_trait]
+trait OutboxTicker: Send {
+    async fn tick(&mut self);
+}
+
+#[async_trait]
+impl OutboxTicker for tokio::time::Interval {
+    async fn tick(&mut self) {
+        tokio::time::Interval::tick(self).await;
+    }
+}
+
+async fn run_outbox_loop<L, C, CFut, D, DFut, T>(
+    stop: &CancellationToken,
+    mut ticker: T,
+    mut connect: C,
+    mut drain: D,
+) where
+    L: OutboxListener,
+    C: FnMut() -> CFut,
+    CFut: std::future::Future<Output = Option<L>>,
+    D: FnMut() -> DFut,
+    DFut: std::future::Future<Output = ()>,
+    T: OutboxTicker,
+{
+    let mut listener = connect().await;
+    drain().await;
+    while !stop.is_cancelled() {
+        if let Some(active_listener) = listener.as_mut() {
+            // Pin `try_recv()` across fallback ticks so an in-flight SQLx reconnect
+            // is never dropped before returning `Ok(None)` after `LISTEN` succeeds.
+            let mut recv_fut = active_listener.try_recv();
+            loop {
                 tokio::select! {
                     biased;
-                    () = stop.cancelled() => break,
-                    notification = active_listener.try_recv() => {
+                    () = stop.cancelled() => {
+                        drop(recv_fut);
+                        if let Some(active_listener) = listener.take() {
+                            active_listener.close().await;
+                        }
+                        return;
+                    }
+                    notification = &mut recv_fut => {
+                        drop(recv_fut);
                         match notification {
-                            Ok(Some(_)) => {
-                                self.drain_pending(&stop).await;
+                            Ok(Some(())) => {
+                                drain().await;
                             }
                             Ok(None) => {
                                 tracing::info!(
                                     channel = WEBHOOK_OUTBOX_CHANNEL,
                                     "webhook PG listener reconnected; draining pending outbox"
                                 );
-                                self.drain_pending(&stop).await;
+                                drain().await;
                             }
                             Err(err) => {
                                 tracing::warn!(
@@ -372,28 +424,46 @@ impl WebhookOutboxWorker {
                                 if let Some(dead) = listener.take() {
                                     dead.close().await;
                                 }
-                                self.drain_pending(&stop).await;
+                                drain().await;
                             }
                         }
+                        break;
                     }
-                    _ = interval.tick() => {
-                        self.drain_pending(&stop).await;
-                    }
-                }
-            } else {
-                tokio::select! {
-                    biased;
-                    () = stop.cancelled() => break,
-                    _ = interval.tick() => {
-                        listener = connect_outbox_listener(&self.db).await;
-                        self.drain_pending(&stop).await;
+                    () = ticker.tick() => {
+                        drain().await;
                     }
                 }
             }
+        } else {
+            tokio::select! {
+                biased;
+                () = stop.cancelled() => break,
+                () = ticker.tick() => {
+                    listener = connect().await;
+                    drain().await;
+                }
+            }
         }
-        if let Some(active_listener) = listener {
-            active_listener.close().await;
-        }
+    }
+    if let Some(active_listener) = listener {
+        active_listener.close().await;
+    }
+}
+
+impl WebhookOutboxWorker {
+    pub async fn run(self, stop: CancellationToken) {
+        let mut interval = tokio::time::interval(Duration::from_secs(
+            self.config.worker_poll_interval_secs.max(15),
+        ));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        interval.tick().await;
+        run_outbox_loop(
+            &stop,
+            interval,
+            || connect_outbox_listener(&self.db),
+            || self.drain_pending(&stop),
+        )
+        .await;
     }
 
     async fn drain_pending(&self, stop: &CancellationToken) {
@@ -778,6 +848,145 @@ mod tests {
             ..WebhookConfig::default()
         };
         assert!(HttpsTransport::new(bad_cfg).is_err());
+        Ok(())
+    }
+
+    struct SimulatedReconnectListener {
+        reconnect_started: Arc<tokio::sync::Notify>,
+        allow_resubscribe: Arc<tokio::sync::Notify>,
+        dropped_mid_reconnect: Arc<std::sync::atomic::AtomicBool>,
+        reconnected_once: bool,
+    }
+
+    struct DropGuard {
+        armed: bool,
+        dropped_mid_reconnect: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl Drop for DropGuard {
+        fn drop(&mut self) {
+            if self.armed {
+                self.dropped_mid_reconnect.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+
+    #[async_trait]
+    impl OutboxListener for SimulatedReconnectListener {
+        type Error = &'static str;
+
+        async fn try_recv(&mut self) -> Result<Option<()>, Self::Error> {
+            if !self.reconnected_once && !self.dropped_mid_reconnect.load(Ordering::SeqCst) {
+                let mut guard = DropGuard {
+                    armed: true,
+                    dropped_mid_reconnect: self.dropped_mid_reconnect.clone(),
+                };
+                self.reconnect_started.notify_one();
+                self.allow_resubscribe.notified().await;
+                guard.armed = false;
+                self.reconnected_once = true;
+                return Ok(None);
+            }
+            // Simulate SQLx after a cancelled reconnect or post-resubscribe idle wait:
+            // no Ok(None) is emitted, so only a future NOTIFY would wake this call.
+            std::future::pending::<Result<Option<()>, Self::Error>>().await
+        }
+
+        async fn close(self) {}
+    }
+
+    struct NotifyTicker(Arc<tokio::sync::Notify>);
+
+    #[async_trait]
+    impl OutboxTicker for NotifyTicker {
+        async fn tick(&mut self) {
+            self.0.notified().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn outbox_loop_drains_commit_between_fallback_drain_and_resubscribe_without_notify()
+    -> TestResult {
+        let stop = CancellationToken::new();
+        let reconnect_started = Arc::new(tokio::sync::Notify::new());
+        let allow_resubscribe = Arc::new(tokio::sync::Notify::new());
+        let dropped_mid_reconnect = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fallback_tick = Arc::new(tokio::sync::Notify::new());
+
+        let pending_rows = Arc::new(AtomicUsize::new(0));
+        let drained_rows = Arc::new(AtomicUsize::new(0));
+        let drain_calls = Arc::new(AtomicUsize::new(0));
+        let drain_event = Arc::new(tokio::sync::Notify::new());
+
+        let worker = tokio::spawn({
+            let stop = stop.clone();
+            let reconnect_started = reconnect_started.clone();
+            let allow_resubscribe = allow_resubscribe.clone();
+            let dropped_mid_reconnect = dropped_mid_reconnect.clone();
+            let fallback_tick = fallback_tick.clone();
+            let pending_rows = pending_rows.clone();
+            let drained_rows = drained_rows.clone();
+            let drain_calls = drain_calls.clone();
+            let drain_event = drain_event.clone();
+            async move {
+                let mut listener_slot = Some(SimulatedReconnectListener {
+                    reconnect_started,
+                    allow_resubscribe,
+                    dropped_mid_reconnect,
+                    reconnected_once: false,
+                });
+                run_outbox_loop(
+                    &stop,
+                    NotifyTicker(fallback_tick),
+                    || {
+                        let next = listener_slot.take();
+                        async move { next }
+                    },
+                    || {
+                        let pending_rows = pending_rows.clone();
+                        let drained_rows = drained_rows.clone();
+                        let drain_calls = drain_calls.clone();
+                        let drain_event = drain_event.clone();
+                        async move {
+                            let taken = pending_rows.swap(0, Ordering::SeqCst);
+                            drained_rows.fetch_add(taken, Ordering::SeqCst);
+                            drain_calls.fetch_add(1, Ordering::SeqCst);
+                            drain_event.notify_one();
+                        }
+                    },
+                )
+                .await;
+            }
+        });
+
+        // Initial drain completes and try_recv enters its simulated SQLx reconnect.
+        tokio::time::timeout(Duration::from_millis(500), drain_event.notified()).await?;
+        tokio::time::timeout(Duration::from_millis(500), reconnect_started.notified()).await?;
+        assert_eq!(drain_calls.load(Ordering::SeqCst), 1);
+
+        // Fallback tick fires while try_recv() is mid-reconnect; drain runs with 0 rows.
+        fallback_tick.notify_one();
+        tokio::time::timeout(Duration::from_millis(500), drain_event.notified()).await?;
+        assert_eq!(drain_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(drained_rows.load(Ordering::SeqCst), 0);
+        assert!(
+            !dropped_mid_reconnect.load(Ordering::SeqCst),
+            "fallback tick must not drop in-flight try_recv()"
+        );
+
+        // Commit a row AFTER the fallback drain and BEFORE LISTEN resubscription completes,
+        // with no subsequent PG notification or fallback tick.
+        pending_rows.store(1, Ordering::SeqCst);
+        allow_resubscribe.notify_one();
+
+        // Resubscription resolves the pinned try_recv() with Ok(None) and drains immediately.
+        tokio::time::timeout(Duration::from_millis(500), drain_event.notified()).await?;
+        assert_eq!(drain_calls.load(Ordering::SeqCst), 3);
+        assert_eq!(drained_rows.load(Ordering::SeqCst), 1);
+        assert_eq!(pending_rows.load(Ordering::SeqCst), 0);
+
+        stop.cancel();
+        tokio::time::timeout(Duration::from_millis(500), worker).await??;
         Ok(())
     }
 }
