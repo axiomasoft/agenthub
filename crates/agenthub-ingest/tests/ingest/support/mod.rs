@@ -48,7 +48,7 @@ pub const WORKSHEET: &str = r#"<worksheet><dimension ref="A1:L8"/><sheetData>
 </sheetData><mergeCells count="2"><mergeCell ref="A1:A2"/><mergeCell ref="F1:G1"/></mergeCells></worksheet>"#;
 
 pub const GGE: &str = r#"<?xml version="1.0"?>
-<Construction><Object><LocalEstimate GrandTotal="14400.00">
+<Construction><Object><LocalEstimate GrandTotal="14640.00">
   <Section Number="1" LimitedChargesTotal="0.00">
     <SectionTotal>12000.00</SectionTotal>
     <Position Number="1" Quantity="10" UnitPrice="1200.00" Coefficient="1" Index="1" Total="12000.00"/>
@@ -64,7 +64,7 @@ pub fn methodology() -> MethodologyConfig {
         rounding_scale: 2,
         line_tolerance: Decimal::new(1, 2),
         section_tolerance: Decimal::new(1, 2),
-        vat_rate: Decimal::new(20, 2),
+        vat_rate: Decimal::new(22, 2),
     }
 }
 
@@ -83,8 +83,8 @@ pub fn output() -> Value {
             }]
         }],
         "summary":{
-            "recalculated_subtotal":"12000.00", "recalculated_vat":"2400.00",
-            "recalculated_grand_total":"14400.00", "document_reported_grand_total":"14400.00",
+            "recalculated_subtotal":"12000.00", "recalculated_vat":"2640.00",
+            "recalculated_grand_total":"14640.00", "document_reported_grand_total":"14640.00",
             "source_discrepancy":false
         },
         "findings":[]

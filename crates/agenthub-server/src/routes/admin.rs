@@ -137,6 +137,10 @@ pub async fn create_account(
         cooldown_until: None,
     };
     accounts::create(&app.db, &policy, &body.email_label).await?;
+    if body.provider == ProviderKind::Agy {
+        crate::storage::private_dir(&policy.profile_dir).await?;
+        agenthub_auth::codex_device::configure_agy_settings(&policy.profile_dir)?;
+    }
     let created_at: chrono::DateTime<Utc> =
         sqlx::query_scalar("SELECT created_at FROM cli_accounts WHERE id=$1")
             .bind(account_id)

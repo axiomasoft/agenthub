@@ -44,6 +44,49 @@ pub fn configure_file_store(dir: &Path) -> Result<(), AuthError> {
     tmp.persist(path).map_err(fault)?;
     Ok(())
 }
+
+/// Ensures an `agy` CLI profile directory pins `modelProvider` to `"gemini"` and disables
+/// Google One paid credits (`useG1Credits: false`) in `settings.json`, preserving other keys.
+pub fn configure_agy_settings(dir: &Path) -> Result<(), AuthError> {
+    let path = dir.join("settings.json");
+    let mut settings = match open_existing(&path) {
+        Ok(f) => {
+            let mut s = String::new();
+            f.take(1024 * 1024 + 1)
+                .read_to_string(&mut s)
+                .map_err(fault)?;
+            if s.len() > 1024 * 1024 {
+                return Err(invalid("oversized agy settings.json"));
+            }
+            if s.trim().is_empty() {
+                serde_json::Map::new()
+            } else {
+                serde_json::from_str::<serde_json::Value>(&s)
+                    .map_err(fault)?
+                    .as_object()
+                    .cloned()
+                    .ok_or_else(|| invalid("agy settings.json must be a JSON object"))?
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::Map::new(),
+        Err(e) => return Err(fault(e)),
+    };
+    if settings.get("modelProvider").and_then(|v| v.as_str()) == Some("gemini")
+        && settings.get("useG1Credits").and_then(|v| v.as_bool()) == Some(false)
+    {
+        return Ok(());
+    }
+    settings.insert("modelProvider".into(), serde_json::json!("gemini"));
+    settings.insert("useG1Credits".into(), serde_json::json!(false));
+    let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(fault)?;
+    tmp.as_file()
+        .set_permissions(Permissions::from_mode(0o600))
+        .map_err(fault)?;
+    let bytes = serde_json::to_vec_pretty(&serde_json::Value::Object(settings)).map_err(fault)?;
+    tmp.write_all(&bytes).map_err(fault)?;
+    tmp.persist(path).map_err(fault)?;
+    Ok(())
+}
 #[derive(PartialEq, Eq)]
 pub struct CredentialStamp(u64, u64, i64, i64);
 fn stamp(file: &File) -> std::io::Result<CredentialStamp> {
@@ -174,5 +217,39 @@ pub(crate) fn check_identity(identity: Option<&str>, expected: &str) -> Result<b
         Some(id) if id.eq_ignore_ascii_case(expected) => Ok(true),
         Some(_) => Err(invalid("authenticated identity mismatch")),
         None => Ok(false),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+    #[test]
+    fn configure_agy_settings_creates_and_preserves_existing_keys() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        configure_agy_settings(dir.path())?;
+        let created: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.path().join("settings.json"))?)?;
+        assert_eq!(
+            created,
+            serde_json::json!({
+                "modelProvider": "gemini",
+                "useG1Credits": false
+            })
+        );
+
+        std::fs::write(
+            dir.path().join("settings.json"),
+            r#"{"selectedAuthType":"oauth","useG1Credits":true,"modelProvider":"other"}"#,
+        )?;
+        configure_agy_settings(dir.path())?;
+        let updated: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.path().join("settings.json"))?)?;
+        assert_eq!(updated["selectedAuthType"], "oauth");
+        assert_eq!(updated["modelProvider"], "gemini");
+        assert_eq!(updated["useG1Credits"], false);
+        Ok(())
     }
 }

@@ -1377,6 +1377,7 @@ mod tests {
             billing_mode: "metered_api".into(),
             availability: "ready".into(),
             cooldown_until: None,
+            quota_summary: None,
         }
     }
 
@@ -2343,6 +2344,7 @@ mod tests {
             billing_mode: "metered_api".into(),
             availability: "available".into(),
             cooldown_until: None,
+            quota_summary: None,
         };
 
         // 1. Single-label http://vllm:8000 resolving to a public IP must be rejected before connect.

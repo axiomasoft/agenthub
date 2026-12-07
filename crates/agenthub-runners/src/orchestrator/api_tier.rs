@@ -661,6 +661,7 @@ mod tests {
             billing_mode: "metered_api".into(),
             availability: "ready".into(),
             cooldown_until: None,
+            quota_summary: None,
         }
     }
 

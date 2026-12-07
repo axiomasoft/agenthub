@@ -122,6 +122,8 @@ impl HttpFallbackContextBuilder {
             && !base.messages.is_empty();
         let mut context = if chat_only {
             String::new()
+        } else if !base.messages.is_empty() {
+            format!("manifest.json\n{manifest}\n")
         } else {
             let task = read(Path::new("task_instructions.md"), max_chars)?;
             format!("task_instructions.md\n{task}\nmanifest.json\n{manifest}\n")
@@ -217,5 +219,109 @@ impl HttpFallbackContextBuilder {
             ));
         }
         Ok((req, raw_pdfs))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_fixtures;
+    use agenthub_core::TenantId;
+    use std::fs;
+
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+    fn test_job(snapshot_dir: PathBuf) -> JobContext {
+        test_fixtures::job_context(
+            TenantId::new_v4(),
+            snapshot_dir,
+            test_fixtures::routing_policy(vec![ProviderKind::OpenAiCompatible]),
+        )
+    }
+
+    #[test]
+    fn non_empty_messages_with_files_skips_task_instructions_duplication() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        fs::create_dir(dir.path().join("normalized"))?;
+        fs::write(dir.path().join("normalized/doc.txt"), "normalized content")?;
+        fs::write(
+            dir.path().join("manifest.json"),
+            r#"{"files":[{"file_id":"f1"}],"normalized_artifacts":[{"path":"/workspace/normalized/doc.txt"}]}"#,
+        )?;
+        fs::write(
+            dir.path().join("task_instructions.md"),
+            "UNIQUE_PROMPT_CANARY",
+        )?;
+
+        let builder = HttpFallbackContextBuilder {
+            compiled_system_prompt: "system prompt".into(),
+        };
+        let job = test_job(dir.path().to_path_buf());
+        let base = ChatRequest::new(vec![ChatMessage::user("UNIQUE_PROMPT_CANARY")]);
+        let req = builder.build(&job, &base, "gpt-6.1-sol", 128_000)?;
+
+        assert_eq!(req.messages.len(), 3);
+        let context_msg = &req.messages[2].content;
+        assert!(context_msg.contains("manifest.json"));
+        assert!(context_msg.contains("normalized content"));
+        assert!(
+            !context_msg.contains("task_instructions.md")
+                && !context_msg.contains("UNIQUE_PROMPT_CANARY"),
+            "task_instructions.md must not be duplicated when base.messages is non-empty: {context_msg}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn empty_messages_with_files_includes_task_instructions() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        fs::create_dir(dir.path().join("normalized"))?;
+        fs::write(dir.path().join("normalized/doc.txt"), "normalized content")?;
+        fs::write(
+            dir.path().join("manifest.json"),
+            r#"{"files":[{"file_id":"f1"}],"normalized_artifacts":[{"path":"/workspace/normalized/doc.txt"}]}"#,
+        )?;
+        fs::write(
+            dir.path().join("task_instructions.md"),
+            "UNIQUE_PROMPT_CANARY",
+        )?;
+
+        let builder = HttpFallbackContextBuilder {
+            compiled_system_prompt: "system prompt".into(),
+        };
+        let job = test_job(dir.path().to_path_buf());
+        let base = ChatRequest::new(vec![]);
+        let req = builder.build(&job, &base, "gpt-6.1-sol", 128_000)?;
+
+        assert_eq!(req.messages.len(), 2);
+        let context_msg = &req.messages[1].content;
+        assert!(context_msg.contains("task_instructions.md"));
+        assert!(context_msg.contains("UNIQUE_PROMPT_CANARY"));
+        assert!(context_msg.contains("manifest.json"));
+        assert!(context_msg.contains("normalized content"));
+        Ok(())
+    }
+
+    #[test]
+    fn chat_only_request_omits_extra_context_message() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        fs::write(
+            dir.path().join("manifest.json"),
+            r#"{"files":[],"normalized_artifacts":[]}"#,
+        )?;
+        fs::write(
+            dir.path().join("task_instructions.md"),
+            "UNIQUE_PROMPT_CANARY",
+        )?;
+
+        let builder = HttpFallbackContextBuilder {
+            compiled_system_prompt: "system prompt".into(),
+        };
+        let job = test_job(dir.path().to_path_buf());
+        let base = ChatRequest::new(vec![ChatMessage::user("UNIQUE_PROMPT_CANARY")]);
+        let req = builder.build(&job, &base, "gpt-6.1-sol", 128_000)?;
+
+        assert_eq!(req.messages.len(), 2);
+        Ok(())
     }
 }

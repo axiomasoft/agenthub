@@ -49,7 +49,7 @@ use uuid::Uuid;
 use crate::{App, ServerResult, lifecycle, storage};
 
 pub const MANIFEST: &str = "request_manifest.json";
-const CHAT: &str = "chat_request.json";
+pub const CHAT: &str = "chat_request.json";
 const TRACEPARENT_FILE: &str = "traceparent.txt";
 
 #[derive(Serialize, Deserialize)]
@@ -943,7 +943,7 @@ async fn execute(
     let native_stream = request.stream && schema.is_none() && !preset.enable_smeta_validator;
     let mut staged = BTreeMap::from([(
         PathBuf::from("task_instructions.md"),
-        manifest.instructions.clone(),
+        render_task_instructions(&manifest.instructions),
     )]);
     if let Some(schema) = schema {
         staged.insert("schema.json".into(), serde_json::to_string(schema)?);
@@ -962,20 +962,7 @@ async fn execute(
     }
     if manifest.dialogue.is_some() {
         let instructions = staged.entry("task_instructions.md".into()).or_default();
-        if schema.is_some() {
-            instructions.push_str("\nThe response must conform to /workspace/schema.json.");
-        }
-        if !manifest.uploaded_files.is_empty() {
-            let roles: Vec<_> = manifest
-                .uploaded_files
-                .iter()
-                .map(
-                    |f| json!({"file_id":f.file_id,"role":f.role.as_deref().unwrap_or("document")}),
-                )
-                .collect();
-            instructions.push_str("\nAttachment roles by manifest file_id\n");
-            instructions.push_str(&serde_json::to_string(&roles)?);
-        }
+        append_dialogue_context(instructions, schema.is_some(), &manifest.uploaded_files);
     }
     if let Some(history) = manifest.dialogue.as_ref().and_then(|d| d.history.as_ref()) {
         staged.insert(
@@ -1041,7 +1028,8 @@ async fn execute(
         app.cfg.leases.ttl_secs.try_into()?,
         cancel.clone(),
     )?
-    .with_lease_notifier(app.lease_released.clone());
+    .with_lease_notifier(app.lease_released.clone())
+    .with_warm_registry(app.warm_workers.clone());
     let orchestrator = Orchestrator::with_api_catalog(
         repair,
         Some(cli),
@@ -1349,7 +1337,10 @@ async fn cli_routes(
     };
     let mut overrides = manifest.allowed_overrides.clone();
     if let Some(values) = overrides.as_object_mut() {
-        values.insert("instructions".into(), manifest.instructions.clone().into());
+        values.insert(
+            "instructions".into(),
+            render_task_instructions(&manifest.instructions).into(),
+        );
         if let Some(schema) = &manifest.custom_json_schema {
             values.insert("json_schema".into(), schema.clone());
         }
@@ -1572,6 +1563,91 @@ pub fn schema_format(request: &ChatRequest) -> Option<Value> {
     }
 }
 
+fn message_content_text(content: &Value) -> String {
+    match content {
+        Value::String(s) => s.clone(),
+        Value::Array(parts) => {
+            let texts: Vec<&str> = parts
+                .iter()
+                .filter_map(|p| p.get("text").and_then(Value::as_str))
+                .collect();
+            if texts.is_empty() {
+                content.to_string()
+            } else {
+                texts.join("\n")
+            }
+        }
+        other => other.to_string(),
+    }
+}
+
+pub(crate) fn messages_to_markdown(messages: &[Value]) -> String {
+    if messages.len() == 1
+        && messages[0].get("role").and_then(Value::as_str) == Some("user")
+        && let Some(content) = messages[0].get("content")
+    {
+        return message_content_text(content);
+    }
+    messages
+        .iter()
+        .filter_map(|msg| {
+            let role = msg.get("role").and_then(Value::as_str)?;
+            let content = msg.get("content")?;
+            let heading = match role {
+                "system" => "System",
+                "user" => "User",
+                "assistant" => "Assistant",
+                "tool" => "Tool",
+                other => other,
+            };
+            Some(format!("## {heading}\n\n{}", message_content_text(content)))
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+pub(crate) fn render_task_instructions(raw: &str) -> String {
+    let Ok(items) = serde_json::from_str::<Vec<Value>>(raw) else {
+        return raw.to_owned();
+    };
+    if items.is_empty()
+        || !items
+            .iter()
+            .all(|v| v.get("role").and_then(Value::as_str).is_some() && v.get("content").is_some())
+    {
+        return raw.to_owned();
+    }
+    messages_to_markdown(&items)
+}
+
+pub(crate) fn append_dialogue_context(
+    instructions: &mut String,
+    has_schema: bool,
+    files: &[storage::InputFile],
+) {
+    if has_schema {
+        if !instructions.is_empty() && !instructions.ends_with('\n') {
+            instructions.push('\n');
+        }
+        instructions.push_str(
+            "\n## Output Schema\n\nThe response must conform to `/workspace/schema.json`.\n",
+        );
+    }
+    if !files.is_empty() {
+        if !instructions.is_empty() && !instructions.ends_with('\n') {
+            instructions.push('\n');
+        }
+        instructions.push_str("\n## Attachments\n\n");
+        for file in files {
+            let role = file.role.as_deref().unwrap_or("document");
+            instructions.push_str(&format!(
+                "- `{}` ({role}): {}\n",
+                file.file_id, file.original_filename
+            ));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1781,5 +1857,41 @@ mod tests {
         assert_eq!(seen_backed_off, vec![backed_off_job]);
         assert_eq!(seen_slots, 3);
         Ok(())
+    }
+
+    #[test]
+    fn render_task_instructions_formats_json_messages_as_markdown() {
+        let single = r#"[{"role":"user","content":"Audit invoice totals."}]"#;
+        assert_eq!(render_task_instructions(single), "Audit invoice totals.");
+
+        let multi = r#"[{"role":"system","content":"Be precise."},{"role":"user","content":"Check page 1."},{"role":"assistant","content":"Done."},{"role":"user","content":"Now check page 2."}]"#;
+        assert_eq!(
+            render_task_instructions(multi),
+            "## System\n\nBe precise.\n\n## User\n\nCheck page 1.\n\n## Assistant\n\nDone.\n\n## User\n\nNow check page 2."
+        );
+
+        let plain = "## Heading\n\nPlain markdown instructions.";
+        assert_eq!(render_task_instructions(plain), plain);
+    }
+
+    #[test]
+    fn append_dialogue_context_writes_clean_markdown_sections() {
+        let mut md = "Check attached file.".to_owned();
+        let file = storage::InputFile {
+            file_id: Uuid::nil(),
+            original_filename: "report.pdf".into(),
+            server_rel_path: "000.bin".into(),
+            size_bytes: 42,
+            sha256: "deadbeef".into(),
+            role: Some("primary".into()),
+        };
+        append_dialogue_context(&mut md, true, &[file]);
+        assert!(md.contains(
+            "## Output Schema\n\nThe response must conform to `/workspace/schema.json`."
+        ));
+        assert!(md.contains(
+            "## Attachments\n\n- `00000000-0000-0000-0000-000000000000` (primary): report.pdf"
+        ));
+        assert!(!md.contains("[{"));
     }
 }

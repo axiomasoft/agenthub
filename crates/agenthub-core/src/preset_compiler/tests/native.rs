@@ -331,6 +331,34 @@ fn gemini_writes_the_effective_thinking_budget_and_rejects_unmapped_models() -> 
             Err(DomainError::UnsupportedParameter(message)) if message.contains("reasoning_effort")
         ));
     }
+
+    const LEVEL_PATH: &str = "/modelConfigs/customOverrides/0/modelConfig/generateContentConfig/thinkingConfig/thinkingLevel";
+    let level = |compiled: &CompiledPreset| -> Result<Value, serde_json::Error> {
+        let settings: Value = serde_json::from_str(&file(compiled, ".gemini/settings.json"))?;
+        Ok(settings.pointer(LEVEL_PATH).cloned().unwrap_or_default())
+    };
+    for model in ["gemini-4-hydrogen", "gemini-4-neon"] {
+        tenant.routing_policy.explicit_model = Some(model.into());
+        let compiled = PresetCompiler::compile(
+            &account,
+            &preset,
+            &tenant,
+            &json!({"reasoning_effort": "xhigh"}),
+            31,
+        )?;
+        assert_eq!(level(&compiled)?, json!("XHIGH"));
+    }
+    tenant.routing_policy.explicit_model = Some("gemini-4-carbon".into());
+    assert!(matches!(
+        PresetCompiler::compile(
+            &account,
+            &preset,
+            &tenant,
+            &json!({"reasoning_effort": "xhigh"}),
+            31,
+        ),
+        Err(DomainError::UnsupportedParameter(message)) if message.contains("xhigh")
+    ));
     Ok(())
 }
 

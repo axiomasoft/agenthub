@@ -45,6 +45,7 @@ pub struct PoolTierProvider {
     pub lease_ttl_secs: i32,
     pub cancel: CancellationToken,
     pub lease_released: Option<Arc<Notify>>,
+    pub warm_workers: Option<Arc<WarmWorkerRegistry>>,
     pub(crate) has_http: bool,
 }
 impl PoolTierProvider {
@@ -67,12 +68,18 @@ impl PoolTierProvider {
             lease_ttl_secs: ttl,
             cancel,
             lease_released: None,
+            warm_workers: None,
             has_http: false,
         })
     }
 
     pub fn with_lease_notifier(mut self, notifier: Arc<Notify>) -> Self {
         self.lease_released = Some(notifier);
+        self
+    }
+
+    pub fn with_warm_registry(mut self, registry: Arc<WarmWorkerRegistry>) -> Self {
+        self.warm_workers = Some(registry);
         self
     }
 
@@ -154,7 +161,7 @@ fn clean_profile(profile: &Path, baseline: &HashSet<OsString>) -> io::Result<()>
 struct PinnedCli {
     route: Arc<CliRoute>,
     req: CliInvokeRequest,
-    warm: Option<WarmWorkerRegistry>,
+    warm: Option<Arc<WarmWorkerRegistry>>,
     repair: Arc<SmetaRepairExecutor>,
     error: Mutex<Option<DomainError>>,
     lost: CancellationToken,
@@ -459,12 +466,16 @@ impl LlmProvider for PoolTierProvider {
                 self.lease_ttl_secs,
             ));
             let warm = route.warm.then(|| {
-                WarmWorkerRegistry::with_leases(
-                    Duration::from_secs(self.scheduler.warm_worker_idle_ttl_secs),
-                    db.pool.clone(),
-                    self.lease_ttl_secs,
-                )
-                .with_heartbeat(heartbeat.clone())
+                self.warm_workers.clone().unwrap_or_else(|| {
+                    Arc::new(
+                        WarmWorkerRegistry::with_leases(
+                            Duration::from_secs(self.scheduler.warm_worker_idle_ttl_secs),
+                            db.pool.clone(),
+                            self.lease_ttl_secs,
+                        )
+                        .with_heartbeat(heartbeat.clone()),
+                    )
+                })
             });
             let pinned = Arc::new(PinnedCli {
                 req: CliInvokeRequest {
@@ -487,6 +498,20 @@ impl LlmProvider for PoolTierProvider {
                 cleanup_pending: Default::default(),
                 started: Default::default(),
             });
+            if route.account.provider == agenthub_core::models::ProviderKind::Agy
+                && agenthub_auth::codex_device::configure_agy_settings(&route.account.profile_dir)
+                    .is_err()
+            {
+                let error = self.repair.abort.record(DomainError::StorageFault(
+                    "credential directory is unavailable".into(),
+                ));
+                let result = Err(error);
+                db.finish_route(&[], &result, false, self.repair.abort.status().as_ref())
+                    .await
+                    .map_err(|e| self.repair.abort.record(e))?;
+                self.notify_lease_released();
+                return result;
+            }
             let baseline = profile_entries(&route.account.profile_dir).and_then(|baseline| {
                 clean_profile(&route.account.profile_dir, &baseline)?;
                 Ok(baseline)
@@ -516,7 +541,9 @@ impl LlmProvider for PoolTierProvider {
             {
                 return result;
             }
-            if let Some(registry) = &pinned.warm {
+            if let Some(registry) = &pinned.warm
+                && self.repair.job.session_affinity.is_none()
+            {
                 registry
                     .evict_job(self.repair.job.job_id)
                     .await

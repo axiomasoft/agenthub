@@ -482,7 +482,7 @@ fn preset(prompt: &str, audit: bool) -> Value {
     json!({"title":"E2E preset","system_prompt":prompt,"preferred_models":{"agy":"gemini-4-hydrogen","codex":"gpt-6.1-sol"},
         "reasoning_effort":"high","max_reasoning_effort":"xhigh","sandbox_policy":"doc_read","allowed_tools":["view_file","grep_search"],
         "enable_smeta_validator":audit,"max_repair_turns":u8::from(audit),
-        "methodology_config":{"version":"421pr-2024","rounding_scale":2,"line_tolerance":"0.02","section_tolerance":"0.05","vat_rate":"0.20"}})
+        "methodology_config":{"version":"421pr-2024","rounding_scale":2,"line_tolerance":"0.02","section_tolerance":"0.05","vat_rate":"0.22"}})
 }
 const SECTION: &str = "/Construction[1]/Object[1]/LocalEstimate[1]/Section[1]";
 fn audit_output() -> Value {
@@ -491,8 +491,8 @@ fn audit_output() -> Value {
         "lines":[{"position_no":"1","code":"01","name":"Excavation","unit":"m3","source_ref":format!("{SECTION}/Position[1]"),
             "qty":"10","unit_price":"1200.00","combined_coeff":"1","price_index":"1","document_reported_total":"12000.00",
             "recalculated_total":"12000.00","source_discrepancy":false,"discrepancy_delta":"0.00"}]}],
-        "summary":{"recalculated_subtotal":"12000.00","recalculated_vat":"2400.00","recalculated_grand_total":"14400.00",
-            "document_reported_grand_total":"14400.00","source_discrepancy":false},"findings":[]})
+        "summary":{"recalculated_subtotal":"12000.00","recalculated_vat":"2640.00","recalculated_grand_total":"14640.00",
+            "document_reported_grand_total":"14640.00","source_discrepancy":false},"findings":[]})
 }
 
 #[tokio::test]

@@ -188,30 +188,20 @@ pub(crate) async fn invoke_cold_with_fence(
             wait
         )?;
         let msg = String::from_utf8_lossy(&err);
-        if req.account.provider == ProviderKind::Agy {
-            let detail: serde_json::Value = msg
-                .lines()
-                .find_map(|line| {
-                    line.strip_prefix("AGY_ERROR:")
-                        .and_then(|s| serde_json::from_str(s).ok())
-                })
-                .unwrap_or_default();
-            if status.code() == Some(3)
-                || detail["canonical_status"] == "RESOURCE_EXHAUSTED"
-                || detail["error_code"] == 429
-            {
-                return Err(wire_error(req, "RESOURCE_EXHAUSTED", &detail));
-            }
-        }
-        if !msg.is_empty()
-            && (!status.success()
-                || out.is_empty()
-                || msg.lines().any(|s| s.starts_with("AGY_ERROR:")))
+        if req.account.provider == ProviderKind::Agy
+            && status.code() == Some(3)
+            && !msg.lines().any(|s| s.starts_with("AGY_ERROR:"))
         {
-            let e = wire_error(req, &msg, &serde_json::Value::Null);
-            if !matches!(e, CliInvokeError::ProcessFault(_)) {
-                return Err(e);
-            }
+            return Err(wire_error(
+                req,
+                "RESOURCE_EXHAUSTED",
+                &serde_json::Value::Null,
+            ));
+        }
+        let process_failed =
+            !status.success() || out.is_empty() || msg.lines().any(|s| s.starts_with("AGY_ERROR:"));
+        if let Some(e) = classify_agy_stderr(req, &msg, process_failed) {
+            return Err(e);
         }
         let mut output = match req.account.provider {
             ProviderKind::Agy => agy::parse(req, &json(&out)?),

@@ -211,6 +211,42 @@ fn default_sort_order() -> i32 {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QuotaWindowSummary {
+    pub window_seconds: i32,
+    pub used_ratio: f64,
+    pub remaining_ratio: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resets_at: Option<DateTime<Utc>>,
+    pub window_state: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CatalogQuotaSummary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_5h: Option<QuotaWindowSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_7d: Option<QuotaWindowSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_windows: Vec<QuotaWindowSummary>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "rust_decimal::serde::str_option"
+    )]
+    pub daily_budget_used_usd: Option<rust_decimal::Decimal>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "rust_decimal::serde::str_option"
+    )]
+    pub daily_budget_limit_usd: Option<rust_decimal::Decimal>,
+    pub active_inflight: i64,
+    pub max_concurrency: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probed_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CatalogTarget {
     pub account_id: AccountId,
     pub kind: String,
@@ -226,6 +262,8 @@ pub struct CatalogTarget {
     pub billing_mode: String,
     pub availability: String,
     pub cooldown_until: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_summary: Option<CatalogQuotaSummary>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

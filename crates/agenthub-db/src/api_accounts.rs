@@ -66,7 +66,7 @@ impl ApiAccountSettings {
         ) || self.label.trim().is_empty()
             || self.label.len() > 128
             || !(1..=256).contains(&self.max_concurrency)
-            || !(5..=600).contains(&self.timeout_secs)
+            || !(5..=1200).contains(&self.timeout_secs)
             || !valid_limit(self.max_cost_usd_per_job)
             || self
                 .daily_budget_usd

@@ -607,6 +607,9 @@ impl LoginRun<'_> {
         let credentials = if self.provider == ProviderKind::Codex {
             codex_device::configure_file_store(&self.profile)?;
             Some(self.profile.join("auth.json"))
+        } else if self.provider == ProviderKind::Agy {
+            codex_device::configure_agy_settings(&self.profile)?;
+            None
         } else if self.provider == ProviderKind::Grok {
             Some(self.profile.join("auth.json"))
         } else {
@@ -653,6 +656,9 @@ impl LoginRun<'_> {
             self.manager.consume(self.id, self.handle, None).await?;
         }
         self.stop().await?;
+        if self.provider == ProviderKind::Agy {
+            codex_device::configure_agy_settings(&self.profile)?;
+        }
         self.verify(credentials.as_deref(), before.as_ref()).await
     }
     async fn login_output(&mut self) -> Result<(), AuthError> {

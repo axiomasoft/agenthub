@@ -150,7 +150,7 @@ version = "v1"
 rounding_scale = 2
 line_tolerance = "0.02"
 section_tolerance = "0.05"
-vat_rate = "0.20"
+vat_rate = "0.22"
 "#;
         let v2 = v1.replace("version = 1", "version = 2");
         fs::write(dir.join("v2.toml"), &v2)?;

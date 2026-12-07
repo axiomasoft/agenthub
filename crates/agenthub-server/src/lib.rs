@@ -20,7 +20,7 @@ use agenthub_auth::{
     secrets::{RedactedString, resolve_secret_ref},
 };
 use agenthub_core::config::{AgentHubConfig, CgroupMode};
-use agenthub_runners::orchestrator::HttpRoute;
+use agenthub_runners::{orchestrator::HttpRoute, warm_registry::WarmWorkerRegistry};
 use agenthub_sandbox::{CgroupManager, PreflightReport};
 use dashmap::DashMap;
 use sqlx::{
@@ -66,6 +66,7 @@ struct Server {
     active: DashMap<Uuid, CancellationToken>,
     upload_slots: DashMap<Uuid, Arc<Semaphore>>,
     streams: DashMap<Uuid, broadcast::Sender<execution::StreamUpdate>>,
+    warm_workers: Arc<WarmWorkerRegistry>,
 }
 
 impl Server {
@@ -281,6 +282,11 @@ async fn start(
     .collect();
 
     let manifest_validator = manifest_validator()?;
+    let warm_workers = Arc::new(WarmWorkerRegistry::with_leases(
+        Duration::from_secs(cfg.scheduler.warm_worker_idle_ttl_secs),
+        db.clone(),
+        i32::try_from(cfg.leases.ttl_secs)?,
+    ));
     let app = App(Arc::new(Server {
         cfg,
         owner,
@@ -301,6 +307,7 @@ async fn start(
         active: DashMap::new(),
         upload_slots: DashMap::new(),
         streams: DashMap::new(),
+        warm_workers,
     }));
     let listener = TcpListener::bind(app.cfg.server.bind_addr).await?;
     Ok((app, listener, leader, lock))
@@ -334,6 +341,11 @@ pub fn parse_idempotency_key(headers: &axum::http::HeaderMap) -> Result<Option<S
 }
 
 pub(crate) fn app_for_config(cfg: AgentHubConfig, db: PgPool) -> ServerResult<App> {
+    let warm_workers = Arc::new(WarmWorkerRegistry::with_leases(
+        Duration::from_secs(cfg.scheduler.warm_worker_idle_ttl_secs),
+        db.clone(),
+        i32::try_from(cfg.leases.ttl_secs)?,
+    ));
     Ok(App(Arc::new(Server {
         cfg: Arc::new(cfg),
         db,
@@ -360,6 +372,7 @@ pub(crate) fn app_for_config(cfg: AgentHubConfig, db: PgPool) -> ServerResult<Ap
         active: DashMap::new(),
         upload_slots: DashMap::new(),
         streams: DashMap::new(),
+        warm_workers,
     })))
 }
 

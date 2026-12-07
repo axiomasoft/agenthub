@@ -10,11 +10,16 @@ pub fn parse(req: &CliInvokeRequest, value: &Value) -> WireResult<CliInvokeOutpu
         });
     }
     if value["status"] != "SUCCESS" {
-        return Err(wire_error(
-            req,
-            &format!("{} {}", value["status"], value["error"]),
-            &value["error"],
-        ));
+        let detail = if value["error"].is_null() {
+            value
+        } else {
+            &value["error"]
+        };
+        let code = format!(
+            "{} {} {}",
+            value["status"], value["error"], value["message"]
+        );
+        return Err(wire_error(req, &code, detail));
     }
     let content = if req.compiled_preset.json_schema.is_some() || req.job_ctx.schema_path.is_some()
     {

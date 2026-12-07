@@ -69,7 +69,7 @@ pub fn parse_codex(value: Value) -> WireResult<ProbeResult> {
     let mut windows = Vec::new();
     for (group, limits) in groups {
         for w in [limits.primary, limits.secondary].into_iter().flatten() {
-            if !matches!(w.window_duration_mins, 300 | 10080) {
+            if !(1..=44_640).contains(&w.window_duration_mins) {
                 continue;
             }
             if !(0.0..=100.0).contains(&w.used_percent) {
@@ -280,26 +280,12 @@ pub async fn probe_cancellable(
     };
     let result = match result {
         Ok(report) => {
-            let mut snapshots = Vec::new();
-            for window in &report.windows {
-                if !matches!(window.seconds, Some(18000 | 604800)) {
-                    continue;
-                }
-                snapshots.push(agenthub_db::quotas::ProbeSnapshot {
-                    account_id: owner.account_id,
-                    model_group: &window.group,
-                    window_seconds: window.seconds.unwrap_or_default() as i32,
-                    quota_scope_id: &account.quota_scope_id,
-                    window_state: "ACTIVE",
-                    reported_used: window.used_fraction,
-                    probed_at,
-                    resets_at: window
-                        .resets_at
-                        .and_then(|s| DateTime::from_timestamp(s, 0)),
-                    is_allowed: report.ordinary_usage_allowed.unwrap_or(false),
-                });
-            }
-            snapshots.sort_unstable_by_key(|s| (s.model_group, s.window_seconds));
+            let snapshots = probe_snapshots(
+                owner.account_id,
+                &account.quota_scope_id,
+                &report,
+                probed_at,
+            );
             agenthub_db::quotas::apply_leased_probe(
                 db,
                 &lease,
@@ -315,4 +301,106 @@ pub async fn probe_cancellable(
         return Err(DbError::LeaseLost);
     }
     result.map(Some)
+}
+
+const MIN_WINDOW_SECONDS: u32 = 60;
+const MAX_WINDOW_SECONDS: u32 = 2_678_400;
+
+pub(crate) fn probe_snapshots<'a>(
+    account_id: agenthub_core::AccountId,
+    quota_scope_id: &'a str,
+    report: &'a ProbeResult,
+    probed_at: DateTime<Utc>,
+) -> Vec<agenthub_db::quotas::ProbeSnapshot<'a>> {
+    let mut snapshots = Vec::new();
+    for window in &report.windows {
+        let Some(seconds) = window
+            .seconds
+            .filter(|secs| (MIN_WINDOW_SECONDS..=MAX_WINDOW_SECONDS).contains(secs))
+        else {
+            continue;
+        };
+        snapshots.push(agenthub_db::quotas::ProbeSnapshot {
+            account_id,
+            model_group: &window.group,
+            window_seconds: seconds as i32,
+            quota_scope_id,
+            window_state: "ACTIVE",
+            reported_used: window.used_fraction,
+            probed_at,
+            resets_at: window
+                .resets_at
+                .and_then(|s| DateTime::from_timestamp(s, 0)),
+            is_allowed: report.ordinary_usage_allowed.unwrap_or(false),
+        });
+    }
+    snapshots.sort_unstable_by_key(|s| (s.model_group, s.window_seconds));
+    snapshots
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agenthub_core::AccountId;
+
+    #[test]
+    fn probe_snapshots_accepts_windows_60_to_31_days_and_skips_out_of_range() {
+        let now = Utc::now();
+        let report = ProbeResult {
+            ordinary_usage_allowed: Some(true),
+            windows: vec![
+                Window {
+                    group: "gemini".into(),
+                    seconds: Some(0),
+                    used_fraction: 0.1,
+                    resets_at: None,
+                },
+                Window {
+                    group: "gemini".into(),
+                    seconds: Some(59),
+                    used_fraction: 0.1,
+                    resets_at: None,
+                },
+                Window {
+                    group: "gemini".into(),
+                    seconds: Some(3_600),
+                    used_fraction: 0.2,
+                    resets_at: None,
+                },
+                Window {
+                    group: "gemini".into(),
+                    seconds: Some(18_000),
+                    used_fraction: 0.3,
+                    resets_at: None,
+                },
+                Window {
+                    group: "gemini".into(),
+                    seconds: Some(86_400),
+                    used_fraction: 0.4,
+                    resets_at: None,
+                },
+                Window {
+                    group: "gemini".into(),
+                    seconds: Some(604_800),
+                    used_fraction: 0.5,
+                    resets_at: None,
+                },
+                Window {
+                    group: "gemini".into(),
+                    seconds: Some(2_592_000),
+                    used_fraction: 0.6,
+                    resets_at: None,
+                },
+                Window {
+                    group: "gemini".into(),
+                    seconds: Some(2_678_401),
+                    used_fraction: 0.7,
+                    resets_at: None,
+                },
+            ],
+        };
+        let snapshots = probe_snapshots(AccountId::new_v4(), "scope", &report, now);
+        let accepted: Vec<i32> = snapshots.iter().map(|s| s.window_seconds).collect();
+        assert_eq!(accepted, vec![3_600, 18_000, 86_400, 604_800, 2_592_000]);
+    }
 }

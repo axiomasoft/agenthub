@@ -52,7 +52,7 @@ pub const CLIENT_PEPPER: &str = "client-pepper-e2e";
 const CLIENT_SECRET: &str = "client-secret-e2e-canary";
 const CONFIG: &str = include_str!("../../../../config/agenthub.example.toml");
 const HARNESS: &str = include_str!("../../../../plan/examples/mock_cli/mock_cli_harness.sh");
-pub const GGE: &str = r#"<Construction><Object><LocalEstimate GrandTotal="14400.00">
+pub const GGE: &str = r#"<Construction><Object><LocalEstimate GrandTotal="14640.00">
   <Section Number="1" LimitedChargesTotal="0.00"><SectionTotal>12000.00</SectionTotal>
   <Position Number="1" Quantity="10" UnitPrice="1200.00" Coefficient="1" Index="1" Total="12000.00"/>
   </Section></LocalEstimate></Object></Construction>"#;

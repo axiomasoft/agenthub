@@ -541,7 +541,7 @@ fn gge_indexes_source_and_rejects_xml_external_inputs_and_limits() -> TestResult
         source["expected_sections"][SECTION_REF]["document_reported_section_total"],
         "12000.00"
     );
-    assert_eq!(source["expected_document_grand_total"], "14400.00");
+    assert_eq!(source["expected_document_grand_total"], "14640.00");
     let malformed = GGE.replace("1200.00", "private document text");
     assert!(matches!(
         normalize_gge(malformed.as_bytes(), &limits),

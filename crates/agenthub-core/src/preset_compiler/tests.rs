@@ -594,6 +594,7 @@ fn compile_for_target_requires_both_provider_and_target_raw_pdf_vision() -> Test
         billing_mode: "subscription".into(),
         availability: "ready".into(),
         cooldown_until: None,
+        quota_summary: None,
     };
 
     let agy_account = account(ProviderKind::Agy);

@@ -38,7 +38,7 @@ CREATE TABLE api_accounts (
                                 ),
     secret_ref                  TEXT NOT NULL CHECK (secret_ref LIKE 'env:%' OR secret_ref LIKE 'file:%'),
     max_concurrency             INT NOT NULL DEFAULT 8 CHECK (max_concurrency BETWEEN 1 AND 256),
-    timeout_secs                INT NOT NULL DEFAULT 180 CHECK (timeout_secs BETWEEN 5 AND 600),
+    timeout_secs                INT NOT NULL DEFAULT 180 CHECK (timeout_secs BETWEEN 5 AND 1200),
     max_cost_usd_per_job        NUMERIC(12, 6) NOT NULL DEFAULT 5.000000 CHECK (max_cost_usd_per_job > 0),
     daily_budget_usd            NUMERIC(12, 6) NULL CHECK (daily_budget_usd IS NULL OR daily_budget_usd > 0),
     active_inflight             INT NOT NULL DEFAULT 0 CHECK (active_inflight >= 0),
@@ -138,7 +138,9 @@ JOIN provider_models m USING(provider)
 LEFT JOIN account_model_policy p ON (p.account_id,p.provider,p.model_id)=(a.id,a.provider,m.model_id)
 CROSS JOIN LATERAL (SELECT ARRAY(SELECT effort FROM unnest(m.allowed_efforts) WITH ORDINALITY AS v(effort,ord)
     WHERE (p.allowed_efforts IS NULL OR effort=ANY(p.allowed_efforts))
-      AND (a.provider<>'gemini' OR effort IN ('low','medium','high'))
+      AND (a.provider<>'gemini'
+           OR effort IN ('low','medium','high')
+           OR (effort='xhigh' AND m.model_id IN ('gemini-4-hydrogen','gemini-4-neon')))
     GROUP BY effort ORDER BY min(ord)) AS efforts) e
 WHERE a.kind='api' AND a.allow_external_data_egress AND m.enabled AND coalesce(p.enabled,true)
     AND coalesce(m.capabilities->>'schema_mode','post_validate') <> 'native_file'

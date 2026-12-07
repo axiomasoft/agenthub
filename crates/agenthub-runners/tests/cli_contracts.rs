@@ -560,7 +560,7 @@ async fn run_smeta_contract(
             rounding_scale: 2,
             line_tolerance: Decimal::new(1, 2),
             section_tolerance: Decimal::new(1, 2),
-            vat_rate: Decimal::new(20, 2),
+            vat_rate: Decimal::new(22, 2),
         },
     )?);
     let repair = SmetaRepairExecutor::new(
@@ -588,7 +588,7 @@ async fn run_smeta_contract(
 #[tokio::test]
 async fn smeta_validator_repairs_mock_arithmetic_on_the_same_route() -> TestResult {
     let h = Harness::new(Agy, "repair_once")?;
-    let records = run_smeta_contract(&h, "12000.00", "14400.00").await?;
+    let records = run_smeta_contract(&h, "12000.00", "14640.00").await?;
     assert_eq!(
         records
             .iter()

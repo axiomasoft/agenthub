@@ -142,6 +142,38 @@ pub(crate) fn wire_error(req: &CliInvokeRequest, code: &str, detail: &Value) -> 
         fault(code)
     }
 }
+
+pub(crate) fn classify_agy_stderr(
+    req: &CliInvokeRequest,
+    msg: &str,
+    process_failed: bool,
+) -> Option<CliInvokeError> {
+    if req.account.provider == agenthub_core::models::ProviderKind::Agy {
+        let detail: Value = msg
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix("AGY_ERROR:")
+                    .and_then(|s| serde_json::from_str(s).ok())
+            })
+            .unwrap_or_default();
+        if detail["canonical_status"] == "RESOURCE_EXHAUSTED" || detail["error_code"] == 429 {
+            return Some(wire_error(req, "RESOURCE_EXHAUSTED", &detail));
+        }
+        if let Some(status) = detail["canonical_status"].as_str() {
+            return Some(wire_error(req, status, &detail));
+        }
+        if let Some(line) = msg.lines().find(|s| s.starts_with("AGY_ERROR:")) {
+            return Some(wire_error(req, line, &detail));
+        }
+    }
+    if !msg.is_empty() && process_failed {
+        let e = wire_error(req, msg, &Value::Null);
+        if !matches!(e, CliInvokeError::ProcessFault(_)) {
+            return Some(e);
+        }
+    }
+    None
+}
 pub(crate) fn usage(
     v: &Value,
     input: &str,

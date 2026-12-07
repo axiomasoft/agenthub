@@ -3,7 +3,7 @@
   "status": "SUCCESS",
   "model": "gemini-4-hydrogen",
   "duration_seconds": 4.21,
-  "response": "{\"methodology_version\":\"421pr-2024\",\"sections\":[{\"section_id\":\"1\",\"title\":\"Земляные работы\",\"source_ref\":\"ЛСР!A10\",\"limited_charges_total\":\"0.00\",\"document_reported_section_total\":\"15000.00\",\"recalculated_section_total\":\"12000.00\",\"source_discrepancy\":true,\"lines\":[{\"position_no\":\"1\",\"code\":\"ФЕР01-01-001-01\",\"name\":\"Разработка грунта\",\"unit\":\"1000 м3\",\"source_ref\":\"ЛСР!H15\",\"qty\":\"10\",\"unit_price\":\"1200.00\",\"combined_coeff\":\"1\",\"price_index\":\"1\",\"document_reported_total\":\"15000.00\",\"recalculated_total\":\"12000.00\",\"source_discrepancy\":true,\"discrepancy_delta\":\"3000.00\"}]}],\"summary\":{\"recalculated_subtotal\":\"12000.00\",\"recalculated_vat\":\"2400.00\",\"recalculated_grand_total\":\"14400.00\",\"document_reported_grand_total\":\"18000.00\",\"source_discrepancy\":true},\"findings\":[{\"severity\":\"error\",\"category\":\"hardcoded_formula\",\"source_ref\":\"ЛСР!H15\",\"description\":\"В ячейке ЛСР!H15 вписано вручную 15000.00 вместо 10 * 1200.00 = 12000.00\"}]}",
+  "response": "{\"methodology_version\":\"421pr-2024\",\"sections\":[{\"section_id\":\"1\",\"title\":\"Земляные работы\",\"source_ref\":\"ЛСР!A10\",\"limited_charges_total\":\"0.00\",\"document_reported_section_total\":\"15000.00\",\"recalculated_section_total\":\"12000.00\",\"source_discrepancy\":true,\"lines\":[{\"position_no\":\"1\",\"code\":\"ФЕР01-01-001-01\",\"name\":\"Разработка грунта\",\"unit\":\"1000 м3\",\"source_ref\":\"ЛСР!H15\",\"qty\":\"10\",\"unit_price\":\"1200.00\",\"combined_coeff\":\"1\",\"price_index\":\"1\",\"document_reported_total\":\"15000.00\",\"recalculated_total\":\"12000.00\",\"source_discrepancy\":true,\"discrepancy_delta\":\"3000.00\"}]}],\"summary\":{\"recalculated_subtotal\":\"12000.00\",\"recalculated_vat\":\"2640.00\",\"recalculated_grand_total\":\"14640.00\",\"document_reported_grand_total\":\"18000.00\",\"source_discrepancy\":true},\"findings\":[{\"severity\":\"error\",\"category\":\"hardcoded_formula\",\"source_ref\":\"ЛСР!H15\",\"description\":\"В ячейке ЛСР!H15 вписано вручную 15000.00 вместо 10 * 1200.00 = 12000.00\"}]}",
   "structured_output": {
     "methodology_version": "421pr-2024",
     "sections": [
@@ -36,8 +36,8 @@
     ],
     "summary": {
       "recalculated_subtotal": "12000.00",
-      "recalculated_vat": "2400.00",
-      "recalculated_grand_total": "14400.00",
+      "recalculated_vat": "2640.00",
+      "recalculated_grand_total": "14640.00",
       "document_reported_grand_total": "18000.00",
       "source_discrepancy": true
     },

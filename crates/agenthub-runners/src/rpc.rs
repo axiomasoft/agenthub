@@ -1,11 +1,15 @@
 use crate::types::*;
 use agenthub_sandbox::ManagedChild;
 use serde_json::{Value, json};
+use std::sync::{Arc, Mutex as StdMutex};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     process::{ChildStdin, ChildStdout},
+    sync::Notify,
     task::JoinHandle,
 };
+
+const STDERR_CAP_BYTES: usize = 64 * 1024;
 
 pub(crate) struct Wire {
     stdin: ChildStdin,
@@ -13,7 +17,9 @@ pub(crate) struct Wire {
     limit: u64,
     seq: u64,
     line: Vec<u8>,
-    stderr: JoinHandle<std::io::Result<u64>>,
+    stderr: Option<JoinHandle<()>>,
+    stderr_buf: Arc<StdMutex<Vec<u8>>>,
+    agy_error_notify: Arc<Notify>,
 }
 
 impl Wire {
@@ -30,21 +36,76 @@ impl Wire {
                 .take()
                 .ok_or_else(|| fault("missing stdout"))?,
         );
-        let mut stderr = child
+        let stderr = child
             .child
             .stderr
             .take()
             .ok_or_else(|| fault("missing stderr"))?;
+        let stderr_buf = Arc::new(StdMutex::new(Vec::new()));
+        let agy_error_notify = Arc::new(Notify::new());
+        let buf_ref = stderr_buf.clone();
+        let notify_ref = agy_error_notify.clone();
+        let stderr_task = tokio::spawn(async move {
+            let mut reader = BufReader::new(stderr);
+            let mut chunk = Vec::new();
+            loop {
+                chunk.clear();
+                let Ok(n) = (&mut reader).take(4096).read_until(b'\n', &mut chunk).await else {
+                    break;
+                };
+                if n == 0 {
+                    break;
+                }
+                let has_agy_error = String::from_utf8_lossy(&chunk)
+                    .lines()
+                    .any(|line| line.starts_with("AGY_ERROR:"));
+                {
+                    let mut guard = buf_ref.lock().unwrap_or_else(|e| e.into_inner());
+                    if guard.len().saturating_add(chunk.len()) > STDERR_CAP_BYTES {
+                        let excess = guard
+                            .len()
+                            .saturating_add(chunk.len())
+                            .saturating_sub(STDERR_CAP_BYTES)
+                            .min(guard.len());
+                        guard.drain(..excess);
+                    }
+                    let take = chunk.len().min(STDERR_CAP_BYTES);
+                    guard.extend_from_slice(&chunk[chunk.len() - take..]);
+                }
+                if has_agy_error {
+                    notify_ref.notify_waiters();
+                }
+            }
+        });
         Ok(Self {
             stdin,
             stdout,
             seq: 0,
             line: Vec::new(),
             limit,
-            stderr: tokio::spawn(async move {
-                tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await
-            }),
+            stderr: Some(stderr_task),
+            stderr_buf,
+            agy_error_notify,
         })
+    }
+    pub(crate) fn stderr_text(&self) -> String {
+        let guard = self.stderr_buf.lock().unwrap_or_else(|e| e.into_inner());
+        String::from_utf8_lossy(&guard).into_owned()
+    }
+    pub(crate) async fn drain_stderr(&mut self) -> String {
+        if let Some(mut handle) = self.stderr.take() {
+            let finished = tokio::select! {
+                _ = &mut handle => true,
+                () = tokio::time::sleep(std::time::Duration::from_millis(50)) => false,
+            };
+            if !finished {
+                self.stderr = Some(handle);
+            }
+        }
+        self.stderr_text()
+    }
+    pub(crate) fn agy_error_notifier(&self) -> Arc<Notify> {
+        self.agy_error_notify.clone()
     }
     pub(crate) async fn send(&mut self, msg: Value) -> WireResult<()> {
         let mut data = msg.to_string().into_bytes();
@@ -104,6 +165,8 @@ impl Wire {
 
 impl Drop for Wire {
     fn drop(&mut self) {
-        self.stderr.abort();
+        if let Some(handle) = self.stderr.take() {
+            handle.abort();
+        }
     }
 }

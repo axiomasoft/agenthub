@@ -91,10 +91,14 @@ pub(crate) fn request(
         };
         config["thinkingConfig"] = json!({"thinkingBudget":budget});
     } else if let Some(effort) = effort {
+        let allows_xhigh = matches!(normalized_model, "gemini-4-hydrogen" | "gemini-4-neon")
+            || normalized_model.starts_with("gemini-4-hydrogen-")
+            || normalized_model.starts_with("gemini-4-neon-");
         let level = match effort {
             ReasoningEffort::Low => "LOW",
             ReasoningEffort::Medium => "MEDIUM",
             ReasoningEffort::High => "HIGH",
+            ReasoningEffort::XHigh if allows_xhigh => "XHIGH",
             ReasoningEffort::None | ReasoningEffort::XHigh | ReasoningEffort::Max => {
                 return Err(RunnerError::invalid_request(
                     "Unsupported Gemini thinking effort",
@@ -278,6 +282,32 @@ mod tests {
         let g25 = request(&req, "gemini-2.5-pro", Some(ReasoningEffort::Low), &[])?;
         assert!(g25["generationConfig"].get("temperature").is_some());
         assert!(g25["generationConfig"].get("topP").is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn gemini_4_hydrogen_and_neon_unlock_xhigh_while_carbon_and_25_reject_it()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let req = ChatRequest::new(vec![ChatMessage::user("analyze")]);
+        for model in [
+            "gemini-4-hydrogen",
+            "models/gemini-4-hydrogen",
+            "gemini-4-neon",
+            "models/gemini-4-neon",
+        ] {
+            let body = request(&req, model, Some(ReasoningEffort::XHigh), &[])?;
+            assert_eq!(
+                body["generationConfig"]["thinkingConfig"],
+                json!({"thinkingLevel": "XHIGH"}),
+                "expected XHIGH for {model}"
+            );
+        }
+        for model in ["gemini-4-carbon", "gemini-2.5-pro"] {
+            assert!(
+                request(&req, model, Some(ReasoningEffort::XHigh), &[]).is_err(),
+                "expected {model} to reject XHigh"
+            );
+        }
         Ok(())
     }
 }

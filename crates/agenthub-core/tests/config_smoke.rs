@@ -235,7 +235,7 @@ fn seed_presets_deserialize_with_prompts_and_methodology() -> Result<(), Box<dyn
             assert_eq!(methodology.rounding_scale, 2);
             assert_eq!(methodology.line_tolerance, Decimal::new(2, 2));
             assert_eq!(methodology.section_tolerance, Decimal::new(5, 2));
-            assert_eq!(methodology.vat_rate, Decimal::new(20, 2));
+            assert_eq!(methodology.vat_rate, Decimal::new(22, 2));
         } else {
             assert!(preset.methodology_config.is_none());
             assert_eq!(preset.max_reasoning_effort, ReasoningEffort::Max);

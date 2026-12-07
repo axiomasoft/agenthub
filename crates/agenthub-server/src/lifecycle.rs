@@ -202,7 +202,11 @@ pub async fn sync_declarative_config(
         };
         let account_id =
             agenthub_db::accounts::upsert_declarative(db, &policy, &acct_cfg.email_label).await?;
-        storage::private_dir(&cfg.storage.profiles_dir.join(account_id.to_string())).await?;
+        let profile_dir = cfg.storage.profiles_dir.join(account_id.to_string());
+        storage::private_dir(&profile_dir).await?;
+        if acct_cfg.provider == ProviderKind::Agy {
+            agenthub_auth::codex_device::configure_agy_settings(&profile_dir)?;
+        }
     }
     Ok(())
 }
@@ -879,6 +883,7 @@ async fn run_with_lock_monitor(
             }
         };
         let _ = tokio::join!(queue, job_events, maintenance, webhooks, http_drain);
+        let _ = app.warm_workers.shutdown_all().await;
     };
     tokio::pin!(drain);
     let exceeded_grace = tokio::time::timeout(grace, &mut drain).await.is_err();
@@ -959,6 +964,9 @@ mod tests {
             active: DashMap::new(),
             upload_slots: DashMap::new(),
             streams: DashMap::new(),
+            warm_workers: Arc::new(agenthub_runners::warm_registry::WarmWorkerRegistry::new(
+                Duration::from_secs(60),
+            )),
         }));
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;

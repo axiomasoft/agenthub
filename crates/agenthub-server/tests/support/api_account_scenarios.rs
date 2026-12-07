@@ -284,6 +284,7 @@ async fn s16_metered_gemini_accounts_fence_two_tenants_and_every_physical_attemp
     let settings = json!({
         "label":"paid-fixture","adapter":"gemini","origin":origin,"secret_ref":"env:AGENTHUB_E2E_HTTP_KEY",
         "owner_tenant_id":h.tenant,"allowed_tenants":[tenant],"max_concurrency":1,
+        "allowed_models":["gemini-4-fixture","missing-pricing","numeric-pricing"],
         "max_cost_usd_per_job":"0.10","daily_budget_usd":"0.40"
     });
     let created: Value = h

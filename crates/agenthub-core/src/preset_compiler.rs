@@ -741,20 +741,54 @@ fn gemini_settings(
     effort: Option<ReasoningEffort>,
     token_cap: Option<u32>,
 ) -> Result<String, DomainError> {
-    // The seeded Gemini model supports a thinking budget between 128 and 32,768 tokens.
-    if effort.is_some() && model != "gemini-2.5-pro" {
-        return Err(DomainError::UnsupportedParameter(format!(
-            "reasoning_effort for Gemini model '{model}'"
-        )));
-    }
-    let thinking_budget = effort.map(|effort| match effort {
-        ReasoningEffort::None => 0,
-        ReasoningEffort::Low => 128,
-        ReasoningEffort::Medium => 4_096,
-        ReasoningEffort::High => 8_192,
-        ReasoningEffort::XHigh => 16_384,
-        ReasoningEffort::Max => 32_768,
-    });
+    let thinking_config = match (model, effort) {
+        (_, None) => None,
+        ("gemini-2.5-pro", Some(effort)) => {
+            let budget = match effort {
+                ReasoningEffort::None => 0,
+                ReasoningEffort::Low => 128,
+                ReasoningEffort::Medium => 4_096,
+                ReasoningEffort::High => 8_192,
+                ReasoningEffort::XHigh => 16_384,
+                ReasoningEffort::Max => 32_768,
+            };
+            Some(json!({ "thinkingBudget": budget }))
+        }
+        ("gemini-4-hydrogen" | "gemini-4-neon", Some(effort)) => {
+            let level = match effort {
+                ReasoningEffort::Low => "LOW",
+                ReasoningEffort::Medium => "MEDIUM",
+                ReasoningEffort::High => "HIGH",
+                ReasoningEffort::XHigh => "XHIGH",
+                ReasoningEffort::None | ReasoningEffort::Max => {
+                    return Err(DomainError::UnsupportedParameter(format!(
+                        "reasoning_effort '{}' for Gemini model '{model}'",
+                        effort.as_str()
+                    )));
+                }
+            };
+            Some(json!({ "thinkingLevel": level }))
+        }
+        ("gemini-4-carbon", Some(effort)) => {
+            let level = match effort {
+                ReasoningEffort::Low => "LOW",
+                ReasoningEffort::Medium => "MEDIUM",
+                ReasoningEffort::High => "HIGH",
+                ReasoningEffort::None | ReasoningEffort::XHigh | ReasoningEffort::Max => {
+                    return Err(DomainError::UnsupportedParameter(format!(
+                        "reasoning_effort '{}' for Gemini model '{model}'",
+                        effort.as_str()
+                    )));
+                }
+            };
+            Some(json!({ "thinkingLevel": level }))
+        }
+        (_, Some(_)) => {
+            return Err(DomainError::UnsupportedParameter(format!(
+                "reasoning_effort for Gemini model '{model}'"
+            )));
+        }
+    };
     let native_tools: Vec<_> = tools
         .iter()
         .map(|tool| match tool.as_str() {
@@ -764,6 +798,13 @@ fn gemini_settings(
             name => name,
         })
         .collect();
+    let mut generate_content_config = serde_json::Map::new();
+    if let Some(thinking) = thinking_config {
+        generate_content_config.insert("thinkingConfig".into(), thinking);
+    }
+    if let Some(cap) = token_cap {
+        generate_content_config.insert("maxOutputTokens".into(), json!(cap));
+    }
     let mut settings = json!({
         "context": { "fileName": ".gemini/memory.md" },
         "tools": { "core": native_tools },
@@ -771,22 +812,11 @@ fn gemini_settings(
             "customOverrides": [{
                 "match": { "model": model },
                 "modelConfig": {
-                    "generateContentConfig": { "thinkingConfig": { "thinkingBudget": thinking_budget } },
+                    "generateContentConfig": Value::Object(generate_content_config),
                 },
             }],
         },
     });
-    if let Some(cap) = token_cap {
-        settings["modelConfigs"]["customOverrides"][0]["modelConfig"]["generateContentConfig"]["maxOutputTokens"] =
-            json!(cap);
-    }
-    if effort.is_none()
-        && let Some(fields) =
-            settings["modelConfigs"]["customOverrides"][0]["modelConfig"]["generateContentConfig"]
-                .as_object_mut()
-    {
-        fields.remove("thinkingConfig");
-    }
     if doc_read {
         settings["tools"]["exclude"] = json!(["run_shell_command"]);
     }

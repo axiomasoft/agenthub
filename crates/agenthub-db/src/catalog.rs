@@ -3,10 +3,16 @@ use agenthub_core::{
     AccountId, TenantId,
     config::HttpPricing,
     eligibility::{PolicyDenyReason, check_model_effort},
-    models::{CatalogTarget, ProviderModel, ReasoningEffort},
+    models::{
+        CatalogQuotaSummary, CatalogTarget, ProviderModel, QuotaWindowSummary, ReasoningEffort,
+    },
 };
+use chrono::{DateTime, Utc};
+use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
-use sqlx::{PgPool, types::Json};
+use sqlx::{FromRow, PgPool, types::Json};
+use std::collections::{BTreeSet, HashMap};
+use uuid::Uuid;
 
 // Explicit projection shared by admission and dispatch. The view's tenant ACL is private.
 const TARGET: &str = "SELECT e.account_id, 'cli' AS kind, e.provider, e.label, e.model_id,
@@ -18,6 +24,34 @@ const API_TARGET: &str = "SELECT e.account_id, 'api' AS kind, e.provider, e.labe
     e.sort_order, e.quota_group, 'metered_api' AS billing_mode, e.availability, e.cooldown_until
     FROM effective_api_models e";
 
+#[derive(FromRow)]
+struct QuotaWindowRow {
+    account_id: Uuid,
+    model_group: String,
+    window_seconds: i32,
+    window_state: String,
+    provider_reported_used: f64,
+    estimated_delta: f64,
+    resets_at: Option<DateTime<Utc>>,
+    last_probed_at: Option<DateTime<Utc>>,
+}
+
+#[derive(FromRow)]
+struct CliConcurrencyRow {
+    id: Uuid,
+    active_inflight: i64,
+    max_concurrency: i64,
+}
+
+#[derive(FromRow)]
+struct ApiQuotaRow {
+    account_id: Uuid,
+    active_inflight: i64,
+    max_concurrency: i64,
+    daily_budget_limit_usd: Option<Decimal>,
+    daily_budget_used_usd: Decimal,
+}
+
 pub async fn list_tenant_catalog(
     pool: &PgPool,
     tenant: TenantId,
@@ -26,12 +60,165 @@ pub async fn list_tenant_catalog(
     let sql = format!("SELECT revision, COALESCE((SELECT jsonb_agg(to_jsonb(t) - 'sort_order' ORDER BY t.label,t.sort_order,t.model_id,t.account_id) FROM
         ({TARGET} WHERE e.node_id=$2 AND (e.owner_tenant_id=$1 OR e.allowed_tenants ? ($1::uuid)::text OR e.shared)
         UNION ALL {API_TARGET} WHERE e.owner_tenant_id=$1 OR e.allowed_tenants ? ($1::uuid)::text OR e.shared) t),'[]') FROM catalog_state WHERE id=1");
-    let (revision, Json(targets)) = sqlx::query_as(&sql)
+    let (revision, Json(mut targets)): (i64, Json<Vec<CatalogTarget>>) = sqlx::query_as(&sql)
         .bind(tenant.0)
         .bind(node)
         .fetch_one(pool)
         .await?;
+    populate_quota_summaries(pool, &mut targets).await?;
     Ok((revision, targets))
+}
+
+async fn populate_quota_summaries(
+    pool: &PgPool,
+    targets: &mut [CatalogTarget],
+) -> Result<(), DbError> {
+    if targets.is_empty() {
+        return Ok(());
+    }
+    let cli_ids: Vec<Uuid> = targets
+        .iter()
+        .filter(|t| t.kind == "cli")
+        .map(|t| t.account_id.0)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let api_ids: Vec<Uuid> = targets
+        .iter()
+        .filter(|t| t.kind == "api")
+        .map(|t| t.account_id.0)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+
+    let mut windows_by_scope: HashMap<(Uuid, String), Vec<QuotaWindowRow>> = HashMap::new();
+    let mut cli_concurrency: HashMap<Uuid, (i64, i64)> = HashMap::new();
+    if !cli_ids.is_empty() {
+        let rows: Vec<QuotaWindowRow> = sqlx::query_as(
+            "SELECT account_id, model_group, window_seconds, window_state,
+                    provider_reported_used, estimated_delta, resets_at, last_probed_at
+             FROM account_quota_windows
+             WHERE account_id = ANY($1)
+             ORDER BY account_id, model_group, window_seconds",
+        )
+        .bind(&cli_ids)
+        .fetch_all(pool)
+        .await?;
+        for row in rows {
+            windows_by_scope
+                .entry((row.account_id, row.model_group.clone()))
+                .or_default()
+                .push(row);
+        }
+
+        let conc_rows: Vec<CliConcurrencyRow> = sqlx::query_as(
+            "SELECT c.id,
+                    COALESCE(l.active, 0)::bigint AS active_inflight,
+                    c.max_concurrency::bigint AS max_concurrency
+             FROM cli_accounts c
+             LEFT JOIN (
+                 SELECT account_id, count(*)::bigint AS active
+                 FROM account_leases
+                 WHERE state IN ('ACTIVE', 'RECLAIMING')
+                 GROUP BY account_id
+             ) l ON l.account_id = c.id
+             WHERE c.id = ANY($1)",
+        )
+        .bind(&cli_ids)
+        .fetch_all(pool)
+        .await?;
+        for row in conc_rows {
+            cli_concurrency.insert(row.id, (row.active_inflight, row.max_concurrency));
+        }
+    }
+
+    let mut api_quotas: HashMap<Uuid, ApiQuotaRow> = HashMap::new();
+    if !api_ids.is_empty() {
+        let rows: Vec<ApiQuotaRow> = sqlx::query_as(
+            "SELECT a.account_id,
+                    a.active_inflight::bigint AS active_inflight,
+                    a.max_concurrency::bigint AS max_concurrency,
+                    a.daily_budget_usd AS daily_budget_limit_usd,
+                    COALESCE((
+                        SELECT sum(CASE WHEN ea.api_cost_confirmed THEN ea.cost_usd
+                                        ELSE greatest(ea.api_reserved_usd, ea.cost_usd) END)
+                        FROM execution_attempts ea
+                        WHERE ea.account_id = a.account_id
+                          AND ea.api_reserved_usd IS NOT NULL
+                          AND ea.dispatched_at >= date_trunc('day', clock_timestamp(), 'UTC')
+                    ), 0) AS daily_budget_used_usd
+             FROM api_accounts a
+             WHERE a.account_id = ANY($1)",
+        )
+        .bind(&api_ids)
+        .fetch_all(pool)
+        .await?;
+        for row in rows {
+            api_quotas.insert(row.account_id, row);
+        }
+    }
+
+    for target in targets {
+        if target.kind == "api" {
+            let Some(row) = api_quotas.get(&target.account_id.0) else {
+                continue;
+            };
+            target.quota_summary = Some(CatalogQuotaSummary {
+                window_5h: None,
+                window_7d: None,
+                extra_windows: Vec::new(),
+                daily_budget_used_usd: Some(row.daily_budget_used_usd.round_dp(6).normalize()),
+                daily_budget_limit_usd: row.daily_budget_limit_usd.map(|d| d.normalize()),
+                active_inflight: row.active_inflight,
+                max_concurrency: row.max_concurrency,
+                probed_at: None,
+            });
+            continue;
+        }
+
+        let (active_inflight, max_concurrency) = cli_concurrency
+            .get(&target.account_id.0)
+            .copied()
+            .unwrap_or((i64::from(target.availability == "busy"), 1));
+        let mut window_5h = None;
+        let mut window_7d = None;
+        let mut extra_windows = Vec::new();
+        let mut probed_at: Option<DateTime<Utc>> = None;
+
+        if let Some(rows) = windows_by_scope.get(&(target.account_id.0, target.quota_group.clone()))
+        {
+            for row in rows {
+                if let Some(ts) = row.last_probed_at {
+                    probed_at = Some(probed_at.map_or(ts, |prev| prev.max(ts)));
+                }
+                let used = (row.provider_reported_used + row.estimated_delta).clamp(0.0, 1.0);
+                let summary = QuotaWindowSummary {
+                    window_seconds: row.window_seconds,
+                    used_ratio: used,
+                    remaining_ratio: (1.0 - used).clamp(0.0, 1.0),
+                    resets_at: row.resets_at,
+                    window_state: row.window_state.clone(),
+                };
+                match row.window_seconds {
+                    18_000 => window_5h = Some(summary),
+                    604_800 => window_7d = Some(summary),
+                    _ => extra_windows.push(summary),
+                }
+            }
+        }
+
+        target.quota_summary = Some(CatalogQuotaSummary {
+            window_5h,
+            window_7d,
+            extra_windows,
+            daily_budget_used_usd: None,
+            daily_budget_limit_usd: None,
+            active_inflight,
+            max_concurrency,
+            probed_at,
+        });
+    }
+    Ok(())
 }
 
 pub async fn resolve_model_for_account(

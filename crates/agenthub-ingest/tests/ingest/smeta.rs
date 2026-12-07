@@ -299,8 +299,8 @@ fn workbook_manual_override_passes_as_a_reported_source_discrepancy() -> TestRes
         .ok_or("missing lines")?
         .push(line);
     audit["summary"] = json!({
-        "recalculated_subtotal": "13000.00", "recalculated_vat": "2600.00",
-        "recalculated_grand_total": "15600.00", "document_reported_grand_total": "15601.20",
+        "recalculated_subtotal": "13000.00", "recalculated_vat": "2860.00",
+        "recalculated_grand_total": "15860.00", "document_reported_grand_total": "15601.20",
         "source_discrepancy": true
     });
     assert!(validator(source)?.validate(&audit.to_string()).is_ok());

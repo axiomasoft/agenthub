@@ -577,8 +577,27 @@ pub(super) async fn enqueue_dialogue_inputs(
         if manifest.tenant_id != tenant || manifest.job_id != previous {
             return Err(ApiError::missing());
         }
-        messages = serde_json::from_str::<Vec<Value>>(&manifest.instructions)
-            .unwrap_or_else(|_| vec![json!({"role":"user","content":manifest.instructions})]);
+        messages = match agenthub_sandbox::workspace::read_artifact(
+            &dir,
+            Path::new(execution::CHAT),
+            app.cfg.server.max_request_body_bytes.saturating_mul(4),
+        ) {
+            Ok(chat_bytes) => {
+                let prev_chat: ChatRequest =
+                    serde_json::from_slice(&chat_bytes).map_err(|_| ApiError::internal())?;
+                prev_chat
+                    .messages
+                    .into_iter()
+                    .map(|m| json!({"role": m.role, "content": m.content}))
+                    .collect()
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                serde_json::from_str::<Vec<Value>>(&manifest.instructions).unwrap_or_else(|_| {
+                    vec![json!({"role":"user","content":manifest.instructions})]
+                })
+            }
+            Err(_) => return Err(ApiError::internal()),
+        };
         messages.push(json!({"role":"assistant","content":answer}));
         history = Some(json!({"previous_job_id":previous,"messages":messages}));
         if manifest.effective_routing_policy.requires_raw_pdf_vision {
@@ -599,8 +618,7 @@ pub(super) async fn enqueue_dialogue_inputs(
         }
     }
     messages.extend(req.messages);
-    task.instructions =
-        serde_json::to_string(&messages).map_err(|_| ApiError::invalid("Invalid messages"))?;
+    task.instructions = execution::messages_to_markdown(&messages);
     let mut chat = ChatRequest::new(
         messages
             .into_iter()
@@ -1125,6 +1143,7 @@ mod tests {
             billing_mode: "metered_api".into(),
             availability: "ready".into(),
             cooldown_until: None,
+            quota_summary: None,
         };
 
         let policy = RoutingPolicy {
