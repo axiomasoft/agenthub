@@ -28,8 +28,7 @@
           "original_filename": { "type": "string", "maxLength": 255 },
           "detected_format": {
             "type": "string",
-            "$comment": "domain-leak-allow: xml_gge kept as legacy alias until v1.2",
-            "enum": ["xlsx", "xlsb", "xls", "ods", "docx", "xml", "xml_gge", "pdf", "csv", "txt", "md", "json", "opaque_container"]
+            "enum": ["xlsx", "xlsb", "xls", "ods", "docx", "xml", "xml_gge", "pdf", "csv", "txt", "md", "json", "opaque_container"], "$comment": "domain-leak-allow: xml_gge kept as legacy alias until v1.2"
           },
           "container_profile_id": {
             "type": ["string", "null"],

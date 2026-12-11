@@ -475,7 +475,7 @@ mod tests {
             "http://litellm:4000",
             "http://litellm:4000/v1",
             "http://app",
-            "http://agelto-app:8080/api",
+            "http://internal-app:8080/api",
             "http://my_service-1:9000",
             "http://127.0.0.1:8080",
             "http://localhost:8080",

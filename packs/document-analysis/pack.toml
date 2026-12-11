@@ -1,0 +1,7 @@
+schema_version = 1
+id = "document-analysis"
+version = "1.1.0"
+description = "Sandbox tools for analysing PDF/DOCX/XLSX/XML documents"
+requires_binaries = ["python3", "jq", "pdftotext", "pdfinfo", "bin/agenthub-doc-kit"]
+sandbox_policies = ["doc_read", "workspace_compute"]
+skills = ["workspace-document-tools"]

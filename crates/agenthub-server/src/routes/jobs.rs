@@ -487,9 +487,6 @@ struct DialogueRequest {
     repair_prompt_template: Option<String>,
     /// LEGACY v1, ignored; remove in v1.2
     #[serde(default)]
-    enable_smeta_validator: Option<bool>,
-    /// LEGACY v1, ignored; remove in v1.2
-    #[serde(default)]
     methodology_config: Option<Value>,
 }
 
@@ -583,10 +580,10 @@ pub(super) async fn enqueue_dialogue_inputs(
     }
     let req: DialogueRequest = serde_json::from_value(raw.clone())
         .map_err(|_| ApiError::invalid("Invalid target selector"))?;
-    if req.enable_smeta_validator.is_some() || req.methodology_config.is_some() {
+    if req.methodology_config.is_some() {
         tracing::warn!(
             tenant_id = %client.0.tenant_id,
-            "deprecated v1 fields enable_smeta_validator/methodology_config ignored; remove in v1.2"
+            "deprecated v1 field methodology_config ignored; remove in v1.2"
         );
     }
     if !req.attachments.is_empty() {

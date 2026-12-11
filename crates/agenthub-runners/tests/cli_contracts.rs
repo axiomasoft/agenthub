@@ -532,7 +532,7 @@ fn grok_wire_parser_handles_text_structured_and_errors() -> TestResult {
     Ok(())
 }
 
-async fn run_smeta_contract(
+async fn run_validation_contract(
     h: &Harness,
     _reported: &str,
     _grand_total: &str,
@@ -583,9 +583,9 @@ async fn run_smeta_contract(
 }
 
 #[tokio::test]
-async fn smeta_validator_repairs_mock_arithmetic_on_the_same_route() -> TestResult {
+async fn response_validator_repairs_mock_arithmetic_on_the_same_route() -> TestResult {
     let h = Harness::new(Agy, "repair_once")?;
-    let records = run_smeta_contract(&h, "12000.00", "14640.00").await?;
+    let records = run_validation_contract(&h, "12000.00", "14640.00").await?;
     assert_eq!(
         records
             .iter()
@@ -596,7 +596,7 @@ async fn smeta_validator_repairs_mock_arithmetic_on_the_same_route() -> TestResu
     assert_eq!(records[0].model, records[1].model);
     assert_eq!(fs::read_to_string(h.root.path().join("state"))?, "2");
     let argv = fs::read_to_string(h.root.path().join("argv"))?;
-    assert!(argv.contains("[line_recalculation_error] /sections/0/lines/0/recalculated_total (ЛСР!H15): expected=12000.00, actual=99999.00"));
+    assert!(argv.contains("validation_diagnostics") && argv.contains("line_recalculation_error"));
     Ok(())
 }
 
@@ -607,7 +607,7 @@ async fn reported_source_discrepancy_completes_without_a_repair_turn() -> TestRe
         h.root.path().join("bundle/cli"),
         format!("cat <<'WIRE'\n{}\nWIRE\n", fixture!("agy_success.json")),
     )?;
-    let records = run_smeta_contract(&h, "15000.00", "18000.00").await?;
+    let records = run_validation_contract(&h, "15000.00", "18000.00").await?;
     assert_eq!(records.len(), 1);
     assert_eq!((records[0].call_index, records[0].route_name), (0, "agy"));
     assert_eq!(

@@ -139,7 +139,8 @@ max_attempts = 6
 allowed_host_suffixes = []
 allow_private_destinations = true
 allow_http_for_private = true
-allowed_internal_hosts = ["app", "agelto-app", "nginx"]
+# Set internal hosts via AGENTHUB_ALLOWED_INTERNAL_HOSTS env var
+allowed_internal_hosts = []
 
 [retention]
 orphan_runtime_max_age_secs = 3600

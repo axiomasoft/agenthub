@@ -1,45 +1,38 @@
 # syntax=docker/dockerfile:1.7
-# Многоступенчатая сборка единого Rust-бинарника agenthub-server (+ субкоманда ingest-worker)
+# Multi-target Rust workspace build for agenthub
 
 FROM rust:1.99.1-bookworm AS builder
-WORKDIR /src
-
-# Кэширование зависимостей workspace
-COPY Cargo.toml Cargo.lock ./
-COPY crates/agenthub-core/Cargo.toml crates/agenthub-core/Cargo.toml
-COPY crates/agenthub-db/Cargo.toml crates/agenthub-db/Cargo.toml
-COPY crates/agenthub-sandbox/Cargo.toml crates/agenthub-sandbox/Cargo.toml
-COPY crates/agenthub-runners/Cargo.toml crates/agenthub-runners/Cargo.toml
-COPY crates/agenthub-auth/Cargo.toml crates/agenthub-auth/Cargo.toml
-COPY crates/agenthub-ingest/Cargo.toml crates/agenthub-ingest/Cargo.toml
-COPY crates/agenthub-server/Cargo.toml crates/agenthub-server/Cargo.toml
-
-COPY crates crates
-COPY migrations migrations
-COPY config config
-COPY assets assets
-
 ARG CARGO_BUILD_JOBS=2
-ENV CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}
-RUN cargo build --release --locked --bin agenthub-server
+ARG AGENTHUB_SERVER_FEATURES="pack-document-analysis"
+WORKDIR /src
+COPY . .
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,target=/src/target,sharing=locked \
+    set -eux; \
+    cargo build --locked --release --jobs "${CARGO_BUILD_JOBS}" \
+      -p agenthub-server --bin agenthub-server \
+      --no-default-features ${AGENTHUB_SERVER_FEATURES:+--features "${AGENTHUB_SERVER_FEATURES}"}; \
+    cargo build --locked --release --jobs "${CARGO_BUILD_JOBS}" -p agenthub-sandbox --bin agenthub-preflight; \
+    cargo build --locked --release --jobs "${CARGO_BUILD_JOBS}" -p agenthub-doc-kit --bin agenthub-doc-kit; \
+    mkdir -p /out && cp target/release/agenthub-server target/release/agenthub-preflight target/release/agenthub-doc-kit /out/
 
-FROM debian:bookworm-slim AS runtime
-# Опционально установите nodejs (ARG ENABLE_NODE_CLI=1), если в /opt/cli-bundles используются Node-based CLI (например gemini-cli).
+# Stage 2: Minimal core runtime (no python3 / jq / poppler-utils / doc-kit)
+FROM debian:bookworm-slim AS runtime-core
 ARG ENABLE_NODE_CLI=0
-# TODO(PR 1.4): move to runtime-document-analysis
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      bubblewrap ca-certificates jq poppler-utils python3 tzdata \
+      bubblewrap ca-certificates tzdata \
     && if [ "$ENABLE_NODE_CLI" = "1" ]; then apt-get install -y --no-install-recommends nodejs; fi \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --system --create-home --uid 1000 --shell /usr/sbin/nologin agenthub \
     && mkdir -p /var/lib/agenthub /etc/agenthub /opt/cli-bundles \
     && chown -R agenthub:agenthub /var/lib/agenthub
 
-COPY --from=builder /src/target/release/agenthub-server /usr/local/bin/agenthub-server
+COPY --from=builder /out/agenthub-server    /usr/local/bin/agenthub-server
+COPY --from=builder /out/agenthub-preflight /usr/local/bin/agenthub-preflight
 COPY config/agenthub.example.toml /etc/agenthub/agenthub.toml
-COPY config/seed_presets /etc/agenthub/seed_presets
 COPY config/schemas /etc/agenthub/schemas
-COPY config/skills /etc/agenthub/skills
+COPY config/skills  /etc/agenthub/skills
+COPY config/seed_presets/code-architect.toml /etc/agenthub/seed_presets/code-architect.toml
 
 USER agenthub
 EXPOSE 8080
@@ -49,3 +42,20 @@ HEALTHCHECK --interval=15s --timeout=5s --start-period=20s --retries=3 \
 
 ENTRYPOINT ["/usr/local/bin/agenthub-server"]
 CMD ["serve", "--config", "/etc/agenthub/agenthub.toml"]
+
+# Stage 3: Official runtime with document-analysis capability pack
+FROM runtime-core AS runtime-document-analysis
+USER root
+RUN /usr/local/bin/agenthub-server build-info | grep -q '"pack-document-analysis"' \
+    || { echo "agenthub-server built without pack-document-analysis feature" >&2; exit 1; }
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      python3 jq poppler-utils \
+    && rm -rf /var/lib/apt/lists/* \
+    && mkdir -p /opt/capability-packs/document-analysis/bin /etc/agenthub/packs/document-analysis
+COPY --from=builder /out/agenthub-doc-kit /opt/capability-packs/document-analysis/bin/agenthub-doc-kit
+COPY packs/document-analysis/skills   /etc/agenthub/packs/document-analysis/skills
+COPY packs/document-analysis/pack.toml /etc/agenthub/packs/document-analysis/pack.toml
+COPY config/seed_presets/structured-document-extractor.toml /etc/agenthub/seed_presets/structured-document-extractor.toml
+RUN chown -R root:root /opt/capability-packs /etc/agenthub/packs \
+    && chmod -R a+rX,go-w /opt/capability-packs /etc/agenthub/packs
+USER agenthub

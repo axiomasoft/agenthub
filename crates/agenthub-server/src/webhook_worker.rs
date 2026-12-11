@@ -639,7 +639,7 @@ mod tests {
             allowed_host_suffixes: Vec::new(),
             allow_private_destinations: true,
             allow_http_for_private: true,
-            allowed_internal_hosts: vec!["app".into(), "agelto-app".into(), "nginx".into()],
+            allowed_internal_hosts: vec!["app".into(), "internal-app".into(), "nginx".into()],
             ..WebhookConfig::default()
         }
     }

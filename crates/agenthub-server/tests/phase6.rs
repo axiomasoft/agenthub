@@ -70,7 +70,7 @@ async fn s01_s02_s03_parallel_snapshots_read_only_and_policy_probes() -> TestRes
         ("beta", "Tenant-specific beta prompt"),
     ] {
         let mut body = preset(prompt, false);
-        body["skills_enabled"] = json!(["document-audit-rules"]);
+        body["skills_enabled"] = json!(["workspace-document-tools"]);
         let response = h
             .admin(Method::POST, &format!("/admin/api/presets/{slug}/versions"))
             .json(&body)
@@ -114,10 +114,12 @@ async fn s01_s02_s03_parallel_snapshots_read_only_and_policy_probes() -> TestRes
             .join(value["job_id"].as_str().ok_or("missing id")?);
         assert!(!snap.join("write-attempt").exists());
         assert_eq!(
-            std::fs::read(snap.join("skills/document-audit-rules/SKILL.md"))?,
-            include_bytes!("../../../config/skills/document-audit-rules/SKILL.md"),
+            std::fs::read(snap.join("skills/workspace-document-tools/SKILL.md"))?,
+            include_bytes!(
+                "../../../packs/document-analysis/skills/workspace-document-tools/SKILL.md"
+            ),
         );
-        assert!(agent.contains("skills/document-audit-rules"));
+        assert!(agent.contains("skills/workspace-document-tools"));
     }
     for id in [a, b] {
         assert!(
@@ -496,10 +498,10 @@ fn preset(prompt: &str, audit: bool) -> Value {
 const SECTION: &str = "/Construction[1]/Object[1]/LocalEstimate[1]/Section[1]";
 fn audit_output() -> Value {
     json!({"methodology_version":"421pr-2024","sections":[{"section_id":"1","title":"Earthworks","source_ref":SECTION,
-        "limited_charges_total":"0.00","document_reported_section_total":"12000.00","recalculated_section_total":"12000.00","source_discrepancy":false,
+        "overhead_total":"0.00","document_reported_section_total":"12000.00","recalculated_section_total":"12000.00","source_discrepancy":false,
         "lines":[{"position_no":"1","code":"01","name":"Excavation","unit":"m3","source_ref":format!("{SECTION}/Position[1]"),
             "qty":"10","unit_price":"1200.00","combined_coeff":"1","price_index":"1","document_reported_total":"12000.00",
-            "recalculated_total":"12000.00","source_discrepancy":false,"discrepancy_delta":"0.00"}]}],
+            "recalculated_total":"12000.00","source_discrepancy":false,"variance_delta":"0.00"}]}],
         "summary":{"recalculated_subtotal":"12000.00","recalculated_vat":"2640.00","recalculated_grand_total":"14640.00",
             "document_reported_grand_total":"14640.00","source_discrepancy":false},"findings":[]})
 }

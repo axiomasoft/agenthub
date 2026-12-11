@@ -8,6 +8,7 @@ members = [
     "crates/agenthub-auth",
     "crates/agenthub-ingest",
     "crates/agenthub-pack-document-analysis",
+    "crates/agenthub-doc-kit",
     "crates/agenthub-server",
 ]
 
@@ -43,6 +44,7 @@ agenthub-runners = { path = "crates/agenthub-runners" }
 agenthub-auth    = { path = "crates/agenthub-auth" }
 agenthub-ingest  = { path = "crates/agenthub-ingest" }
 agenthub-pack-document-analysis = { path = "crates/agenthub-pack-document-analysis" }
+agenthub-doc-kit = { path = "crates/agenthub-doc-kit" }
 
 # Верифицированное ядро LLM-абстракций, декораторов и HTTP-фолбэков (точная версия =0.48.1!)
 embacle = { version = "=0.48.1", default-features = false, features = ["http-api"] }

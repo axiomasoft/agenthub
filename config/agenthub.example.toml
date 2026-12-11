@@ -188,3 +188,27 @@ secret_ref = "env:AGENTHUB_FALLBACK_OPENROUTER_KEY"
 timeout_secs = 120
 max_context_tokens = 128000
 allow_external_data_egress = true
+
+# Optional capability packs (e.g., document-analysis, acme-tools)
+# [capability_packs.document-analysis]
+# enabled = true
+# required = true
+# mount_dir = "/opt/capability-packs/document-analysis"
+# skills_dir = "/etc/agenthub/packs/document-analysis/skills"
+# manifest = "/etc/agenthub/packs/document-analysis/pack.toml"
+#
+# [capability_packs.acme-tools]
+# enabled = true
+# required = false
+# mount_dir = "/opt/capability-packs/acme-tools"
+# requires_binaries = ["bin/acme-validator"]
+# sandbox_policies = ["workspace_compute"]
+#
+# [[ingest.zip_profiles]]
+# id = "acme_container"
+# format = "opaque_container"
+# required_entries = ["payload.xml"]
+# skip_prefixes = ["attachments/"]
+# max_compression_ratio = 100
+# allow_nested_archives_in_skipped = true
+# handling = "pass_through"

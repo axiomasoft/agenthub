@@ -37,7 +37,9 @@
 | `crates/agenthub-sandbox` | Сборщик argv `bwrap`, `StartupPreflight`, cgroup v2 / process-group управление |
 | `crates/agenthub-runners` | Адаптеры провайдеров (`agy`, `codex`, `grok`, `claude`, `gemini`), `WarmWorkerRegistry`, repair-цикл и `Orchestrator` |
 | `crates/agenthub-auth` | Headless OAuth-менеджер (`device_code`, `loopback_relay`, `pty_code_paste`), OSC-фильтр, `secret_ref` |
-| `crates/agenthub-ingest` | Детерминированный парсер `.xlsx`/`.xls`/`.xlsb`/`.gge`/`.xml`/PDF + `SmetaValidator` |
+| `crates/agenthub-ingest` | Изолированный `ingest-worker`, ZIP-профили, реестр нормализаторов и `ExternalCommandValidator` |
+| `crates/agenthub-pack-document-analysis` | Нормализаторы `.xlsx`/`.xls`/`.xlsb`/`.xml`/PDF и опциональный `docling-ocr` hook |
+| `crates/agenthub-doc-kit` | Автономный CLI/библиотека для извлечения координат Excel/PDF и reference-бандлов |
 | `crates/agenthub-server` | Axum HTTP-сервер, маршруты `/v1/*`, `/mcp`, `/admin/*`, `cli_admin` и `lifecycle` |
 | `deploy/` | `Dockerfile`, production `docker-compose.yml` (Nginx + mTLS), `nginx.compose.conf`, `agenthub.service`, `docling-ocr` |
 

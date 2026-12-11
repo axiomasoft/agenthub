@@ -175,7 +175,7 @@ fn docker_config_deserializes_with_declarative_client() -> Result<(), toml::de::
     assert!(config.webhooks.allow_http_for_private);
     assert_eq!(
         config.webhooks.allowed_internal_hosts,
-        vec!["app", "agelto-app", "nginx"]
+        vec!["app", "internal-app", "nginx"]
     );
     assert!(config.webhooks.custom_ca_bundle_path.is_none());
     assert_eq!(config.api_clients.len(), 1);
@@ -227,7 +227,7 @@ fn seed_presets_deserialize_with_prompts_and_methodology() -> Result<(), Box<dyn
 
         if is_extractor {
             assert_eq!(preset.max_reasoning_effort, ReasoningEffort::XHigh);
-            assert_eq!(preset.skills_enabled, ["document-audit-rules"]);
+            assert_eq!(preset.skills_enabled, ["workspace-document-tools"]);
             assert_eq!(preset.capability_packs, ["document-analysis"]);
             assert_eq!(preset.validators, [ValidatorSpec::JsonSchema]);
         } else {

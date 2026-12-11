@@ -28,7 +28,7 @@ fn doc_read_artifacts_and_exact_argv_for_all_four_clis() -> TestResult {
         assert_eq!(compiled.reasoning_effort, Some(ReasoningEffort::XHigh));
         assert_eq!(compiled.allowed_tools, ["view_file", "grep_search"]);
         assert_eq!(compiled.mcp_servers, json!({}));
-        assert_eq!(compiled.skills_enabled, ["document-audit-rules"]);
+        assert_eq!(compiled.skills_enabled, ["workspace-document-tools"]);
         assert_eq!(
             file(&compiled, "task_instructions.md"),
             "Inspect all source documents."
@@ -50,7 +50,7 @@ fn doc_read_artifacts_and_exact_argv_for_all_four_clis() -> TestResult {
                 assert_eq!(
                     agent,
                     format!(
-                        "---\nname: \"structured-document-extractor\"\ndescription: {}\ntools:\n  - view_file\n  - grep_search\nmainAgent: true\nsubagent: false\ncommandExecutionPolicy: none\nskills:\n  - skills/document-audit-rules\n---\n\n# System Prompt\n\n{system}\n",
+                        "---\nname: \"structured-document-extractor\"\ndescription: {}\ntools:\n  - view_file\n  - grep_search\nmainAgent: true\nsubagent: false\ncommandExecutionPolicy: none\nskills:\n  - skills/workspace-document-tools\n---\n\n# System Prompt\n\n{system}\n",
                         serde_json::to_string(&preset.title)?,
                     )
                 );

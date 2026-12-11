@@ -1,0 +1,6 @@
+target/
+.git/
+docker-compose.local.yml
+config/agenthub.local.toml
+**/*.pem
+**/*.crx

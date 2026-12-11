@@ -1,0 +1,26 @@
+[package]
+name = "agenthub-doc-kit"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Generic document inspection, spreadsheet/PDF coordinate extraction, and reference bundling toolkit"
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "agenthub-doc-kit"
+path = "src/main.rs"
+
+[dependencies]
+calamine.workspace = true
+clap.workspace = true
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

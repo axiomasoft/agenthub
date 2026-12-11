@@ -284,7 +284,7 @@ fn routing_hint_must_satisfy_required_capabilities() -> TestResult {
 #[test]
 fn declared_schema_must_be_loaded_or_supplied_before_compilation() -> TestResult {
     let mut preset: AgentPreset = toml::from_str(AUDITOR_PRESET)?;
-    preset.default_json_schema_path = Some("smeta_audit_result.v1.schema.json".into());
+    preset.default_json_schema_path = Some("generic_line_items.v1.schema.json".into());
     let account = account(ProviderKind::Agy);
     let tenant = tenant();
     assert!(matches!(

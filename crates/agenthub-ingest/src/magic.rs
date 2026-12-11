@@ -59,8 +59,7 @@ impl DetectedFormat {
             "xls" => Some(Self::Xls),
             "docx" => Some(Self::Docx),
             "ods" => Some(Self::Ods),
-            // domain-leak-allow: legacy DB value, remove in v1.2
-            "xml" | "xml_gge" => Some(Self::Xml),
+            "xml" | "xml_gge" => Some(Self::Xml), // domain-leak-allow: legacy DB value, remove in v1.2
             "pdf" => Some(Self::Pdf),
             "csv" => Some(Self::Csv),
             "txt" => Some(Self::Txt),

@@ -26,9 +26,9 @@ fn example_config() -> Result<AgentHubConfig, Box<dyn std::error::Error + Send +
         "document-analysis".into(),
         agenthub_core::config::CapabilityPackConfig {
             enabled: true,
-            mount_dir: root.join("config"),
-            skills_dir: None,
-            manifest: None,
+            mount_dir: root.join("packs/document-analysis"),
+            skills_dir: Some(root.join("packs/document-analysis/skills")),
+            manifest: Some(root.join("packs/document-analysis/pack.toml")),
             requires_binaries: vec![],
             sandbox_policies: vec![],
             required: false,
@@ -180,9 +180,9 @@ async fn lifecycle_seed_preset_loader_validates_shipped_presets_and_rejects_bad_
     // Missing declared skill SKILL.md must fail closed at startup seed validation.
     assert!(load_validated_seed_presets(&bad_cfg).await.is_err());
 
-    fs::create_dir_all(skills_dir.join("document-audit-rules"))?;
+    fs::create_dir_all(skills_dir.join("workspace-document-tools"))?;
     fs::write(
-        skills_dir.join("document-audit-rules/SKILL.md"),
+        skills_dir.join("workspace-document-tools/SKILL.md"),
         "# Skill\n",
     )?;
     assert_eq!(load_validated_seed_presets(&bad_cfg).await?.len(), 1);

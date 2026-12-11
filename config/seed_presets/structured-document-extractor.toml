@@ -6,7 +6,7 @@ max_reasoning_effort = "xhigh"
 sandbox_policy = "doc_read"
 allowed_tools = ["view_file", "grep_search"]
 capability_packs = ["document-analysis"]
-skills_enabled = ["document-audit-rules"]
+skills_enabled = ["workspace-document-tools"]
 validators = [{ kind = "json_schema" }]
 max_repair_turns = 1
 
