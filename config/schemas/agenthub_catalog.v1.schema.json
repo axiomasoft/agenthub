@@ -6,6 +6,7 @@
   "additionalProperties": false,
   "required": ["revision", "observed_at", "targets"],
   "properties": {
+    "api_version": { "type": "string" },
     "revision": {
       "type": "integer",
       "minimum": 1
@@ -116,6 +117,27 @@
           }
         }
       }
+    },
+    "capability_packs": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "version", "enabled"],
+        "properties": {
+          "id": { "type": "string" },
+          "version": { "type": "string" },
+          "enabled": { "type": "boolean" }
+        }
+      }
+    },
+    "validators": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "server_features": {
+      "type": "array",
+      "items": { "type": "string" }
     }
   },
   "$defs": {

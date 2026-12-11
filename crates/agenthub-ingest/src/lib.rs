@@ -1,5 +1,6 @@
 //! Bounded document ingestion, container profile detection, and normalizer registry.
 
+pub mod external_validator;
 pub mod limits;
 pub mod magic;
 pub mod registry;

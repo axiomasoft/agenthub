@@ -64,23 +64,60 @@ pub async fn prepare_storage(cfg: &AgentHubConfig) -> io::Result<()> {
     Ok(())
 }
 
+pub fn validate_preset_against_config(
+    cfg: &AgentHubConfig,
+    preset: &AgentPreset,
+    resolver: &agenthub_sandbox::SkillResolver,
+) -> Result<(), agenthub_core::errors::DomainError> {
+    use agenthub_core::{errors::DomainError, models::ValidatorSpec};
+
+    for pack_id in &preset.capability_packs {
+        if !cfg.capability_packs.contains_key(pack_id) {
+            return Err(DomainError::InvalidRequest(format!(
+                "preset capability_pack '{pack_id}' is not declared in config"
+            )));
+        }
+    }
+    for validator in &preset.validators {
+        if let ValidatorSpec::ExternalCommand { validator_id } = validator {
+            let vcfg = cfg.validators.get(validator_id).ok_or_else(|| {
+                DomainError::InvalidRequest(format!(
+                    "preset validator '{validator_id}' is not declared in config"
+                ))
+            })?;
+            if !preset
+                .capability_packs
+                .iter()
+                .any(|pack| pack == &vcfg.pack_id)
+            {
+                return Err(DomainError::InvalidRequest(format!(
+                    "preset validator '{validator_id}' requires capability_pack '{}'",
+                    vcfg.pack_id
+                )));
+            }
+        }
+    }
+    for skill in &preset.skills_enabled {
+        if !is_slug(skill) {
+            return Err(DomainError::InvalidRequest(format!(
+                "invalid preset skill slug: {skill}"
+            )));
+        }
+        resolver.read(skill, 1 << 20).map_err(|err| {
+            DomainError::InvalidRequest(format!("unreadable preset skill '{skill}': {err}"))
+        })?;
+    }
+    Ok(())
+}
+
 pub async fn load_seed_presets(cfg: &AgentHubConfig) -> ServerResult<Vec<AgentPreset>> {
     let dir = cfg.storage.seed_presets_dir.clone();
+    let resolver = agenthub_sandbox::SkillResolver::from_config(cfg)?;
     let mut presets = tokio::task::spawn_blocking(move || PresetLoader::load_dir(&dir)).await??;
     for preset in &mut presets {
         load_preset_schema(cfg, preset).await?;
         PresetLoader::validate(preset)?;
-        for skill in &preset.skills_enabled {
-            if !is_slug(skill) {
-                return Err(io::Error::other(format!("invalid preset skill slug: {skill}")).into());
-            }
-            let rel = Path::new(skill).join("SKILL.md");
-            let _ = agenthub_sandbox::workspace::read_artifact(
-                &cfg.storage.skills_root_dir,
-                &rel,
-                1 << 20,
-            )?;
-        }
+        validate_preset_against_config(cfg, preset, &resolver)?;
     }
     Ok(presets)
 }
@@ -972,6 +1009,8 @@ mod tests {
             warm_workers: Arc::new(agenthub_runners::warm_registry::WarmWorkerRegistry::new(
                 Duration::from_secs(60),
             )),
+            skill_resolver: Arc::new(agenthub_sandbox::SkillResolver::from_roots(Vec::new())?),
+            validator_sem: Arc::new(tokio::sync::Semaphore::new(1)),
         }));
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;

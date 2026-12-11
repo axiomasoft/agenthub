@@ -11,6 +11,11 @@ pub const MAX_DIAGNOSTICS: usize = 200;
 pub trait ResponseValidator: Send + Sync {
     fn validate(&self, raw_json: &str) -> Result<(), Vec<ValidationDiagnostic>>;
 
+    fn try_validate(&self, raw_json: &str) -> Result<(), DomainError> {
+        self.validate(raw_json)
+            .map_err(|diagnostics| DomainError::ValidationFailed { diagnostics })
+    }
+
     fn is_schema_validator(&self) -> bool {
         false
     }
@@ -34,6 +39,31 @@ impl ResponseValidator for CompositeValidator {
             Ok(())
         } else {
             Err(truncate_diagnostics(combined))
+        }
+    }
+
+    fn try_validate(&self, raw_json: &str) -> Result<(), DomainError> {
+        let mut combined = Vec::new();
+        for validator in &self.0 {
+            match validator.try_validate(raw_json) {
+                Ok(()) => {}
+                Err(DomainError::ValidationFailed { diagnostics }) => {
+                    combined.extend(diagnostics);
+                    if validator.is_schema_validator() && !combined.is_empty() {
+                        return Err(DomainError::ValidationFailed {
+                            diagnostics: truncate_diagnostics(combined),
+                        });
+                    }
+                }
+                Err(other) => return Err(other),
+            }
+        }
+        if combined.is_empty() {
+            Ok(())
+        } else {
+            Err(DomainError::ValidationFailed {
+                diagnostics: truncate_diagnostics(combined),
+            })
         }
     }
 }

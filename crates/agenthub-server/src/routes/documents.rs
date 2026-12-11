@@ -26,6 +26,20 @@ use crate::{
     storage,
 };
 
+pub const PRESET_ALIASES: &[(&str, &str)] = &[(
+    "structured-document-auditor",
+    "structured-document-extractor",
+)];
+
+pub fn resolve_preset_alias(slug: &str) -> (&str, Option<&'static str>) {
+    for &(old, new) in PRESET_ALIASES {
+        if slug == old {
+            return (new, Some(old));
+        }
+    }
+    (slug, None)
+}
+
 pub struct Task {
     pub target: Option<Value>,
     pub attachments: Vec<Value>,
@@ -39,6 +53,11 @@ pub struct Task {
     pub pass_through: bool,
     pub model: Option<String>,
     pub requires_raw_pdf_vision: bool,
+    pub capability_packs: Option<Vec<String>>,
+    pub extra_skills: Vec<agenthub_core::models::ExtraSkill>,
+    pub validator_config: Option<Value>,
+    pub repair_prompt_template: Option<String>,
+    pub warnings: Vec<String>,
 }
 
 impl Default for Task {
@@ -57,6 +76,11 @@ impl Default for Task {
             pass_through: false,
             model: None,
             requires_raw_pdf_vision: false,
+            capability_packs: None,
+            extra_skills: Vec::new(),
+            validator_config: None,
+            repair_prompt_template: None,
+            warnings: Vec::new(),
         }
     }
 }
@@ -88,24 +112,33 @@ pub async fn manifest(
     app: &App,
     client: &TenantPrincipal,
     id: JobId,
-    task: Task,
+    mut task: Task,
 ) -> Result<RequestManifest> {
     let parsed = parse_overrides(&task.overrides)?;
     if task.instructions.chars().count() > 1_048_576 {
         return Err(storage::too_large());
     }
-    let preset = if let Some(slug) = &task.preset {
+    let preset = if let Some(slug) = task.preset.clone() {
         if slug.is_empty() || slug.len() > 128 {
             return Err(ApiError::invalid("Invalid preset slug"));
         }
+        let (canonical_slug, deprecated) = resolve_preset_alias(&slug);
+        if let Some(old) = deprecated {
+            let canonical_owned = canonical_slug.to_owned();
+            task.warnings
+                .push(format!("preset_alias:{old}->{canonical_owned}"));
+            task.preset = Some(canonical_owned);
+        }
+        let effective_slug = task.preset.as_deref().unwrap_or(&slug);
         Some(
-            agenthub_db::presets::get(&app.db, slug, None)
+            agenthub_db::presets::get(&app.db, effective_slug, None)
                 .await?
                 .ok_or_else(ApiError::missing)?,
         )
     } else {
         None
     };
+    validate_v11_task(app, preset.as_ref(), &task)?;
     let max_effort = preset
         .as_ref()
         .map_or(agenthub_core::models::ReasoningEffort::Max, |p| {
@@ -180,7 +213,198 @@ pub async fn manifest(
         deadline_at: execution::deadline(app.cfg.timeouts.job_deadline_secs)?,
         dialogue: None,
         uploaded_files: task.files,
+        capability_packs: task.capability_packs,
+        extra_skills: task.extra_skills,
+        validator_config: task.validator_config,
+        repair_prompt_template: task.repair_prompt_template,
+        warnings: task.warnings,
     })
+}
+
+fn validate_v11_task(
+    app: &App,
+    preset: Option<&agenthub_core::models::AgentPreset>,
+    task: &Task,
+) -> Result<()> {
+    use sha2::{Digest, Sha256};
+
+    if let Some(packs) = &task.capability_packs {
+        let compiled = crate::packs::compiled_packs();
+        for pack_id in packs {
+            if let Some(pr) = preset
+                && !pr.capability_packs.iter().any(|p| p == pack_id)
+            {
+                return Err(ApiError::new(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "capability_pack_not_allowed",
+                    format!("Capability pack '{pack_id}' is not allowed by preset"),
+                ));
+            }
+            let enabled = app
+                .cfg
+                .capability_packs
+                .get(pack_id)
+                .is_some_and(|p| p.enabled);
+            let compiled_ok =
+                pack_id != "document-analysis" || compiled.iter().any(|c| c == pack_id);
+            if !enabled || !compiled_ok {
+                return Err(ApiError::new(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "capability_pack_unavailable",
+                    format!("Capability pack '{pack_id}' is unavailable"),
+                ));
+            }
+        }
+    }
+
+    if !task.extra_skills.is_empty() {
+        if !app.cfg.jobs.extra_skills_enabled {
+            return Err(ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "extra_skills_disabled",
+                "extra_skills are disabled on this server",
+            ));
+        }
+        if task.extra_skills.len() > 4 {
+            return Err(ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "extra_skill_invalid",
+                "At most 4 extra_skills are allowed per job",
+            ));
+        }
+        let mut total_bytes = 0usize;
+        let mut seen = std::collections::BTreeSet::new();
+        for skill in &task.extra_skills {
+            if !agenthub_core::ids::is_id(&skill.name) {
+                return Err(ApiError::new(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "extra_skill_invalid",
+                    format!("Invalid extra_skill name '{}'", skill.name),
+                ));
+            }
+            if !seen.insert(skill.name.as_str())
+                || app.skill_resolver.contains(&skill.name)
+                || preset.is_some_and(|p| p.skills_enabled.iter().any(|s| s == &skill.name))
+            {
+                return Err(ApiError::new(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "extra_skill_name_conflict",
+                    format!("Skill name '{}' conflicts with existing skill", skill.name),
+                ));
+            }
+            if skill.content_md.len() > 64 * 1024 || skill.content_md.contains('\0') {
+                return Err(ApiError::new(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "extra_skill_invalid",
+                    format!("Invalid extra_skill content for '{}'", skill.name),
+                ));
+            }
+            total_bytes += skill.content_md.len();
+            if total_bytes > 256 * 1024 {
+                return Err(ApiError::new(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "extra_skill_invalid",
+                    "Total extra_skills content exceeds 256 KiB",
+                ));
+            }
+            let expected_sha = hex::encode(Sha256::digest(skill.content_md.as_bytes()));
+            if skill.sha256 != expected_sha {
+                return Err(ApiError::new(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "extra_skill_invalid",
+                    format!("sha256 mismatch for extra_skill '{}'", skill.name),
+                ));
+            }
+            validate_extra_skill_frontmatter(&skill.name, &skill.content_md)?;
+        }
+    }
+
+    if let Some(cfg) = &task.validator_config {
+        let len = serde_json::to_vec(cfg)
+            .map_err(|_| ApiError::invalid("Invalid validator_config"))?
+            .len();
+        if len > 32 * 1024 {
+            return Err(ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "validator_config_too_large",
+                "validator_config exceeds 32 KiB",
+            ));
+        }
+    }
+
+    if let Some(tpl) = &task.repair_prompt_template
+        && (tpl.len() > 4 * 1024
+            || tpl
+                .chars()
+                .any(|c| c == '\0' || (c.is_control() && !matches!(c, '\n' | '\t'))))
+    {
+        return Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "repair_prompt_template_invalid",
+            "Invalid repair_prompt_template",
+        ));
+    }
+
+    Ok(())
+}
+
+fn validate_extra_skill_frontmatter(name: &str, content_md: &str) -> Result<()> {
+    let trimmed = content_md.trim_start();
+    let Some(rest) = trimmed.strip_prefix("---") else {
+        return Ok(());
+    };
+    let rest = rest
+        .strip_prefix('\n')
+        .or_else(|| rest.strip_prefix("\r\n"));
+    let Some(rest) = rest else {
+        return Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "extra_skill_invalid",
+            "Malformed skill frontmatter",
+        ));
+    };
+    let Some(end) = rest.find("\n---") else {
+        return Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "extra_skill_invalid",
+            "Unterminated skill frontmatter",
+        ));
+    };
+    let fm = &rest[..end];
+    for line in fm.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((key, val)) = line.split_once(':') else {
+            return Err(ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "extra_skill_invalid",
+                "Unsupported frontmatter syntax in extra_skill",
+            ));
+        };
+        match key.trim() {
+            "name" => {
+                let v = val.trim().trim_matches('"').trim_matches('\'');
+                if v != name {
+                    return Err(ApiError::new(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        "extra_skill_invalid",
+                        "Frontmatter name does not match extra_skill name",
+                    ));
+                }
+            }
+            "description" => {}
+            other => {
+                return Err(ApiError::new(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "extra_skill_invalid",
+                    format!("Frontmatter key '{other}' is not allowed in extra_skill"),
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn canonical(value: Value) -> Value {

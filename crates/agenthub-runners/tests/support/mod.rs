@@ -132,9 +132,7 @@ exec bash "$dir/bundle/cli" "$@"
             idempotency_key: None,
             allow_retry_on_unknown_outcome: false,
             traceparent: None,
-            enable_smeta_validator: true,
             max_repair_turns: 1,
-            methodology_config: None,
             effective_packs: vec![],
             extra_skills: vec![],
             validators: vec![],
@@ -142,7 +140,7 @@ exec bash "$dir/bundle/cli" "$@"
             repair_prompt_template: None,
         };
         let preset: AgentPreset = serde_json::from_value(
-            json!({"slug":"audit","title":"audit","version":1,"system_prompt":"audit","preferred_models":{name:"gemini-2.5-pro"},"reasoning_effort":"low","max_reasoning_effort":"high","sandbox_policy":"doc_read","allowed_tools":[],"default_json_schema":{"type":"object"},"enable_smeta_validator":true,"max_repair_turns":1}),
+            json!({"slug":"audit","title":"audit","version":1,"system_prompt":"audit","preferred_models":{name:"gemini-2.5-pro"},"reasoning_effort":"low","max_reasoning_effort":"high","sandbox_policy":"doc_read","allowed_tools":[],"default_json_schema":{"type":"object"},"validators":[{"kind":"json_schema"}],"max_repair_turns":1}),
         )?;
         let compiled = PresetCompiler::compile(
             &account,

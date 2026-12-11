@@ -2,7 +2,7 @@ use crate::{
     CliSandbox,
     journal::db_error,
     process::invoke_cold_with_fence,
-    repair::{JobAbortLatch, SmetaRepairExecutor},
+    repair::{JobAbortLatch, ValidationRepairExecutor},
     types::*,
     warm_registry::{LeaseHeartbeatHandle, WarmOwner, WarmWorkerRegistry},
 };
@@ -39,7 +39,7 @@ pub struct CliRoute {
     pub warm: bool,
 }
 pub struct PoolTierProvider {
-    pub(crate) repair: Arc<SmetaRepairExecutor>,
+    pub(crate) repair: Arc<ValidationRepairExecutor>,
     pub routes: Vec<Arc<CliRoute>>,
     pub scheduler: SchedulerConfig,
     pub lease_ttl_secs: i32,
@@ -50,7 +50,7 @@ pub struct PoolTierProvider {
 }
 impl PoolTierProvider {
     pub fn new(
-        repair: Arc<SmetaRepairExecutor>,
+        repair: Arc<ValidationRepairExecutor>,
         routes: Vec<Arc<CliRoute>>,
         scheduler: SchedulerConfig,
         ttl: i32,
@@ -162,7 +162,7 @@ struct PinnedCli {
     route: Arc<CliRoute>,
     req: CliInvokeRequest,
     warm: Option<Arc<WarmWorkerRegistry>>,
-    repair: Arc<SmetaRepairExecutor>,
+    repair: Arc<ValidationRepairExecutor>,
     error: Mutex<Option<DomainError>>,
     lost: CancellationToken,
     cleanup_pending: std::sync::atomic::AtomicBool,
@@ -316,10 +316,7 @@ impl LlmProvider for PoolTierProvider {
     }
     async fn complete_stream(&self, request: &ChatRequest) -> Result<ChatStream, RunnerError> {
         self.repair.check_request(request)?;
-        if self.repair.validator.is_some()
-            || self.repair.job.enable_smeta_validator
-            || self.repair.job.schema_path.is_some()
-        {
+        if self.repair.has_validator() || self.repair.job.schema_path.is_some() {
             return Err(self.repair.abort.record(DomainError::PolicyDenied(
                 "validated jobs cannot stream".into(),
             )));
@@ -787,7 +784,8 @@ mod tests {
             out_dir.clone(),
         ));
         let repair = Arc::new(
-            SmetaRepairExecutor::new(job.clone(), None, Default::default()).with_database(db)?,
+            ValidationRepairExecutor::new(job.clone(), None, Default::default())
+                .with_database(db)?,
         );
         let preset_model: AgentPreset = serde_json::from_value(serde_json::json!({
             "slug": "test",
@@ -1009,8 +1007,9 @@ done
             1,
             dir.join("out"),
         ));
-        let repair =
-            Arc::new(SmetaRepairExecutor::new(job2, None, Default::default()).with_database(db)?);
+        let repair = Arc::new(
+            ValidationRepairExecutor::new(job2, None, Default::default()).with_database(db)?,
+        );
         let route = Arc::new(CliRoute {
             name: "agy",
             account: account.clone(),
@@ -1177,7 +1176,7 @@ for line in sys.stdin:
                 .with_test_leases(leases.clone()),
             );
             let repair = Arc::new(
-                SmetaRepairExecutor::new(job, None, Default::default()).with_database(db)?,
+                ValidationRepairExecutor::new(job, None, Default::default()).with_database(db)?,
             );
             let route = Arc::new(CliRoute {
                 name: "agy",

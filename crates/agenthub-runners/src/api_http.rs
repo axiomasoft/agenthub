@@ -2222,9 +2222,7 @@ mod tests {
                 idempotency_key: None,
                 allow_retry_on_unknown_outcome: false,
                 traceparent: None,
-                enable_smeta_validator: false,
                 max_repair_turns: 0,
-                methodology_config: None,
                 effective_packs: vec![],
                 extra_skills: vec![],
                 validators: vec![],
@@ -2234,7 +2232,7 @@ mod tests {
         };
         let mut plain_map = std::collections::HashMap::new();
         plain_map.insert("m".into(), plain_price.clone());
-        let plain_exec = crate::repair::SmetaRepairExecutor::new(
+        let plain_exec = crate::repair::ValidationRepairExecutor::new(
             Arc::new(make_job(plain_price)),
             None,
             plain_map,
@@ -2246,7 +2244,7 @@ mod tests {
         let mut cw_map = std::collections::HashMap::new();
         cw_map.insert("m".into(), price.clone());
         let cw_exec =
-            crate::repair::SmetaRepairExecutor::new(Arc::new(make_job(price)), None, cw_map);
+            crate::repair::ValidationRepairExecutor::new(Arc::new(make_job(price)), None, cw_map);
         let mut req_cw = req;
         req_cw.max_tokens = Some(32_768);
         assert!(cw_exec.paid_bound(&mut req_cw, "m").is_err());
@@ -2512,9 +2510,7 @@ mod tests {
             idempotency_key: None,
             allow_retry_on_unknown_outcome: false,
             traceparent: None,
-            enable_smeta_validator: false,
             max_repair_turns: 0,
-            methodology_config: None,
             effective_packs: vec![],
             extra_skills: vec![],
             validators: vec![],

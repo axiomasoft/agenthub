@@ -876,7 +876,7 @@ mod tests {
             "messages": [{"role": "user", "content": "Inspect attachment"}],
             "agenthub": {
                 "target": {"route_id": "openai", "model": "gpt-5.4"},
-                "preset": "structured-document-auditor"
+                "preset": "structured-document-extractor"
             }
         });
         let false_raw = json!({
@@ -884,7 +884,7 @@ mod tests {
             "messages": [{"role": "user", "content": "Inspect attachment"}],
             "agenthub": {
                 "target": {"route_id": "openai", "model": "gpt-5.4"},
-                "preset": "structured-document-auditor",
+                "preset": "structured-document-extractor",
                 "pass_through": false
             }
         });
@@ -893,7 +893,7 @@ mod tests {
             "messages": [{"role": "user", "content": "Inspect attachment"}],
             "agenthub": {
                 "target": {"route_id": "openai", "model": "gpt-5.4"},
-                "preset": "structured-document-auditor",
+                "preset": "structured-document-extractor",
                 "pass_through": true
             }
         });
@@ -916,7 +916,7 @@ mod tests {
         let pre_change_dialogue = json!({
             "target": {"route_id": "openai", "model": "gpt-5.4"},
             "messages": [{"role": "user", "content": "Inspect attachment"}],
-            "preset": "structured-document-auditor",
+            "preset": "structured-document-extractor",
             "attachments": [],
             "allow_paid_fallback": false,
             "execution_mode": "sync"

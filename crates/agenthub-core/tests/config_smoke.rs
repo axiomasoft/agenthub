@@ -1,10 +1,9 @@
 use agenthub_core::{
     BoundedDecimal, PresetLoader,
     config::{AgentHubConfig, CgroupMode},
-    models::{ProviderKind, ReasoningEffort, SandboxPolicy},
+    models::{ProviderKind, ReasoningEffort, SandboxPolicy, ValidatorSpec},
     validation::{CompiledJsonSchemaValidator, ResponseValidator},
 };
-use rust_decimal::Decimal;
 use serde_json::json;
 
 #[test]
@@ -207,8 +206,8 @@ fn seed_presets_deserialize_with_prompts_and_methodology() -> Result<(), Box<dyn
 {
     let presets = [
         (
-            include_str!("../../../config/seed_presets/structured-document-auditor.toml"),
-            "structured-document-auditor",
+            include_str!("../../../config/seed_presets/structured-document-extractor.toml"),
+            "structured-document-extractor",
             true,
         ),
         (
@@ -218,27 +217,21 @@ fn seed_presets_deserialize_with_prompts_and_methodology() -> Result<(), Box<dyn
         ),
     ];
 
-    for (source, slug, has_methodology) in presets {
+    for (source, slug, is_extractor) in presets {
         let preset = PresetLoader::parse_toml(source)?;
         assert_eq!(preset.slug, slug);
         assert!(!preset.system_prompt.trim().is_empty(), "{slug}");
         assert_eq!(preset.sandbox_policy, SandboxPolicy::DocRead);
         assert_eq!(preset.reasoning_effort, ReasoningEffort::High);
-        assert_eq!(preset.max_repair_turns, u8::from(has_methodology));
+        assert_eq!(preset.max_repair_turns, u8::from(is_extractor));
 
-        if has_methodology {
-            let Some(methodology) = preset.methodology_config else {
-                panic!("missing methodology_config for {slug}");
-            };
+        if is_extractor {
             assert_eq!(preset.max_reasoning_effort, ReasoningEffort::XHigh);
             assert_eq!(preset.skills_enabled, ["document-audit-rules"]);
-            assert_eq!(methodology.version, "v1");
-            assert_eq!(methodology.rounding_scale, 2);
-            assert_eq!(methodology.line_tolerance, Decimal::new(2, 2));
-            assert_eq!(methodology.section_tolerance, Decimal::new(5, 2));
-            assert_eq!(methodology.vat_rate, Decimal::new(22, 2));
+            assert_eq!(preset.capability_packs, ["document-analysis"]);
+            assert_eq!(preset.validators, [ValidatorSpec::JsonSchema]);
         } else {
-            assert!(preset.methodology_config.is_none());
+            assert!(preset.validators.is_empty());
             assert_eq!(preset.max_reasoning_effort, ReasoningEffort::Max);
         }
     }

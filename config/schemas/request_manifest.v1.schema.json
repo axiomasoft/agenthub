@@ -58,9 +58,33 @@
           "role": { "enum": ["document", "reference"] },
           "server_rel_path": { "type": "string", "pattern": "^[0-9a-f-]+\\.bin$" },
           "size_bytes": { "type": "integer", "minimum": 0 },
-          "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+          "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+          "container_profile_id": { "type": ["string", "null"] }
         }
       }
+    },
+    "capability_packs": {
+      "type": ["array", "null"],
+      "items": { "type": "string" }
+    },
+    "extra_skills": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "content_md", "sha256"],
+        "properties": {
+          "name": { "type": "string" },
+          "content_md": { "type": "string" },
+          "sha256": { "type": "string" }
+        }
+      }
+    },
+    "validator_config": { "type": ["object", "null"] },
+    "repair_prompt_template": { "type": ["string", "null"] },
+    "warnings": {
+      "type": "array",
+      "items": { "type": "string" }
     }
   }
 }

@@ -107,9 +107,7 @@ fn context(tenant: TenantId) -> JobContext {
         idempotency_key: None,
         allow_retry_on_unknown_outcome: false,
         traceparent: None,
-        enable_smeta_validator: false,
         max_repair_turns: 0,
-        methodology_config: None,
         effective_packs: vec![],
         extra_skills: vec![],
         validators: vec![],
@@ -1104,7 +1102,7 @@ async fn seed_preserves_existing_versions_and_keeps_the_newest_latest() -> TestR
     let mut preset: AgentPreset = serde_json::from_value(serde_json::json!({
         "slug":"seeded","title":"Seeded","system_prompt":"original","version":1,
         "preferred_models":{},"reasoning_effort":"high","max_reasoning_effort":"high",
-        "sandbox_policy":"doc_read","allowed_tools":[],"enable_smeta_validator":false,"max_repair_turns":0
+        "sandbox_policy":"doc_read","allowed_tools":[],"max_repair_turns":0
     }))?;
     presets::seed(&db.pool, &preset).await?;
     preset.version = 3;
@@ -1135,7 +1133,7 @@ async fn immutable_presets_client_and_file_retention() -> TestResult {
     let mut preset: AgentPreset = serde_json::from_value(
         serde_json::json!({"slug":"a","title":"A","system_prompt":"original",
         "version":1,"default_json_schema_path":"schema.json","preferred_models":{},"reasoning_effort":"high","max_reasoning_effort":"high","sandbox_policy":"doc_read",
-        "allowed_tools":[],"enable_smeta_validator":false,"max_repair_turns":0}),
+        "allowed_tools":[],"max_repair_turns":0}),
     )?;
     assert_eq!(presets::publish(&db.pool, &preset).await?, 1);
     preset.system_prompt = "updated".into();

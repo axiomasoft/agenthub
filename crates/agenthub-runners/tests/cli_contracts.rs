@@ -277,7 +277,7 @@ impl embacle::types::LlmProvider for HarnessTransport {
 }
 #[tokio::test]
 async fn cold_and_warm_repair_contracts() -> TestResult {
-    use agenthub_runners::repair::SmetaRepairExecutor;
+    use agenthub_runners::repair::ValidationRepairExecutor;
     use embacle::types::{ChatMessage, ChatRequest};
     use std::sync::Arc;
     let cold = [Agy, Codex, Claude, Gemini, Grok]
@@ -289,7 +289,7 @@ async fn cold_and_warm_repair_contracts() -> TestResult {
         let registry = mode
             .starts_with("warm_")
             .then(|| WarmWorkerRegistry::new(Duration::from_secs(10)));
-        let repair = SmetaRepairExecutor::new(
+        let repair = ValidationRepairExecutor::new(
             h.req.job_ctx.clone(),
             Some(Arc::new(StubResponseValidator)),
             Default::default(),
@@ -538,7 +538,7 @@ async fn run_smeta_contract(
     _grand_total: &str,
 ) -> TestResult<Vec<agenthub_runners::repair::PhysicalCallRecord>> {
     use agenthub_core::validation::{ResponseValidator, ValidationDiagnostic};
-    use agenthub_runners::repair::SmetaRepairExecutor;
+    use agenthub_runners::repair::ValidationRepairExecutor;
     use embacle::types::{ChatMessage, ChatRequest};
     use std::sync::Arc;
 
@@ -560,7 +560,7 @@ async fn run_smeta_contract(
     }
 
     let validator = Arc::new(FixedDiagnostics);
-    let repair = SmetaRepairExecutor::new(
+    let repair = ValidationRepairExecutor::new(
         h.req.job_ctx.clone(),
         Some(validator.clone()),
         Default::default(),

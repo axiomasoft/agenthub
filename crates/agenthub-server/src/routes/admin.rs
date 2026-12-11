@@ -311,9 +311,11 @@ pub async fn publish_preset(
         "skills_enabled",
         "mcp_servers",
         "default_json_schema",
-        "enable_smeta_validator",
         "max_repair_turns",
-        "methodology_config",
+        "capability_packs",
+        "validators",
+        "validator_config",
+        "repair_prompt_template",
     ];
     if let Some(name) = dto.keys().find(|name| !supported.contains(&name.as_str())) {
         return Err(ApiError::unsupported(name));
@@ -328,6 +330,14 @@ pub async fn publish_preset(
         return Err(storage::too_large());
     }
     agenthub_core::PresetLoader::validate(&preset)?;
+    crate::lifecycle::validate_preset_against_config(&app.cfg, &preset, &app.skill_resolver)
+        .map_err(|e| {
+            ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_preset",
+                e.to_string(),
+            )
+        })?;
     let version = presets::publish(&app.db, &preset).await?;
     preset.version = version;
     let hash =

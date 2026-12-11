@@ -22,6 +22,18 @@ fn example_config() -> Result<AgentHubConfig, Box<dyn std::error::Error + Send +
     cfg.storage.seed_presets_dir = root.join("config/seed_presets");
     cfg.storage.schemas_dir = root.join("config/schemas");
     cfg.storage.skills_root_dir = root.join("config/skills");
+    cfg.capability_packs.insert(
+        "document-analysis".into(),
+        agenthub_core::config::CapabilityPackConfig {
+            enabled: true,
+            mount_dir: root.join("config"),
+            skills_dir: None,
+            manifest: None,
+            requires_binaries: vec![],
+            sandbox_policies: vec![],
+            required: false,
+        },
+    );
     Ok(cfg)
 }
 
@@ -143,7 +155,7 @@ async fn lifecycle_seed_preset_loader_validates_shipped_presets_and_rejects_bad_
     let cfg = example_config()?;
     let presets = load_validated_seed_presets(&cfg).await?;
     let slugs: Vec<_> = presets.iter().map(|p| p.slug.as_str()).collect();
-    assert_eq!(slugs, ["code-architect", "structured-document-auditor"]);
+    assert_eq!(slugs, ["code-architect", "structured-document-extractor"]);
 
     let temp = tempfile::tempdir()?;
     let seeds_dir = temp.path().join("seeds");
@@ -156,7 +168,7 @@ async fn lifecycle_seed_preset_loader_validates_shipped_presets_and_rejects_bad_
     let valid_toml = fs::read_to_string(
         cfg.storage
             .seed_presets_dir
-            .join("structured-document-auditor.toml"),
+            .join("structured-document-extractor.toml"),
     )?;
     fs::write(seeds_dir.join("a.toml"), &valid_toml)?;
 
@@ -180,12 +192,9 @@ async fn lifecycle_seed_preset_loader_validates_shipped_presets_and_rejects_bad_
     assert!(load_validated_seed_presets(&bad_cfg).await.is_err());
     let _ = fs::remove_file(seeds_dir.join("b.toml"));
 
-    // Methodology precision exceeding 7 fractional digits fails closed.
-    let bad_precision = valid_toml.replace(
-        "line_tolerance = \"0.02\"",
-        "line_tolerance = \"0.12345678\"",
-    );
-    fs::write(seeds_dir.join("a.toml"), bad_precision)?;
+    // Invalid max_repair_turns fails closed.
+    let bad_turns = valid_toml.replace("max_repair_turns = 1", "max_repair_turns = 9");
+    fs::write(seeds_dir.join("a.toml"), bad_turns)?;
     assert!(load_validated_seed_presets(&bad_cfg).await.is_err());
     Ok(())
 }

@@ -126,7 +126,9 @@ pub(crate) fn cost(usage: &TokenUsage, price: &HttpPricing) -> Result<Decimal, R
         .ok_or_else(overflow)
 }
 
-pub struct SmetaRepairExecutor {
+pub const DEFAULT_REPAIR_PROMPT: &str = "Fix the listed validation diagnostics strictly using source files in /workspace.\n\n{{diagnostics}}";
+
+pub struct ValidationRepairExecutor {
     pub job: Arc<JobContext>,
     pub(crate) database: Option<Arc<crate::journal::JobDatabase>>,
     pub validator: Option<Arc<dyn ResponseValidator>>,
@@ -136,7 +138,16 @@ pub struct SmetaRepairExecutor {
     pub(crate) cancel: tokio_util::sync::CancellationToken,
 }
 
-impl SmetaRepairExecutor {
+impl ValidationRepairExecutor {
+    pub fn has_validator(&self) -> bool {
+        self.validator.is_some()
+            || self.job.validators.iter().any(|v| {
+                matches!(
+                    v,
+                    agenthub_core::models::ValidatorSpec::ExternalCommand { .. }
+                )
+            })
+    }
     pub fn new(
         job: Arc<JobContext>,
         validator: Option<Arc<dyn ResponseValidator>>,
@@ -198,9 +209,14 @@ impl SmetaRepairExecutor {
                 stage: TimeoutStage::JobDeadline,
             }));
         }
-        if (self.job.enable_smeta_validator || self.job.schema_path.is_some())
-            && self.validator.is_none()
-        {
+        let requires_validator = self.job.schema_path.is_some()
+            || self.job.validators.iter().any(|v| {
+                matches!(
+                    v,
+                    agenthub_core::models::ValidatorSpec::ExternalCommand { .. }
+                )
+            });
+        if requires_validator && self.validator.is_none() {
             return Err(self.abort.record(DomainError::PolicyDenied(
                 "validated job requires a ResponseValidator".into(),
             )));
@@ -417,8 +433,19 @@ impl SmetaRepairExecutor {
             let Some(val) = &self.validator else {
                 return Ok(resp);
             };
-            let Err(diagnostics) = val.validate(&resp.content) else {
-                return Ok(resp);
+            let validator = Arc::clone(val);
+            let content = resp.content.clone();
+            let validation_res =
+                tokio::task::spawn_blocking(move || validator.try_validate(&content))
+                    .await
+                    .map_err(|e| {
+                        self.abort
+                            .record(DomainError::Internal(format!("validator task failed: {e}")))
+                    })?;
+            let diagnostics = match validation_res {
+                Ok(()) => return Ok(resp),
+                Err(DomainError::ValidationFailed { diagnostics }) => diagnostics,
+                Err(err) => return Err(self.abort.record(err)),
             };
             if turn == self.job.max_repair_turns {
                 return Err(self
@@ -438,31 +465,96 @@ impl SmetaRepairExecutor {
             current.messages.push(ChatMessage::assistant(resp.content));
             current
                 .messages
-                .push(ChatMessage::user(repair_prompt(&diagnostics)));
+                .push(ChatMessage::user(render_repair_prompt(
+                    self.job.repair_prompt_template.as_deref(),
+                    turn + 1,
+                    &diagnostics,
+                )));
         }
         Err(self
             .abort
             .record(DomainError::Internal("invalid repair turn limit".into())))
     }
 }
-pub(crate) fn repair_prompt(diagnostics: &[ValidationDiagnostic]) -> String {
-    let mut prompt = String::from(
-        "Исправь перечисленные ошибки по исходным данным. Сохрани расхождения источника через source_discrepancy.\n",
-    );
-    for d in diagnostics {
-        use std::fmt::Write;
-        let _ = writeln!(
-            prompt,
-            "[{}] {} ({}): expected={}, actual={} — {}",
-            d.rule,
-            d.json_pointer,
-            d.source_ref.as_deref().unwrap_or("n/a"),
-            d.expected.as_deref().unwrap_or("n/a"),
-            d.actual.as_deref().unwrap_or("n/a"),
-            d.message
-        );
+
+fn sanitize_diag_field(s: &str, max_bytes: usize) -> String {
+    let mut end = s.len().min(max_bytes);
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
     }
-    prompt
+    s[..end]
+        .replace('<', "\\u003c")
+        .replace('>', "\\u003e")
+        .replace("```", "\\u0060\\u0060\\u0060")
+}
+
+pub fn render_repair_prompt(
+    template: Option<&str>,
+    attempt: u8,
+    diagnostics: &[ValidationDiagnostic],
+) -> String {
+    let sanitized: Vec<ValidationDiagnostic> = diagnostics
+        .iter()
+        .map(|d| ValidationDiagnostic {
+            rule: sanitize_diag_field(&d.rule, 128),
+            json_pointer: sanitize_diag_field(&d.json_pointer, 512),
+            source_ref: d.source_ref.as_deref().map(|v| sanitize_diag_field(v, 512)),
+            expected: d.expected.as_deref().map(|v| sanitize_diag_field(v, 2048)),
+            actual: d.actual.as_deref().map(|v| sanitize_diag_field(v, 2048)),
+            message: sanitize_diag_field(&d.message, 2048),
+        })
+        .collect();
+    let json_payload = serde_json::to_string_pretty(&sanitized).unwrap_or_else(|_| "[]".into());
+    let fenced_block = format!(
+        "<validation_diagnostics untrusted=\"true\">\n{json_payload}\n</validation_diagnostics>"
+    );
+
+    let tpl = template.unwrap_or(DEFAULT_REPAIR_PROMPT);
+    let attempt_str = attempt.to_string();
+    let mut out = String::with_capacity(tpl.len() + fenced_block.len() + 16);
+    let mut rest = tpl;
+    let mut saw_diagnostics = false;
+
+    while !rest.is_empty() {
+        let next_diag = rest.find("{{diagnostics}}");
+        let next_att = rest.find("{{attempt}}");
+        match (next_diag, next_att) {
+            (Some(d), Some(a)) if d <= a => {
+                out.push_str(&rest[..d]);
+                out.push_str(&fenced_block);
+                saw_diagnostics = true;
+                rest = &rest[d + "{{diagnostics}}".len()..];
+            }
+            (Some(_), Some(a)) => {
+                out.push_str(&rest[..a]);
+                out.push_str(&attempt_str);
+                rest = &rest[a + "{{attempt}}".len()..];
+            }
+            (Some(d), None) => {
+                out.push_str(&rest[..d]);
+                out.push_str(&fenced_block);
+                saw_diagnostics = true;
+                rest = &rest[d + "{{diagnostics}}".len()..];
+            }
+            (None, Some(a)) => {
+                out.push_str(&rest[..a]);
+                out.push_str(&attempt_str);
+                rest = &rest[a + "{{attempt}}".len()..];
+            }
+            (None, None) => {
+                out.push_str(rest);
+                break;
+            }
+        }
+    }
+
+    if !saw_diagnostics {
+        if !out.ends_with('\n') && !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(&fenced_block);
+    }
+    out
 }
 
 #[cfg(test)]
@@ -580,9 +672,7 @@ mod tests {
             idempotency_key: None,
             allow_retry_on_unknown_outcome: false,
             traceparent: None,
-            enable_smeta_validator: false,
             max_repair_turns: 0,
-            methodology_config: None,
             effective_packs: vec![],
             extra_skills: vec![],
             validators: vec![],
@@ -613,7 +703,7 @@ mod tests {
                 ..HttpPricing::default()
             },
         );
-        let exec = SmetaRepairExecutor::new(Arc::new(job), None, pricing);
+        let exec = ValidationRepairExecutor::new(Arc::new(job), None, pricing);
         assert!(exec.valid_price("too_high_rate").is_none());
         assert!(exec.valid_price("too_high_mult").is_none());
         assert!(exec.valid_price("valid_max").is_some());

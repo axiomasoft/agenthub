@@ -1,0 +1,48 @@
+{
+  "messages": [{ "role": "user", "content": "Extract structured line items from the attached document." }],
+  "attachments": [
+    { "file_id": "11111111-1111-4111-8111-111111111111", "role": "document" },
+    { "file_id": "22222222-2222-4222-8222-222222222222", "role": "reference" }
+  ],
+  "response_format": {
+    "type": "json_schema",
+    "json_schema": {
+      "name": "caller_defined_schema_name",
+      "strict": true,
+      "schema": {
+        "type": "object",
+        "required": ["items"],
+        "properties": {
+          "items": { "type": "array" }
+        }
+      }
+    }
+  },
+  "target": {
+    "account_id": "33333333-3333-4333-8333-333333333333",
+    "model": "grok-4.7",
+    "reasoning_effort": "medium",
+    "failover_policy": "none"
+  },
+  "execution_mode": "async",
+  "preset": "structured-document-extractor",
+  "max_repair_turns": 1,
+  "allow_paid_fallback": false,
+  "pass_through": true,
+  "max_cost_usd": "1.5000",
+  "previous_job_id": null,
+  "session_id": null,
+  "capability_packs": ["document-analysis"],
+  "extra_skills": [
+    {
+      "name": "custom-audit-rules",
+      "content_md": "---\nname: custom-audit-rules\ndescription: Custom domain rules\n---\n\n# Rules\nCheck totals.\n",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    }
+  ],
+  "validator_config": {
+    "schema_version": 1,
+    "mode": "strict"
+  },
+  "repair_prompt_template": "Fix the listed validation diagnostics strictly using source files in /workspace.\n\n{{diagnostics}}"
+}

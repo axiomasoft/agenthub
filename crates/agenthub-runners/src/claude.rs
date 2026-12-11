@@ -1,5 +1,5 @@
 //! Claude 2.1.x print results.
-use crate::types::*;
+use crate::{output_parse::extract_last_json_object, types::*};
 use serde_json::Value;
 
 pub fn parse(req: &CliInvokeRequest, v: &Value) -> WireResult<CliInvokeOutput> {
@@ -23,12 +23,22 @@ pub fn parse(req: &CliInvokeRequest, v: &Value) -> WireResult<CliInvokeOutput> {
             &v["error"],
         ));
     }
+    let expects_schema =
+        req.compiled_preset.json_schema.is_some() || req.job_ctx.schema_path.is_some();
     let content = match v.get("structured_output").filter(|v| !v.is_null()) {
         Some(value) => value.to_string(),
-        None => v["result"]
-            .as_str()
-            .ok_or_else(|| fault("missing Claude result"))?
-            .into(),
+        None => {
+            let raw = v["result"]
+                .as_str()
+                .ok_or_else(|| fault("missing Claude result"))?;
+            if expects_schema && serde_json::from_str::<Value>(raw).is_err() {
+                extract_last_json_object(raw)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| raw.into())
+            } else {
+                raw.into()
+            }
+        }
     };
     Ok(result(
         req,

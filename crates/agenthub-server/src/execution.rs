@@ -8,32 +8,35 @@ use std::{
 
 use agenthub_core::{
     AccountId, JobId, TenantId, TraceContext,
-    config::ExternalValidatorConfig,
     errors::{DomainError, TimeoutStage},
     models::{
-        AccountPolicy, AccountStatus, AgentPreset, ExecutionMode, JobContext, ProviderKind,
-        QuotaWindowState, ReasoningEffort, RoutingPolicy, SandboxPolicy, ValidatorSpec,
+        AccountPolicy, AccountStatus, AgentPreset, ExecutionMode, ExtraSkill, JobContext,
+        ProviderKind, QuotaWindowState, ReasoningEffort, RoutingPolicy, SandboxPolicy,
+        ValidatorSpec,
     },
     pamws::AccountCandidate,
-    preset_compiler::{PresetCompiler, TenantContext},
+    preset_compiler::{CompilePackContext, PresetCompiler, TenantContext},
     validation::{CompiledJsonSchemaValidator, CompositeValidator, ResponseValidator},
 };
 use agenthub_db::{
     DbError, DedicatedPgListener, jobs,
     lease::{self, TerminalNoAttempt},
 };
-use agenthub_ingest::worker::{IngestFile, IngestJob, IngestSpec, IngestSupervisor};
+use agenthub_ingest::{
+    external_validator::ExternalCommandValidator,
+    worker::{IngestFile, IngestJob, IngestSpec, IngestSupervisor},
+};
 use agenthub_runners::{
     CliSandbox,
     http_context::HttpFallbackContextBuilder,
     journal::JobDatabase,
     orchestrator::Orchestrator,
     pool_tier::{CliRoute, PoolTierProvider},
-    repair::SmetaRepairExecutor,
+    repair::ValidationRepairExecutor,
 };
 use agenthub_sandbox::{
-    AttemptDirs, CgroupHandle, CgroupLimits, CgroupMode, PublishedSnapshot, SnapshotPublisher,
-    UploadRecord, UploadRegistry, workspace::read_artifact,
+    AttemptDirs, CgroupHandle, CgroupLimits, CgroupMode, PackMount, PublishedSnapshot,
+    SnapshotPublisher, UploadRecord, UploadRegistry, workspace::read_artifact,
 };
 use chrono::{DateTime, TimeDelta, Utc};
 use embacle::types::{ChatMessage, ChatRequest, ResponseFormat, StreamChunk};
@@ -76,6 +79,16 @@ pub struct RequestManifest {
     pub pass_through: bool,
     pub deadline_at: DateTime<Utc>,
     pub uploaded_files: Vec<storage::InputFile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capability_packs: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_skills: Vec<ExtraSkill>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub validator_config: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repair_prompt_template: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -132,14 +145,12 @@ impl RequestManifest {
             idempotency_key: None,
             allow_retry_on_unknown_outcome: self.allow_retry_on_unknown_outcome,
             traceparent: None,
-            enable_smeta_validator: false,
             max_repair_turns: 0,
-            methodology_config: None,
-            effective_packs: vec![],
-            extra_skills: vec![],
+            effective_packs: self.capability_packs.clone().unwrap_or_default(),
+            extra_skills: self.extra_skills.clone(),
             validators: vec![],
-            validator_config: None,
-            repair_prompt_template: None,
+            validator_config: self.validator_config.clone(),
+            repair_prompt_template: self.repair_prompt_template.clone(),
         }
     }
 }
@@ -330,9 +341,7 @@ pub fn default_preset() -> AgentPreset {
         mcp_servers: json!({}),
         default_json_schema_path: None,
         default_json_schema: None,
-        enable_smeta_validator: false,
         max_repair_turns: 0,
-        methodology_config: None,
         capability_packs: vec![],
         validators: vec![],
         validator_config: None,
@@ -891,20 +900,33 @@ async fn execute(
     job.deadline_at = row.deadline_at;
     job.traceparent = Some(worker_trace.to_header_value());
     job.sandbox_policy = preset.sandbox_policy;
-    job.enable_smeta_validator = preset.enable_smeta_validator;
     job.validators = preset.validators.clone();
-    job.effective_packs = crate::packs::enabled_ingest_packs(&app.cfg)
-        .into_iter()
-        .filter(|p| preset.capability_packs.contains(p))
-        .collect();
-    job.validator_config = preset.validator_config.clone();
-    job.repair_prompt_template = preset.repair_prompt_template.clone();
+    let enabled_packs = crate::packs::enabled_ingest_packs(&app.cfg);
+    job.effective_packs = match &manifest.capability_packs {
+        Some(requested) => requested
+            .iter()
+            .filter(|p| enabled_packs.contains(*p))
+            .cloned()
+            .collect(),
+        None => enabled_packs
+            .into_iter()
+            .filter(|p| preset.capability_packs.contains(p))
+            .collect(),
+    };
+    job.extra_skills = manifest.extra_skills.clone();
+    job.validator_config = manifest
+        .validator_config
+        .clone()
+        .or_else(|| preset.validator_config.clone());
+    job.repair_prompt_template = manifest
+        .repair_prompt_template
+        .clone()
+        .or_else(|| preset.repair_prompt_template.clone());
     job.max_repair_turns = manifest
         .dialogue
         .as_ref()
         .and_then(|d| d.max_repair_turns)
         .unwrap_or(preset.max_repair_turns);
-    job.methodology_config = preset.methodology_config.clone();
     let schema = manifest
         .custom_json_schema
         .as_ref()
@@ -967,13 +989,24 @@ async fn execute(
     if let Some(schema) = schema {
         staged.insert("schema.json".into(), serde_json::to_string(schema)?);
     }
+    if let Some(vcfg) = &job.validator_config {
+        staged.insert("validator_config.json".into(), serde_json::to_string(vcfg)?);
+    }
     for skill in &preset.skills_enabled {
         if !agenthub_core::preset_compiler::is_slug(skill) {
             return Err(DomainError::InvalidRequest("Invalid preset skill name".into()).into());
         }
-        let path = PathBuf::from(skill).join("SKILL.md");
-        let bytes = read_artifact(&s.skills_root_dir, &path, 1 << 20)?;
-        staged.insert(Path::new("skills").join(path), String::from_utf8(bytes)?);
+        let canonical = app.skill_resolver.canonical_name(skill);
+        let bytes = app.skill_resolver.read(skill, 1 << 20)?;
+        staged.insert(
+            Path::new("skills").join(canonical).join("SKILL.md"),
+            String::from_utf8(bytes)?,
+        );
+    }
+    for extra in &job.extra_skills {
+        let rel = PathBuf::from(&extra.name).join("SKILL.md");
+        staged.insert(Path::new("skills").join(&rel), extra.content_md.clone());
+        staged.insert(Path::new(".skills").join(&rel), extra.content_md.clone());
     }
     let mut candidates = cli_routes(app, &job, &preset, &manifest, request.max_tokens).await?;
     for route in &candidates.routes {
@@ -1018,7 +1051,7 @@ async fn execute(
     }
     job.snapshot_dir = snapshot.dir.clone();
     job.snapshot_sha256 = snapshot.snapshot_sha256.clone();
-    let validator = build_composite_validator(&job, &snapshot, schema, &app.cfg.validators)?;
+    let validator = build_composite_validator(app, &job, &snapshot, schema)?;
     let native_stream = request.stream && schema.is_none() && validator.is_none();
     let validator = validator.map(|v| Arc::new(v) as Arc<dyn ResponseValidator>);
     let job = Arc::new(job);
@@ -1038,7 +1071,7 @@ async fn execute(
         s.results_dir.clone(),
     ));
     let repair = Arc::new(
-        SmetaRepairExecutor::new(job, validator, app.cfg.http_pricing.clone())
+        ValidationRepairExecutor::new(job, validator, app.cfg.http_pricing.clone())
             .with_database(db)?
             .with_cancellation(cancel.clone()),
     );
@@ -1183,10 +1216,10 @@ async fn publish(
 }
 
 fn build_composite_validator(
+    app: &App,
     job: &JobContext,
-    _snapshot: &PublishedSnapshot,
+    snapshot: &PublishedSnapshot,
     schema: Option<&Value>,
-    validators: &BTreeMap<String, ExternalValidatorConfig>,
 ) -> ServerResult<Option<CompositeValidator>> {
     if job.validators.is_empty() && schema.is_none() {
         return Ok(None);
@@ -1204,7 +1237,7 @@ fn build_composite_validator(
         match spec {
             ValidatorSpec::JsonSchema => {}
             ValidatorSpec::ExternalCommand { validator_id } => {
-                let cfg = validators.get(validator_id).ok_or_else(|| {
+                let cfg = app.cfg.validators.get(validator_id).ok_or_else(|| {
                     DomainError::ValidatorUnavailable(format!(
                         "validator '{validator_id}' is not configured"
                     ))
@@ -1216,14 +1249,44 @@ fn build_composite_validator(
                     ))
                     .into());
                 }
-                return Err(DomainError::ValidatorUnavailable(format!(
-                    "external validator '{validator_id}' not yet wired"
-                ))
-                .into());
+                let pack_cfg = app.cfg.capability_packs.get(&cfg.pack_id).ok_or_else(|| {
+                    DomainError::ValidatorUnavailable(format!(
+                        "capability pack '{}' for validator '{validator_id}' is not configured",
+                        cfg.pack_id
+                    ))
+                })?;
+                let pack_mount = PackMount {
+                    pack_id: cfg.pack_id.clone(),
+                    host_dir: pack_cfg.mount_dir.clone(),
+                    version: pack_version(pack_cfg),
+                };
+                chain.push(Arc::new(ExternalCommandValidator::new(
+                    cfg.clone(),
+                    pack_mount,
+                    snapshot.dir.clone(),
+                    app.cfg.sandbox.bwrap_bin.clone(),
+                    app.cgroups.clone().map(Arc::new),
+                    job.validator_config.is_some(),
+                    schema.is_some(),
+                    app.validator_sem.clone(),
+                )));
             }
         }
     }
     Ok((!chain.is_empty()).then_some(CompositeValidator(chain)))
+}
+
+fn pack_version(pack: &agenthub_core::config::CapabilityPackConfig) -> String {
+    pack.manifest
+        .as_ref()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|raw| toml::from_str::<toml::Value>(&raw).ok())
+        .and_then(|v| {
+            v.get("version")
+                .and_then(|ver| ver.as_str())
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| "1.1.0".to_owned())
 }
 
 pub struct SandboxResources {
@@ -1420,7 +1483,21 @@ async fn cli_routes(
         if token_cap.is_some() && !target.capabilities.enforces_output_token_cap {
             continue;
         }
-        let compiled = match PresetCompiler::compile_for_target(
+        let mut pack_versions = BTreeMap::new();
+        for pack_id in &job.effective_packs {
+            if let Some(pack_cfg) = app.cfg.capability_packs.get(pack_id) {
+                pack_versions.insert(pack_id.clone(), pack_version(pack_cfg));
+            }
+        }
+        let pack_ctx = CompilePackContext {
+            effective_packs: job.effective_packs.clone(),
+            pack_versions,
+            extra_skills: job.extra_skills.clone(),
+            validators: Some(job.validators.clone()),
+            validator_config: job.validator_config.clone(),
+            repair_prompt_template: job.repair_prompt_template.clone(),
+        };
+        let compiled = match PresetCompiler::compile_for_target_with_packs(
             &account,
             preset,
             &tenant,
@@ -1428,6 +1505,7 @@ async fn cli_routes(
             &target,
             token_cap,
             app.cfg.timeouts.job_deadline_secs,
+            &pack_ctx,
         ) {
             Ok(c) => c,
             Err(err) => {

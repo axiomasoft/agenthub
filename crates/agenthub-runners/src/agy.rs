@@ -1,5 +1,5 @@
 //! agy 1.5.x print and stream-json result envelopes.
-use crate::types::*;
+use crate::{output_parse::extract_last_json_object, types::*};
 use agenthub_core::errors::TimeoutStage;
 use serde_json::Value;
 
@@ -23,11 +23,16 @@ pub fn parse(req: &CliInvokeRequest, value: &Value) -> WireResult<CliInvokeOutpu
     }
     let content = if req.compiled_preset.json_schema.is_some() || req.job_ctx.schema_path.is_some()
     {
-        value
-            .get("structured_output")
-            .filter(|v| !v.is_null())
-            .ok_or_else(|| fault("missing structured_output"))?
-            .to_string()
+        if let Some(structured) = value.get("structured_output").filter(|v| !v.is_null()) {
+            structured.to_string()
+        } else if let Some(recovered) = value["response"]
+            .as_str()
+            .and_then(extract_last_json_object)
+        {
+            recovered.to_owned()
+        } else {
+            return Err(fault("missing structured_output"));
+        }
     } else {
         value["response"]
             .as_str()

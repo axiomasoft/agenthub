@@ -108,6 +108,18 @@ impl Job {
                 "Job timed out",
                 None,
             ),
+            Some("validator_unavailable") => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "validator_unavailable",
+                "Validator unavailable",
+                None,
+            ),
+            Some("validator_execution_failed") => (
+                StatusCode::BAD_GATEWAY,
+                "validator_execution_failed",
+                "Validator execution failed",
+                None,
+            ),
             _ if self.status == "VALIDATION_FAILED" => (
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "validation_failed",
@@ -387,7 +399,29 @@ pub async fn cancel(
 }
 
 async fn terminal(app: &App, tenant: TenantId, id: JobId) -> Result<Value> {
-    if let Some(receipt) = agenthub_db::jobs::load_terminal_receipt(&app.db, tenant, id).await? {
+    if let Some(mut receipt) = agenthub_db::jobs::load_terminal_receipt(&app.db, tenant, id).await?
+    {
+        let dir = app.cfg.storage.uploads_dir.join(id.to_string());
+        if let Ok(bytes) = agenthub_sandbox::workspace::read_artifact(
+            &dir,
+            Path::new(execution::MANIFEST),
+            app.cfg.server.max_request_body_bytes.saturating_mul(4),
+        ) && let Ok(manifest) = serde_json::from_slice::<RequestManifest>(&bytes)
+            && !manifest.warnings.is_empty()
+            && let Some(obj) = receipt.as_object_mut()
+        {
+            let warnings = obj
+                .entry("warnings")
+                .or_insert_with(|| Value::Array(Vec::new()));
+            if let Some(arr) = warnings.as_array_mut() {
+                for w in manifest.warnings {
+                    let val = Value::String(w);
+                    if !arr.contains(&val) {
+                        arr.push(val);
+                    }
+                }
+            }
+        }
         return Ok(receipt);
     }
     find(app, tenant, id).await?;
@@ -443,6 +477,20 @@ struct DialogueRequest {
     max_cost_usd: Option<String>,
     previous_job_id: Option<JobId>,
     session_id: Option<String>,
+    #[serde(default)]
+    capability_packs: Option<Vec<String>>,
+    #[serde(default)]
+    extra_skills: Option<Vec<agenthub_core::models::ExtraSkill>>,
+    #[serde(default)]
+    validator_config: Option<Value>,
+    #[serde(default)]
+    repair_prompt_template: Option<String>,
+    /// LEGACY v1, ignored; remove in v1.2
+    #[serde(default)]
+    enable_smeta_validator: Option<bool>,
+    /// LEGACY v1, ignored; remove in v1.2
+    #[serde(default)]
+    methodology_config: Option<Value>,
 }
 
 fn request_schema() -> Result<&'static jsonschema::Validator> {
@@ -469,8 +517,21 @@ pub async fn submit(
     Json(raw): Json<Value>,
 ) -> Result<Response> {
     client.require(&["chat:write"])?;
+    let deprecated_preset = raw
+        .get("preset")
+        .and_then(Value::as_str)
+        .and_then(|s| documents::resolve_preset_alias(s).1);
     let (submission, mode) = enqueue_dialogue(&app, &client, &headers, raw, None).await?;
-    dialogue_response(app, client.0.tenant_id.into(), submission.id, mode).await
+    let mut response =
+        dialogue_response(app, client.0.tenant_id.into(), submission.id, mode).await?;
+    if let Some(old_preset) = deprecated_preset
+        && let Ok(val) = old_preset.parse()
+    {
+        response
+            .headers_mut()
+            .insert("X-AgentHub-Deprecated-Preset", val);
+    }
+    Ok(response)
 }
 
 pub(super) async fn dialogue_response(
@@ -522,6 +583,12 @@ pub(super) async fn enqueue_dialogue_inputs(
     }
     let req: DialogueRequest = serde_json::from_value(raw.clone())
         .map_err(|_| ApiError::invalid("Invalid target selector"))?;
+    if req.enable_smeta_validator.is_some() || req.methodology_config.is_some() {
+        tracing::warn!(
+            tenant_id = %client.0.tenant_id,
+            "deprecated v1 fields enable_smeta_validator/methodology_config ignored; remove in v1.2"
+        );
+    }
     if !req.attachments.is_empty() {
         client.require(&["files:read", "documents:analyze"])?;
     }
@@ -554,6 +621,10 @@ pub(super) async fn enqueue_dialogue_inputs(
         preset: req.preset.clone(),
         allow_paid_fallback: req.allow_paid_fallback,
         pass_through: req.pass_through,
+        capability_packs: req.capability_packs.clone(),
+        extra_skills: req.extra_skills.clone().unwrap_or_default(),
+        validator_config: req.validator_config.clone(),
+        repair_prompt_template: req.repair_prompt_template.clone(),
         ..Default::default()
     };
     let mut messages = Vec::new();
@@ -612,6 +683,18 @@ pub(super) async fn enqueue_dialogue_inputs(
         for file in manifest.uploaded_files {
             sources.push(dir.join(format!("{}.bin", file.file_id)));
             task.files.push(file);
+        }
+        if req.capability_packs.is_none() {
+            task.capability_packs = manifest.capability_packs;
+        }
+        if req.extra_skills.is_none() {
+            task.extra_skills = manifest.extra_skills;
+        }
+        if req.validator_config.is_none() {
+            task.validator_config = manifest.validator_config;
+        }
+        if req.repair_prompt_template.is_none() {
+            task.repair_prompt_template = manifest.repair_prompt_template;
         }
     }
     if let Some((dir, files)) = inline {
@@ -1376,6 +1459,71 @@ mod tests {
             "target": {"route_id": "openai", "model": "gpt-5.4"}
         }))?;
         assert!(!parsed_default.pass_through);
+        Ok(())
+    }
+
+    #[test]
+    fn v11_idempotency_hash_tracks_v11_fields_and_canonicalizes_validator_config() {
+        let base = json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "target": {"route_id": "openai", "model": "gpt-5.4"},
+            "capability_packs": ["document-analysis"],
+            "extra_skills": [{"name": "s1", "content_md": "# x", "sha256": "a".repeat(64)}],
+            "validator_config": {"b": 2, "a": 1},
+            "repair_prompt_template": "Fix {{diagnostics}}"
+        });
+        let reordered_cfg = json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "target": {"route_id": "openai", "model": "gpt-5.4"},
+            "capability_packs": ["document-analysis"],
+            "extra_skills": [{"name": "s1", "content_md": "# x", "sha256": "a".repeat(64)}],
+            "validator_config": {"a": 1, "b": 2},
+            "repair_prompt_template": "Fix {{diagnostics}}"
+        });
+        let diff_skill = json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "target": {"route_id": "openai", "model": "gpt-5.4"},
+            "capability_packs": ["document-analysis"],
+            "extra_skills": [{"name": "s1", "content_md": "# y", "sha256": "b".repeat(64)}],
+            "validator_config": {"a": 1, "b": 2},
+            "repair_prompt_template": "Fix {{diagnostics}}"
+        });
+        let h_base = execution::dialogue_body_hash(&base, None, &None);
+        let h_reordered = execution::dialogue_body_hash(&reordered_cfg, None, &None);
+        let h_diff = execution::dialogue_body_hash(&diff_skill, None, &None);
+        assert_eq!(h_base, h_reordered);
+        assert_ne!(h_base, h_diff);
+    }
+
+    #[test]
+    fn v1_backcompat_contract_accepts_legacy_preset_and_fields()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let validator = request_schema().map_err(|e| e.message)?;
+        let legacy_req = json!({
+            "messages": [{"role": "user", "content": "Extract"}],
+            "attachments": [{"file_id": "11111111-1111-4111-8111-111111111111", "role": "reference"}],
+            "target": {"route_id": "openai", "model": "gpt-5.4"},
+            "preset": "structured-document-auditor",
+            "pass_through": true,
+            "methodology_config": {"version": "v1"},
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "items",
+                    "schema": {"type": "object"}
+                }
+            }
+        });
+        assert!(validator.is_valid(&legacy_req));
+        let parsed: DialogueRequest = serde_json::from_value(legacy_req)?;
+        assert!(parsed.methodology_config.is_some());
+        assert_eq!(
+            documents::resolve_preset_alias("structured-document-auditor"),
+            (
+                "structured-document-extractor",
+                Some("structured-document-auditor")
+            )
+        );
         Ok(())
     }
 }

@@ -3,7 +3,7 @@ pub(crate) mod api_tier;
 use crate::journal::Next;
 use crate::{
     http_context::{HttpFallbackContextBuilder, allowed},
-    repair::{PhysicalCallRecord, SmetaRepairExecutor, cost},
+    repair::{PhysicalCallRecord, ValidationRepairExecutor, cost},
 };
 use agenthub_core::{
     config::{HttpFallbackConfig, HttpPricing},
@@ -292,7 +292,10 @@ impl HttpRoute {
     }
 }
 
-fn translate_strict_error(repair: &SmetaRepairExecutor, err: RunnerError) -> (RunnerError, bool) {
+fn translate_strict_error(
+    repair: &ValidationRepairExecutor,
+    err: RunnerError,
+) -> (RunnerError, bool) {
     if err.kind == ErrorKind::Guardrail {
         if err.message.starts_with("quota_exhausted") {
             let aborted = repair.abort.record(DomainError::QuotaExhausted {
@@ -315,7 +318,7 @@ fn translate_strict_error(repair: &SmetaRepairExecutor, err: RunnerError) -> (Ru
 /// layer needs the same route identity as the outer cooldown layer.
 struct HttpPhysicalProvider {
     route: Arc<HttpRoute>,
-    repair: Arc<SmetaRepairExecutor>,
+    repair: Arc<ValidationRepairExecutor>,
 }
 #[async_trait]
 impl LlmProvider for HttpPhysicalProvider {
@@ -355,7 +358,7 @@ pub struct HttpFallbackTier {
     has_successor: bool,
     route: Arc<HttpRoute>,
     context: Arc<HttpFallbackContextBuilder>,
-    repair: Arc<SmetaRepairExecutor>,
+    repair: Arc<ValidationRepairExecutor>,
 }
 #[async_trait]
 impl LlmProvider for HttpFallbackTier {
@@ -502,7 +505,7 @@ struct MeteredChatStream {
     pending: Option<futures::future::BoxFuture<'static, Result<(), RunnerError>>>,
     terminal: Option<Result<StreamChunk, RunnerError>>,
     stream: ChatStream,
-    repair: Arc<SmetaRepairExecutor>,
+    repair: Arc<ValidationRepairExecutor>,
     rec: Option<PhysicalCallRecord>,
     price: HttpPricing,
     prompt: u32,
@@ -610,11 +613,11 @@ impl Drop for MeteredChatStream {
 pub struct Orchestrator {
     operation: Arc<tokio::sync::Mutex<()>>,
     chain: FallbackProvider,
-    repair: Arc<SmetaRepairExecutor>,
+    repair: Arc<ValidationRepairExecutor>,
 }
 impl Orchestrator {
     pub fn new(
-        repair: Arc<SmetaRepairExecutor>,
+        repair: Arc<ValidationRepairExecutor>,
         cli: Option<crate::pool_tier::PoolTierProvider>,
         routes: &[Arc<HttpRoute>],
         context: Arc<HttpFallbackContextBuilder>,
@@ -623,7 +626,7 @@ impl Orchestrator {
     }
 
     pub async fn with_api_catalog(
-        repair: Arc<SmetaRepairExecutor>,
+        repair: Arc<ValidationRepairExecutor>,
         cli: Option<crate::pool_tier::PoolTierProvider>,
         routes: &[Arc<HttpRoute>],
         context: Arc<HttpFallbackContextBuilder>,
@@ -660,7 +663,7 @@ impl Orchestrator {
     }
 
     fn build(
-        repair: Arc<SmetaRepairExecutor>,
+        repair: Arc<ValidationRepairExecutor>,
         cli: Option<crate::pool_tier::PoolTierProvider>,
         routes: &[Arc<HttpRoute>],
         context: Arc<HttpFallbackContextBuilder>,

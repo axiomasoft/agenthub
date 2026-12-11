@@ -68,6 +68,8 @@ struct Server {
     upload_slots: DashMap<Uuid, Arc<Semaphore>>,
     streams: DashMap<Uuid, broadcast::Sender<execution::StreamUpdate>>,
     warm_workers: Arc<WarmWorkerRegistry>,
+    skill_resolver: Arc<agenthub_sandbox::SkillResolver>,
+    validator_sem: Arc<Semaphore>,
 }
 
 impl Server {
@@ -311,6 +313,12 @@ async fn start(
     .collect();
 
     let manifest_validator = manifest_validator()?;
+    let skill_resolver = Arc::new(agenthub_sandbox::SkillResolver::from_config(&cfg)?);
+    let validator_sem = Arc::new(Semaphore::new(
+        std::thread::available_parallelism()
+            .map(|n| (n.get() / 2).max(1))
+            .unwrap_or(1),
+    ));
     let app = App(Arc::new(Server {
         cfg,
         owner,
@@ -332,6 +340,8 @@ async fn start(
         upload_slots: DashMap::new(),
         streams: DashMap::new(),
         warm_workers,
+        skill_resolver,
+        validator_sem,
     }));
     let listener = TcpListener::bind(app.cfg.server.bind_addr).await?;
     Ok((app, listener, leader, lock))
@@ -370,6 +380,12 @@ pub(crate) fn app_for_config(cfg: AgentHubConfig, db: PgPool) -> ServerResult<Ap
         db.clone(),
         i32::try_from(cfg.leases.ttl_secs)?,
     ));
+    let skill_resolver = Arc::new(agenthub_sandbox::SkillResolver::from_config(&cfg)?);
+    let validator_sem = Arc::new(Semaphore::new(
+        std::thread::available_parallelism()
+            .map(|n| (n.get() / 2).max(1))
+            .unwrap_or(1),
+    ));
     Ok(App(Arc::new(Server {
         cfg: Arc::new(cfg),
         db,
@@ -398,6 +414,8 @@ pub(crate) fn app_for_config(cfg: AgentHubConfig, db: PgPool) -> ServerResult<Ap
         upload_slots: DashMap::new(),
         streams: DashMap::new(),
         warm_workers,
+        skill_resolver,
+        validator_sem,
     })))
 }
 

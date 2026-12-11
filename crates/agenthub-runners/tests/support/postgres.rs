@@ -51,9 +51,9 @@ fn owner(h: &Harness) -> ProfileOwner {
 
 async fn attach_database(
     h: &Harness,
-    base: Arc<SmetaRepairExecutor>,
+    base: Arc<ValidationRepairExecutor>,
     pool: &PgPool,
-) -> TestResult<Arc<SmetaRepairExecutor>> {
+) -> TestResult<Arc<ValidationRepairExecutor>> {
     let base = Arc::into_inner(base).ok_or("executor shared")?;
     jobs::create_job_idempotent(pool, &base.job, "digest", "node", "/manifest", 10).await?;
     let db = JobDatabase::new(

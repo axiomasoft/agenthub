@@ -421,11 +421,7 @@ pub struct JobContext {
     pub allow_retry_on_unknown_outcome: bool,
     #[serde(default)]
     pub traceparent: Option<String>,
-    /// LEGACY: remove in PR 1.3
-    pub enable_smeta_validator: bool,
     pub max_repair_turns: u8,
-    /// LEGACY: remove in PR 1.3
-    pub methodology_config: Option<MethodologyConfig>,
     #[serde(default)]
     pub effective_packs: Vec<String>,
     #[serde(default)]
@@ -480,14 +476,8 @@ pub struct AgentPreset {
     pub default_json_schema_path: Option<String>,
     #[serde(default)]
     pub default_json_schema: Option<serde_json::Value>,
-    /// LEGACY: remove in PR 1.3
-    #[serde(default)]
-    pub enable_smeta_validator: bool,
     #[serde(default)]
     pub max_repair_turns: u8,
-    /// LEGACY: remove in PR 1.3
-    #[serde(default)]
-    pub methodology_config: Option<MethodologyConfig>,
     #[serde(default)]
     pub capability_packs: Vec<String>,
     #[serde(default)]
@@ -500,18 +490,6 @@ pub struct AgentPreset {
 
 fn default_empty_json_object() -> serde_json::Value {
     serde_json::Value::Object(serde_json::Map::new())
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct MethodologyConfig {
-    pub version: String,
-    pub rounding_scale: u32,
-    #[serde(with = "rust_decimal::serde::str")]
-    pub line_tolerance: Decimal,
-    #[serde(with = "rust_decimal::serde::str")]
-    pub section_tolerance: Decimal,
-    #[serde(with = "rust_decimal::serde::str")]
-    pub vat_rate: Decimal,
 }
 
 #[cfg(test)]

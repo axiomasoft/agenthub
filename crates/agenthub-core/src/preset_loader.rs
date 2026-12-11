@@ -2,10 +2,7 @@
 
 use std::{collections::BTreeSet, fs, path::Path};
 
-use rust_decimal::Decimal;
-
 use crate::{
-    decimal::BoundedDecimal,
     errors::DomainError,
     ids::is_id,
     models::{AgentPreset, ValidatorSpec},
@@ -52,11 +49,6 @@ impl PresetLoader {
         if preset.max_repair_turns > 2 {
             return Err(DomainError::InvalidRequest(
                 "preset max_repair_turns must be <= 2".into(),
-            ));
-        }
-        if preset.enable_smeta_validator && preset.methodology_config.is_none() {
-            return Err(DomainError::InvalidRequest(
-                "preset methodology_config is required when validator is enabled".into(),
             ));
         }
         for skill in &preset.skills_enabled {
@@ -118,30 +110,6 @@ impl PresetLoader {
         if let Some(schema) = &preset.default_json_schema {
             validate_json_schema(schema)?;
         }
-        if let Some(methodology) = &preset.methodology_config {
-            if methodology.version.trim().is_empty() {
-                return Err(DomainError::InvalidRequest(
-                    "methodology version must not be empty".into(),
-                ));
-            }
-            if methodology.rounding_scale > 7 {
-                return Err(DomainError::InvalidRequest(
-                    "methodology rounding_scale must be <= 7".into(),
-                ));
-            }
-            for decimal in [
-                methodology.line_tolerance,
-                methodology.section_tolerance,
-                methodology.vat_rate,
-            ] {
-                BoundedDecimal::from_decimal(decimal)?;
-                if decimal < Decimal::ZERO {
-                    return Err(DomainError::InvalidRequest(
-                        "methodology decimal parameters must be non-negative".into(),
-                    ));
-                }
-            }
-        }
         Ok(())
     }
 
@@ -188,22 +156,18 @@ mod tests {
             std::env::temp_dir().join(format!("agenthub_preset_loader_{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir)?;
         let v1 = r#"
-slug = "doc-auditor"
+slug = "doc-extractor"
 version = 1
-title = "Auditor v1"
+title = "Extractor v1"
 reasoning_effort = "high"
 max_reasoning_effort = "xhigh"
 sandbox_policy = "doc_read"
 allowed_tools = ["view_file"]
-system_prompt = "Audit."
+system_prompt = "Extract."
 [preferred_models]
 codex = "gpt-6.1-sol"
-[methodology_config]
-version = "v1"
-rounding_scale = 2
-line_tolerance = "0.02"
-section_tolerance = "0.05"
-vat_rate = "0.22"
+capability_packs = ["document-analysis"]
+validators = [{ kind = "json_schema" }]
 "#;
         let v2 = v1.replace("version = 1", "version = 2");
         fs::write(dir.join("v2.toml"), &v2)?;
@@ -216,11 +180,6 @@ vat_rate = "0.22"
         fs::write(dir.join("dup.toml"), v1)?;
         assert!(PresetLoader::load_dir(&dir).is_err());
 
-        let bad_precision = v1.replace(
-            "line_tolerance = \"0.02\"",
-            "line_tolerance = \"0.12345678\"",
-        );
-        assert!(PresetLoader::parse_toml(&bad_precision).is_err());
         let bad_effort = v1
             .replace("reasoning_effort = \"high\"", "reasoning_effort = \"max\"")
             .replace(

@@ -8,7 +8,7 @@ use agenthub_core::{
 use agenthub_runners::{
     http_context::HttpFallbackContextBuilder,
     orchestrator::{HttpRoute, Orchestrator},
-    repair::SmetaRepairExecutor,
+    repair::ValidationRepairExecutor,
 };
 use agenthub_runners::{
     journal::JobDatabase,
@@ -144,13 +144,13 @@ impl LlmProvider for Transport {
         ))))
     }
 }
-fn executor(h: &Harness, models: &[&str], validated: bool) -> Arc<SmetaRepairExecutor> {
+fn executor(h: &Harness, models: &[&str], validated: bool) -> Arc<ValidationRepairExecutor> {
     let mut job = (*h.req.job_ctx).clone();
     if !validated {
-        job.enable_smeta_validator = false;
         job.schema_path = None;
+        job.validators.clear();
     }
-    Arc::new(SmetaRepairExecutor::new(
+    Arc::new(ValidationRepairExecutor::new(
         Arc::new(job),
         validated.then(|| Arc::new(StubResponseValidator) as Arc<_>),
         models
@@ -169,7 +169,10 @@ fn executor(h: &Harness, models: &[&str], validated: bool) -> Arc<SmetaRepairExe
             .collect(),
     ))
 }
-fn chain(exec: &Arc<SmetaRepairExecutor>, routes: &[Arc<HttpRoute>]) -> TestResult<Orchestrator> {
+fn chain(
+    exec: &Arc<ValidationRepairExecutor>,
+    routes: &[Arc<HttpRoute>],
+) -> TestResult<Orchestrator> {
     Ok(Orchestrator::new(
         exec.clone(),
         None,
@@ -399,7 +402,7 @@ async fn storage_and_lease_loss_never_dispatch_paid_http() -> TestResult {
         h.root.path().into(),
     ));
     let exec = Arc::new(
-        SmetaRepairExecutor::new(
+        ValidationRepairExecutor::new(
             base.job.clone(),
             base.validator.clone(),
             base.pricing.clone(),

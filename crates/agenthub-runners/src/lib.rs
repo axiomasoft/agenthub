@@ -8,6 +8,7 @@ mod gemini_http;
 pub mod grok;
 pub mod http_context;
 pub mod orchestrator;
+pub mod output_parse;
 pub mod pool_tier;
 pub mod prober;
 mod process;
@@ -105,9 +106,7 @@ pub(crate) mod test_fixtures {
             idempotency_key: None,
             allow_retry_on_unknown_outcome: false,
             traceparent: None,
-            enable_smeta_validator: false,
             max_repair_turns: 0,
-            methodology_config: None,
             effective_packs: vec![],
             extra_skills: vec![],
             validators: vec![],

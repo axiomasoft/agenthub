@@ -187,12 +187,11 @@ mod tests {
             ChatMessage::user("question"),
         ]);
         req.max_tokens = Some(500);
-        // Verbatim schema from Agelto resources/ai/schemas.
         let schema: Value = serde_json::from_str(include_str!(
-            "../tests/fixtures/agelto_attached_estimate_result.v1.schema.json"
+            "../tests/fixtures/generic_line_items.v1.schema.json"
         ))?;
         req.response_format = Some(ResponseFormat::JsonSchema {
-            name: "agelto_estimates_v1".into(),
+            name: "generic_line_items_v1".into(),
             schema: schema.clone(),
         });
         let config = request(&req, "gemini-4-fixture", Some(ReasoningEffort::Medium), &[])?;

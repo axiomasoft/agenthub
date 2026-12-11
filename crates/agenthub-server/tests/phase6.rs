@@ -306,9 +306,7 @@ fn context(tenant_id: TenantId) -> JobContext {
         idempotency_key: None,
         allow_retry_on_unknown_outcome: false,
         traceparent: None,
-        enable_smeta_validator: false,
         max_repair_turns: 0,
-        methodology_config: None,
         effective_packs: vec![],
         extra_skills: vec![],
         validators: vec![],
@@ -492,8 +490,8 @@ async fn wait_for_dispatch(h: &Harness, id: Uuid) -> TestResult {
 fn preset(prompt: &str, audit: bool) -> Value {
     json!({"title":"E2E preset","system_prompt":prompt,"preferred_models":{"agy":"gemini-4-hydrogen","codex":"gpt-6.1-sol"},
         "reasoning_effort":"high","max_reasoning_effort":"xhigh","sandbox_policy":"doc_read","allowed_tools":["view_file","grep_search"],
-        "enable_smeta_validator":audit,"max_repair_turns":u8::from(audit),
-        "methodology_config":{"version":"421pr-2024","rounding_scale":2,"line_tolerance":"0.02","section_tolerance":"0.05","vat_rate":"0.22"}})
+        "validators": if audit { json!([{"kind":"json_schema"}]) } else { json!([]) },
+        "max_repair_turns":u8::from(audit)})
 }
 const SECTION: &str = "/Construction[1]/Object[1]/LocalEstimate[1]/Section[1]";
 fn audit_output() -> Value {
@@ -1234,7 +1232,7 @@ async fn s16_two_dispatchers_can_only_commit_one_physical_claim() -> TestResult 
         journal::JobDatabase,
         orchestrator::Orchestrator,
         pool_tier::{CliRoute, PoolTierProvider},
-        repair::SmetaRepairExecutor,
+        repair::ValidationRepairExecutor,
     };
     use agenthub_sandbox::{AttemptDirs, CgroupManager, CliBundleMount};
     use embacle::types::{ChatMessage, ChatRequest};
@@ -1347,7 +1345,7 @@ async fn s16_two_dispatchers_can_only_commit_one_physical_claim() -> TestResult 
             h.config.storage.results_dir.clone(),
         ));
         let repair = Arc::new(
-            SmetaRepairExecutor::new(job.clone(), None, Default::default())
+            ValidationRepairExecutor::new(job.clone(), None, Default::default())
                 .with_database(database)?,
         );
         let cli = PoolTierProvider::new(

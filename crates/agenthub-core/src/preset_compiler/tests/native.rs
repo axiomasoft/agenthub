@@ -50,7 +50,7 @@ fn doc_read_artifacts_and_exact_argv_for_all_four_clis() -> TestResult {
                 assert_eq!(
                     agent,
                     format!(
-                        "---\nname: \"structured-document-auditor\"\ndescription: {}\ntools:\n  - view_file\n  - grep_search\nmainAgent: true\nsubagent: false\ncommandExecutionPolicy: none\nskills:\n  - skills/document-audit-rules\n---\n\n# System Prompt\n\n{system}\n",
+                        "---\nname: \"structured-document-extractor\"\ndescription: {}\ntools:\n  - view_file\n  - grep_search\nmainAgent: true\nsubagent: false\ncommandExecutionPolicy: none\nskills:\n  - skills/document-audit-rules\n---\n\n# System Prompt\n\n{system}\n",
                         serde_json::to_string(&preset.title)?,
                     )
                 );
@@ -61,7 +61,7 @@ fn doc_read_artifacts_and_exact_argv_for_all_four_clis() -> TestResult {
                         "-p",
                         BOOTSTRAP_PROMPT,
                         "--agent",
-                        "structured-document-auditor",
+                        "structured-document-extractor",
                         "--model",
                         model,
                         "--effort",

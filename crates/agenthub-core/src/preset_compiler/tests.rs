@@ -9,7 +9,7 @@ const PROVIDERS: [ProviderKind; 5] = [
     ProviderKind::Grok,
 ];
 const AUDITOR_PRESET: &str =
-    include_str!("../../../../config/seed_presets/structured-document-auditor.toml");
+    include_str!("../../../../config/seed_presets/structured-document-extractor.toml");
 const ARCHITECT_PRESET: &str = include_str!("../../../../config/seed_presets/code-architect.toml");
 const AUDIT_RESULT_SCHEMA: &str = r#"{
     "type": "object",

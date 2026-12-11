@@ -1,13 +1,16 @@
 //! Grok Build CLI headless JSON output envelope.
-use crate::types::*;
+use crate::{output_parse::extract_last_json_object, types::*};
 use serde_json::Value;
 
 pub fn parse(req: &CliInvokeRequest, v: &Value) -> WireResult<CliInvokeOutput> {
+    let expects_schema =
+        req.compiled_preset.json_schema.is_some() || req.job_ctx.schema_path.is_some();
     let recovered_from_error = if v["is_error"] == true && v["error"].is_null() {
         v["result"]
             .as_str()
             .or_else(|| v["text"].as_str())
             .and_then(extract_last_json_object)
+            .map(str::to_owned)
     } else {
         None
     };
@@ -31,8 +34,12 @@ pub fn parse(req: &CliInvokeRequest, v: &Value) -> WireResult<CliInvokeOutput> {
                     .as_str()
                     .or_else(|| v["result"].as_str())
                     .ok_or_else(|| fault("missing Grok text response"))?;
-                if serde_json::from_str::<Value>(raw).is_err() {
-                    extract_last_json_object(raw).unwrap_or_else(|| raw.into())
+                if (expects_schema || serde_json::from_str::<Value>(raw).is_err())
+                    && serde_json::from_str::<Value>(raw).is_err()
+                {
+                    extract_last_json_object(raw)
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| raw.into())
                 } else {
                     raw.into()
                 }
@@ -56,42 +63,4 @@ pub fn parse(req: &CliInvokeRequest, v: &Value) -> WireResult<CliInvokeOutput> {
             "reasoning_tokens",
         )?,
     ))
-}
-
-/// Extract the last valid JSON object from a stream of concatenated JSON values
-/// (e.g. multi-turn CLI output where intermediate and final JSON objects are separated by `\n\n`).
-pub(crate) fn extract_last_json_object(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let stream = serde_json::Deserializer::from_str(trimmed).into_iter::<Value>();
-    let mut last_obj: Option<Value> = None;
-    for item in stream {
-        match item {
-            Ok(v @ Value::Object(_)) => last_obj = Some(v),
-            Ok(_) => {}
-            Err(_) => break,
-        }
-    }
-    last_obj.map(|v| v.to_string())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn recovers_last_json_object_from_concatenated_multi_turn_output() {
-        let raw = "{\"items\":[]}\n\n{\"items\":[{\"ordinal\":1,\"rows\":[{\"name\":\"A\"}]}]}";
-        let extracted = extract_last_json_object(raw).expect("should extract last object");
-        let parsed: Value = serde_json::from_str(&extracted).expect("valid json");
-        assert_eq!(parsed["items"][0]["ordinal"], 1);
-    }
-
-    #[test]
-    fn extract_last_json_object_returns_none_for_plain_error_text() {
-        assert!(extract_last_json_object("rate limit exceeded").is_none());
-        assert!(extract_last_json_object("   ").is_none());
-    }
 }

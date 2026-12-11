@@ -115,6 +115,9 @@ impl ProcessIdentity {
             Err(e) => Err(e.into()),
         }
     }
+    pub fn kill_group(self) -> io::Result<()> {
+        self.signal(Signal::SIGKILL)
+    }
 }
 
 pub struct ManagedChild {

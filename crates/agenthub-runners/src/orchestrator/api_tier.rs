@@ -2,7 +2,7 @@ use crate::{
     api_http::{self, CallOutcome},
     http_context::HttpFallbackContextBuilder,
     journal::{JobDatabase, Next, db_error},
-    repair::{PhysicalCallRecord, SmetaRepairExecutor, cost, repair_prompt},
+    repair::{PhysicalCallRecord, ValidationRepairExecutor, cost, render_repair_prompt},
 };
 use agenthub_core::{
     AccountId,
@@ -108,7 +108,7 @@ pub(crate) fn evaluate_settlement(
 }
 
 pub(super) struct ApiTier {
-    pub repair: Arc<SmetaRepairExecutor>,
+    pub repair: Arc<ValidationRepairExecutor>,
     pub database: Arc<JobDatabase>,
     pub context: Arc<HttpFallbackContextBuilder>,
     pub selector: Option<TargetSelector>,
@@ -510,13 +510,18 @@ impl ApiTier {
             });
             return (Err(error), AttemptResult::ValidationFailed, Next::Terminal);
         }
-        let Some(Err(diagnostics)) = self
+        let diagnostics = match self
             .repair
             .validator
             .as_ref()
-            .map(|validator| validator.validate(&response.content))
-        else {
-            return (Ok(response), AttemptResult::Completed, Next::Terminal);
+            .map(|validator| validator.try_validate(&response.content))
+        {
+            None | Some(Ok(())) => return (Ok(response), AttemptResult::Completed, Next::Terminal),
+            Some(Err(DomainError::ValidationFailed { diagnostics })) => diagnostics,
+            Some(Err(err)) => {
+                let error = self.repair.abort.record(err);
+                return (Err(error), AttemptResult::ValidationFailed, Next::Terminal);
+            }
         };
         if turn == self.repair.job.max_repair_turns {
             let error = self
@@ -530,7 +535,11 @@ impl ApiTier {
             .push(ChatMessage::assistant(&response.content));
         request
             .messages
-            .push(ChatMessage::user(repair_prompt(&diagnostics)));
+            .push(ChatMessage::user(render_repair_prompt(
+                self.repair.job.repair_prompt_template.as_deref(),
+                turn + 1,
+                &diagnostics,
+            )));
         (
             Ok(response),
             AttemptResult::ValidationFailed,
@@ -710,9 +719,7 @@ mod tests {
             idempotency_key: None,
             allow_retry_on_unknown_outcome: false,
             traceparent: None,
-            enable_smeta_validator: false,
             max_repair_turns: 0,
-            methodology_config: None,
             effective_packs: vec![],
             extra_skills: vec![],
             validators: vec![],
@@ -798,7 +805,7 @@ mod tests {
                 PathBuf::from("/tmp/results"),
             ));
             let repair = Arc::new(
-                SmetaRepairExecutor::new(job.clone(), None, Default::default())
+                ValidationRepairExecutor::new(job.clone(), None, Default::default())
                     .with_database(db.clone())?,
             );
             let tier = ApiTier {
@@ -993,7 +1000,8 @@ mod tests {
             PathBuf::from("/tmp/results"),
         ));
         let repair = Arc::new(
-            SmetaRepairExecutor::new(job, None, Default::default()).with_database(db.clone())?,
+            ValidationRepairExecutor::new(job, None, Default::default())
+                .with_database(db.clone())?,
         );
         let tier = ApiTier {
             repair: repair.clone(),
@@ -1086,7 +1094,8 @@ mod tests {
             PathBuf::from("/tmp/results"),
         ));
         let repair = Arc::new(
-            SmetaRepairExecutor::new(job, None, Default::default()).with_database(db.clone())?,
+            ValidationRepairExecutor::new(job, None, Default::default())
+                .with_database(db.clone())?,
         );
         let tier = ApiTier {
             repair: repair.clone(),
