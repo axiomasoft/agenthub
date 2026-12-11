@@ -26,6 +26,7 @@ RUN cargo build --release --locked --bin agenthub-server
 FROM debian:bookworm-slim AS runtime
 # Опционально установите nodejs (ARG ENABLE_NODE_CLI=1), если в /opt/cli-bundles используются Node-based CLI (например gemini-cli).
 ARG ENABLE_NODE_CLI=0
+# TODO(PR 1.4): move to runtime-document-analysis
 RUN apt-get update && apt-get install -y --no-install-recommends \
       bubblewrap ca-certificates jq poppler-utils python3 tzdata \
     && if [ "$ENABLE_NODE_CLI" = "1" ]; then apt-get install -y --no-install-recommends nodejs; fi \

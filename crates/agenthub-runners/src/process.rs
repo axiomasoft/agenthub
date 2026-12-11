@@ -146,7 +146,10 @@ fn prepare_isolated_credentials_dir(
     Ok(dest)
 }
 
-fn copy_dir_recursive_no_locks(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
+fn copy_dir_recursive_no_locks(
+    src: &std::path::Path,
+    dst: &std::path::Path,
+) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     std::fs::create_dir_all(dst)?;
     std::fs::set_permissions(dst, std::fs::Permissions::from_mode(0o700))?;
@@ -157,7 +160,11 @@ fn copy_dir_recursive_no_locks(src: &std::path::Path, dst: &std::path::Path) -> 
         let entry = entry?;
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
-        if name_str.ends_with(".lock") || name_str.ends_with("-journal") || name_str.ends_with("-wal") || name_str.ends_with("-shm") {
+        if name_str.ends_with(".lock")
+            || name_str.ends_with("-journal")
+            || name_str.ends_with("-wal")
+            || name_str.ends_with("-shm")
+        {
             continue;
         }
         let src_path = entry.path();

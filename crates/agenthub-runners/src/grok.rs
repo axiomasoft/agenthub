@@ -83,10 +83,10 @@ mod tests {
 
     #[test]
     fn recovers_last_json_object_from_concatenated_multi_turn_output() {
-        let raw = "{\"estimates\":[]}\n\n{\"estimates\":[{\"ordinal\":1,\"rows\":[{\"name\":\"A\"}]}]}";
+        let raw = "{\"items\":[]}\n\n{\"items\":[{\"ordinal\":1,\"rows\":[{\"name\":\"A\"}]}]}";
         let extracted = extract_last_json_object(raw).expect("should extract last object");
         let parsed: Value = serde_json::from_str(&extracted).expect("valid json");
-        assert_eq!(parsed["estimates"][0]["ordinal"], 1);
+        assert_eq!(parsed["items"][0]["ordinal"], 1);
     }
 
     #[test]

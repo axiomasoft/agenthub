@@ -432,6 +432,17 @@ fn add_network_and_cli_common(
                 "unsupported credential environment variable",
             ));
         }
+        if k == "XDG_CONFIG_HOME"
+            && !Path::new(v).strip_prefix("/home/runner").is_ok_and(|p| {
+                !p.as_os_str().is_empty()
+                    && p.components()
+                        .all(|c| matches!(c, std::path::Component::Normal(_)))
+            })
+        {
+            return Err(crate::invalid(
+                "XDG_CONFIG_HOME must be inside /home/runner/",
+            ));
+        }
         push_setenv(argv, k, v);
     }
 
@@ -541,4 +552,61 @@ pub fn resolve_cli_mounts(cli_bin: &Path) -> std::io::Result<CliBundleMount> {
             .map_err(std::io::Error::other)?
             .into(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use tempfile::tempdir;
+
+    fn test_login_profile(extra_env: Vec<(String, String)>) -> (tempfile::TempDir, BwrapProfile) {
+        let tmp = tempdir().expect("tempdir");
+        let eph = tmp.path().join("home");
+        let creds = tmp.path().join("creds");
+        let bundle = tmp.path().join("bundle");
+        fs::create_dir_all(&eph).expect("mkdir home");
+        fs::create_dir_all(&creds).expect("mkdir creds");
+        fs::create_dir_all(&bundle).expect("mkdir bundle");
+        fs::write(bundle.join("cli"), b"#!/bin/sh\n").expect("write cli");
+        let profile = BwrapProfile::Login {
+            ephemeral_home: eph,
+            credentials: CredentialsMount {
+                host_dir: creds,
+                container_target: "/home/runner/.gemini".into(),
+                extra_env,
+            },
+            cli_bundle: CliBundleMount {
+                host_bundle_dir: bundle,
+                entrypoint_rel: "cli".into(),
+            },
+            args: vec![],
+            uid: 1000,
+        };
+        (tmp, profile)
+    }
+
+    #[test]
+    fn xdg_config_home_must_start_with_home_runner() {
+        let (_tmp, ok_profile) = test_login_profile(vec![(
+            "XDG_CONFIG_HOME".into(),
+            "/home/runner/.gemini/xdg-config".into(),
+        )]);
+        let argv = build_bwrap_args(&ok_profile).expect("valid XDG_CONFIG_HOME accepted");
+        assert!(argv.windows(3).any(|w| w[0] == "--setenv"
+            && w[1] == "XDG_CONFIG_HOME"
+            && w[2] == "/home/runner/.gemini/xdg-config"));
+
+        for bad in [
+            "/etc/xdg",
+            "/home/runner",
+            "/home/runner/../etc",
+            "relative/dir",
+        ] {
+            let (_tmp, bad_profile) =
+                test_login_profile(vec![("XDG_CONFIG_HOME".into(), bad.into())]);
+            let err = build_bwrap_args(&bad_profile).expect_err("invalid XDG_CONFIG_HOME rejected");
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        }
+    }
 }

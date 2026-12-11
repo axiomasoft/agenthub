@@ -287,52 +287,44 @@ pub async fn run_worker(spec_path: &Path, out: &Path) -> Result<Manifest> {
         };
         match format {
             DetectedFormat::Xlsx | DetectedFormat::Xlsb | DetectedFormat::Xls => {
-                match normalize_verified_workbook(&bytes, format, &spec.limits) {
-                    Ok(result) => {
-                        artifacts.json(
-                            ArtifactKind::WorkbookSummary,
-                            "workbook_summary.json",
-                            &result.workbook_summary,
-                            None,
-                        )?;
-                        artifacts.json(
-                            ArtifactKind::FormulaAudit,
-                            "formula_audit.json",
-                            &result.formula_audit,
-                            None,
-                        )?;
-                        artifacts.json(
-                            ArtifactKind::SourceIndex,
-                            "source_index.json",
-                            &result.source_index,
-                            None,
-                        )?;
-                        for (i, section) in result.sections.iter().enumerate() {
-                            artifacts.json(
-                                ArtifactKind::EstimateSection,
-                                &format!("section_{:02}.json", i + 1),
-                                section,
-                                Some(section.rows.len()),
-                            )?;
-                        }
-                    }
-                    Err(IngestError::Invalid(_)) => {}
-                    Err(other) => return Err(other),
-                }
-            }
-            DetectedFormat::XmlGge => match normalize_gge(&bytes, &spec.limits) {
-                Ok(result) => {
-                    artifacts.json(ArtifactKind::GgeTree, "gge_tree.json", &result.tree, None)?;
+                let result = normalize_verified_workbook(&bytes, format, &spec.limits)?;
+                artifacts.json(
+                    ArtifactKind::WorkbookSummary,
+                    "workbook_summary.json",
+                    &result.workbook_summary,
+                    None,
+                )?;
+                artifacts.json(
+                    ArtifactKind::FormulaAudit,
+                    "formula_audit.json",
+                    &result.formula_audit,
+                    None,
+                )?;
+                artifacts.json(
+                    ArtifactKind::SourceIndex,
+                    "source_index.json",
+                    &result.source_index,
+                    None,
+                )?;
+                for (i, section) in result.sections.iter().enumerate() {
                     artifacts.json(
-                        ArtifactKind::SourceIndex,
-                        "source_index.json",
-                        &result.source_index,
-                        None,
+                        ArtifactKind::EstimateSection,
+                        &format!("section_{:02}.json", i + 1),
+                        section,
+                        Some(section.rows.len()),
                     )?;
                 }
-                Err(IngestError::Invalid(_)) => {}
-                Err(other) => return Err(other),
-            },
+            }
+            DetectedFormat::XmlGge => {
+                let result = normalize_gge(&bytes, &spec.limits)?;
+                artifacts.json(ArtifactKind::GgeTree, "gge_tree.json", &result.tree, None)?;
+                artifacts.json(
+                    ArtifactKind::SourceIndex,
+                    "source_index.json",
+                    &result.source_index,
+                    None,
+                )?;
+            }
             DetectedFormat::Pdf if file_pass_through => {}
             DetectedFormat::Pdf => {
                 let pages = split_pdf(

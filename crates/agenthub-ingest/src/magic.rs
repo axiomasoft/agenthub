@@ -450,10 +450,6 @@ pub fn verify_zip_bounds(bytes: &[u8], limits: &IngestLimits) -> Result<Detected
     let mut seen = HashSet::new();
     let mut xlsx = false;
     let mut xlsb = false;
-    let mut gsfx = false;
-    let mut docx = false;
-    let mut odf_content = false;
-    let mut odf_mimetype = false;
     for index in 0..archive.len() {
         let entry = archive.by_index(index)?;
         let name = entry.name();
@@ -465,21 +461,12 @@ pub fn verify_zip_bounds(bytes: &[u8], limits: &IngestLimits) -> Result<Detected
         {
             return Err(IngestError::invalid("unsafe or duplicate ZIP entry"));
         }
-        let lower = name.to_ascii_lowercase();
-        xlsx |= lower == "xl/workbook.xml" && !entry.is_dir();
-        xlsb |= lower == "xl/workbook.bin" && !entry.is_dir();
-        gsfx |= lower == "data.xml" && !entry.is_dir();
-        docx |= lower == "word/document.xml" && !entry.is_dir();
-        odf_content |= lower == "content.xml" && !entry.is_dir();
-        odf_mimetype |= lower == "mimetype" && !entry.is_dir();
+        xlsx |= name == "xl/workbook.xml" && !entry.is_dir();
+        xlsb |= name == "xl/workbook.bin" && !entry.is_dir();
     }
-    let odf = odf_content && odf_mimetype;
-    let format = match (xlsx, xlsb, gsfx, docx, odf) {
-        (true, false, _, false, false) => DetectedFormat::Xlsx,
-        (false, true, _, false, false) => DetectedFormat::Xlsb,
-        (false, false, true, false, false) => DetectedFormat::Txt,
-        (false, false, false, true, false) => DetectedFormat::Txt,
-        (false, false, false, false, true) => DetectedFormat::Txt,
+    let format = match (xlsx, xlsb) {
+        (true, false) => DetectedFormat::Xlsx,
+        (false, true) => DetectedFormat::Xlsb,
         _ => return Err(IngestError::invalid("unknown or ambiguous workbook ZIP")),
     };
     let max_ratio = if format == DetectedFormat::Xlsx {
@@ -492,12 +479,9 @@ pub fn verify_zip_bounds(bytes: &[u8], limits: &IngestLimits) -> Result<Detected
     for index in 0..archive.len() {
         let mut entry = archive.by_index(index)?;
         let name = entry.name().to_owned();
-        let skip_embedded_attachment = (format == DetectedFormat::Xlsx
-            && is_xl_embeddings_entry(&name, entry.is_dir()))
-            || (gsfx && !entry.is_dir() && name.to_ascii_lowercase().starts_with("attachments/"));
-        if skip_embedded_attachment {
-            // Count skipped xl/embeddings/ and GSFX Attachments/ entries' declared uncompressed
-            // sizes against the total archive byte budget without extracting them.
+        if format == DetectedFormat::Xlsx && is_xl_embeddings_entry(&name, entry.is_dir()) {
+            // Count skipped xl/embeddings/ entries' declared uncompressed sizes
+            // against the total archive byte budget without extracting them.
             let next_total = total.checked_add(entry.size()).ok_or(IngestError::Limit(
                 "ZIP entry size, total size or compression ratio",
             ))?;
@@ -542,58 +526,4 @@ pub fn verify_zip_bounds(bytes: &[u8], limits: &IngestLimits) -> Result<Detected
         ))?;
     }
     Ok(format)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::io::Write;
-    use zip::write::SimpleFileOptions;
-
-    fn make_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
-        let mut buf = Cursor::new(Vec::new());
-        {
-            let mut writer = zip::ZipWriter::new(&mut buf);
-            let opts = SimpleFileOptions::default();
-            for (name, data) in entries {
-                writer.start_file(*name, opts).expect("start_file");
-                writer.write_all(data).expect("write_all");
-            }
-            writer.finish().expect("finish");
-        }
-        buf.into_inner()
-    }
-
-    #[test]
-    fn verify_zip_bounds_accepts_ooxml_docx() {
-        let docx = make_zip(&[
-            ("[Content_Types].xml", b"<Types/>"),
-            ("word/document.xml", b"<w:document/>"),
-        ]);
-        let fmt = verify_zip_bounds(&docx, &IngestLimits::default()).expect("docx accepted");
-        assert_eq!(fmt, DetectedFormat::Txt);
-    }
-
-    #[test]
-    fn verify_zip_bounds_accepts_gsfx_with_nested_xlsx_attachments() {
-        let nested_xlsx = make_zip(&[("xl/workbook.xml", b"<workbook/>")]);
-        let gsfx = make_zip(&[
-            ("Properties.txt", b"GrandSmeta"),
-            ("Data.xml", b"<Document/>"),
-            ("Attachments/ABC123/price.xlsx", &nested_xlsx),
-        ]);
-        let fmt = verify_zip_bounds(&gsfx, &IngestLimits::default()).expect("gsfx accepted");
-        assert_eq!(fmt, DetectedFormat::Txt);
-    }
-
-    #[test]
-    fn verify_zip_bounds_accepts_opendocument_ods() {
-        let ods = make_zip(&[
-            ("mimetype", b"application/vnd.oasis.opendocument.spreadsheet"),
-            ("content.xml", b"<office:document-content/>"),
-            ("META-INF/manifest.xml", b"<manifest:manifest/>"),
-        ]);
-        let fmt = verify_zip_bounds(&ods, &IngestLimits::default()).expect("ods accepted");
-        assert_eq!(fmt, DetectedFormat::Txt);
-    }
 }
