@@ -534,35 +534,32 @@ fn grok_wire_parser_handles_text_structured_and_errors() -> TestResult {
 
 async fn run_smeta_contract(
     h: &Harness,
-    reported: &str,
-    grand_total: &str,
+    _reported: &str,
+    _grand_total: &str,
 ) -> TestResult<Vec<agenthub_runners::repair::PhysicalCallRecord>> {
-    use agenthub_ingest::{EstimateSourceIndex, MethodologyConfig, SmetaValidator};
+    use agenthub_core::validation::{ResponseValidator, ValidationDiagnostic};
     use agenthub_runners::repair::SmetaRepairExecutor;
     use embacle::types::{ChatMessage, ChatRequest};
-    use rust_decimal::Decimal;
     use std::sync::Arc;
 
-    let source: EstimateSourceIndex = serde_json::from_value(json!({
-        "expected_sections": {
-            "ЛСР!A10": {"section_id":"1", "limited_charges_total":"0.00", "document_reported_section_total":reported}
-        },
-        "expected_lines": {
-            "ЛСР!H15": {"section_id":"1", "position_no":"1", "qty":"10", "unit_price":"1200.00",
-                "combined_coeff":"1", "price_index":"1", "document_reported_total":reported}
-        },
-        "expected_document_grand_total": grand_total
-    }))?;
-    let validator = Arc::new(SmetaValidator::new(
-        source,
-        MethodologyConfig {
-            version: "421pr-2024".into(),
-            rounding_scale: 2,
-            line_tolerance: Decimal::new(1, 2),
-            section_tolerance: Decimal::new(1, 2),
-            vat_rate: Decimal::new(22, 2),
-        },
-    )?);
+    struct FixedDiagnostics;
+    impl ResponseValidator for FixedDiagnostics {
+        fn validate(&self, raw_json: &str) -> Result<(), Vec<ValidationDiagnostic>> {
+            if raw_json.contains("99999.00") {
+                return Err(vec![ValidationDiagnostic {
+                    rule: "line_recalculation_error".into(),
+                    json_pointer: "/sections/0/lines/0/recalculated_total".into(),
+                    source_ref: Some("ЛСР!H15".into()),
+                    expected: Some("12000.00".into()),
+                    actual: Some("99999.00".into()),
+                    message: "line total mismatch".into(),
+                }]);
+            }
+            Ok(())
+        }
+    }
+
+    let validator = Arc::new(FixedDiagnostics);
     let repair = SmetaRepairExecutor::new(
         h.req.job_ctx.clone(),
         Some(validator.clone()),

@@ -3,12 +3,13 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
-    io::{self, BufReader, BufWriter, Write},
+    io::{self, BufReader, Write},
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 
-use agenthub_core::config::{DoclingOcrConfig, SandboxConfig};
+use agenthub_core::config::{SandboxConfig, ZipContainerProfile};
 use agenthub_sandbox::{
     BwrapProfile, CgroupLimits, CgroupManager, CgroupMode, ManagedChild, PublishedSnapshot,
     SnapshotPublisher, SpawnOptions, StdinMode, UploadRegistry, workspace::read_artifact,
@@ -20,13 +21,11 @@ use tokio::{io::AsyncReadExt, sync::oneshot, task::spawn_blocking};
 use uuid::Uuid;
 
 use crate::{
-    DetectedFormat, EstimateSourceIndex, IngestError, IngestLimits, MethodologyConfig, Result,
-    SmetaValidator,
-    gge_xml::normalize_gge,
+    DetectedFormat, Detection, IngestError, IngestLimits, Result,
     limits::bound,
     magic::detect_format,
-    pdf_sidecar::{PdfSidecar, split_pdf},
-    xlsx_normalizer::normalize_verified_workbook,
+    registry::{NormalizeCtx, NormalizerRegistry, PostIngestHook, expected_pass_through},
+    zip_profiles::ZipProfileSet,
 };
 
 const MAX_MANIFEST_BYTES: u64 = 4 << 20;
@@ -40,6 +39,10 @@ pub struct IngestSpec {
     pub limits: IngestLimits,
     #[serde(default)]
     pub pass_through: bool,
+    #[serde(default)]
+    pub zip_profiles: Vec<ZipContainerProfile>,
+    #[serde(default)]
+    pub enabled_packs: Vec<String>,
     pub files: Vec<IngestFile>,
 }
 
@@ -48,6 +51,8 @@ pub struct IngestSpec {
 pub struct IngestFile {
     pub file_id: Uuid,
     pub original_filename: String,
+    #[serde(default)]
+    pub container_profile_id: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -65,6 +70,8 @@ pub struct ManifestFile {
     pub file_id: Uuid,
     pub original_filename: String,
     pub detected_format: DetectedFormat,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container_profile_id: Option<String>,
     pub raw_path: String,
     pub size_bytes: u64,
     pub sha256: String,
@@ -87,11 +94,13 @@ pub struct Artifact {
 pub enum ArtifactKind {
     WorkbookSummary,
     FormulaAudit,
-    SourceIndex,
-    EstimateSection,
-    GgeTree,
-    PdfTablesHtml,
+    SheetTable,
+    XmlTree,
     PdfPageRef,
+    PdfTablesHtml,
+    TextExtract,
+    ReferenceBundle,
+    Custom,
 }
 
 pub fn validate_manifest(bytes: &[u8]) -> Result<Manifest> {
@@ -110,7 +119,7 @@ pub fn validate_manifest(bytes: &[u8]) -> Result<Manifest> {
     Ok(serde_json::from_value(value)?)
 }
 
-fn relative(path: &str) -> Result<&Path> {
+pub fn relative(path: &str) -> Result<&Path> {
     let path = path
         .strip_prefix("/workspace/")
         .ok_or_else(|| IngestError::invalid("artifact outside workspace"))?;
@@ -120,11 +129,11 @@ fn relative(path: &str) -> Result<&Path> {
     Ok(Path::new(path))
 }
 
-fn digest(bytes: &[u8]) -> String {
+pub fn digest(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
-fn file_digest(path: &Path) -> Result<String> {
+pub fn file_digest(path: &Path) -> Result<String> {
     let mut hash = Sha256::new();
     io::copy(&mut BufReader::new(File::open(path)?), &mut hash)?;
     Ok(hex::encode(hash.finalize()))
@@ -176,45 +185,50 @@ fn pass_through_extension(filename: &str) -> Option<String> {
         .filter(|ext| matches!(ext.as_str(), "pdf" | "md" | "markdown" | "json" | "txt"))
 }
 
-fn file_uses_pass_through(spec: &IngestSpec, filename: &str) -> bool {
-    spec.pass_through && pass_through_extension(filename).is_some()
-}
-
 fn detect_pass_through_format(
     filename: &str,
     bytes: &[u8],
     limits: &IngestLimits,
-) -> Result<(DetectedFormat, bool)> {
+    profiles: &ZipProfileSet,
+) -> Result<Detection> {
     bound(bytes.len() as u64, limits.max_part_bytes, "max_part_bytes")?;
-    match pass_through_extension(filename).as_deref() {
+    let format = match pass_through_extension(filename).as_deref() {
         Some("pdf") => {
             if !bytes.starts_with(b"%PDF-") {
                 return Err(IngestError::invalid("invalid PDF magic header"));
             }
-            Ok((DetectedFormat::Pdf, true))
+            DetectedFormat::Pdf
         }
         Some("md" | "markdown") => {
             reject_binary_signature(bytes)?;
             validate_utf8_text(bytes)?;
-            Ok((DetectedFormat::Md, true))
+            DetectedFormat::Md
         }
         Some("json") => {
             reject_binary_signature(bytes)?;
             validate_utf8_text(bytes)?;
             let stripped = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
             serde_json::from_slice::<serde::de::IgnoredAny>(stripped)?;
-            Ok((DetectedFormat::Json, true))
+            DetectedFormat::Json
         }
         Some("txt") => {
             reject_binary_signature(bytes)?;
             validate_utf8_text(bytes)?;
-            Ok((DetectedFormat::Txt, true))
+            DetectedFormat::Txt
         }
-        _ => Ok((detect_format(bytes, limits)?, false)),
-    }
+        _ => return detect_format(bytes, limits, profiles),
+    };
+    Ok(Detection {
+        format,
+        container_profile_id: None,
+    })
 }
 
-pub async fn run_worker(spec_path: &Path, out: &Path) -> Result<Manifest> {
+pub async fn run_worker(
+    spec_path: &Path,
+    out: &Path,
+    registry: &NormalizerRegistry,
+) -> Result<Manifest> {
     let input = spec_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -229,10 +243,18 @@ pub async fn run_worker(spec_path: &Path, out: &Path) -> Result<Manifest> {
         spec.limits.max_files.min(spec.limits.max_parts),
         "upload file count",
     )?;
+    let profiles = ZipProfileSet::with_host(&spec.zip_profiles, &spec.limits)?;
     let mut seen = BTreeSet::new();
     for file in &spec.files {
         if !seen.insert(file.file_id) {
             return Err(IngestError::invalid("duplicate upload file ID"));
+        }
+        if let Some(profile_id) = &file.container_profile_id
+            && !profiles.contains_host_profile(profile_id)
+        {
+            return Err(IngestError::profile_unavailable(format!(
+                "container profile '{profile_id}' is not configured"
+            )));
         }
         let name = &file.original_filename;
         if name.contains(['/', '\\', ':', '\0']) || matches!(name.as_str(), "" | "." | "..") {
@@ -255,7 +277,7 @@ pub async fn run_worker(spec_path: &Path, out: &Path) -> Result<Manifest> {
     };
     let mut total = 0_u64;
     let per_document = spec.files.len() > 1;
-    for file in spec.files {
+    for file in &spec.files {
         let id = file.file_id;
         let max = spec
             .limits
@@ -263,85 +285,47 @@ pub async fn run_worker(spec_path: &Path, out: &Path) -> Result<Manifest> {
             .min(spec.limits.max_total_upload_bytes.saturating_sub(total));
         let bytes = read_artifact(input, Path::new(&format!("{id}.bin")), max)?;
         total += bytes.len() as u64;
-        let (format, file_pass_through) = if spec.pass_through {
-            detect_pass_through_format(&file.original_filename, &bytes, &spec.limits)?
+        let detection = if spec.pass_through {
+            detect_pass_through_format(&file.original_filename, &bytes, &spec.limits, &profiles)?
         } else {
-            (detect_format(&bytes, &spec.limits)?, false)
+            detect_format(&bytes, &spec.limits, &profiles)?
         };
-        let raw_path = format!("raw/{id}.{}", format.extension());
-        File::create_new(out.join(&raw_path))?.write_all(&bytes)?;
-        manifest.files.push(ManifestFile {
+        if let Some(expected_profile) = &file.container_profile_id
+            && detection.container_profile_id.as_deref() != Some(expected_profile.as_str())
+        {
+            return Err(IngestError::profile_unavailable(format!(
+                "container profile mismatch for '{expected_profile}'"
+            )));
+        }
+        let file_pass_through = expected_pass_through(&spec, &detection, registry);
+        let raw_rel = format!("raw/{id}.{}", detection.format.extension());
+        let raw_abs = out.join(&raw_rel);
+        File::create_new(&raw_abs)?.write_all(&bytes)?;
+        let manifest_file = ManifestFile {
             file_id: id,
-            original_filename: file.original_filename,
-            detected_format: format,
-            raw_path: format!("/workspace/{raw_path}"),
+            original_filename: file.original_filename.clone(),
+            detected_format: detection.format,
+            container_profile_id: detection.container_profile_id,
+            raw_path: format!("/workspace/{raw_rel}"),
             size_bytes: bytes.len() as u64,
             sha256: digest(&bytes),
             pass_through: file_pass_through,
-        });
-        let mut artifacts = Artifacts {
-            root: out,
-            id,
-            paths: &mut manifest.normalized_artifacts,
-            normalized: document_dir("normalized", id, per_document),
         };
-        match format {
-            DetectedFormat::Xlsx | DetectedFormat::Xlsb | DetectedFormat::Xls => {
-                let result = normalize_verified_workbook(&bytes, format, &spec.limits)?;
-                artifacts.json(
-                    ArtifactKind::WorkbookSummary,
-                    "workbook_summary.json",
-                    &result.workbook_summary,
-                    None,
-                )?;
-                artifacts.json(
-                    ArtifactKind::FormulaAudit,
-                    "formula_audit.json",
-                    &result.formula_audit,
-                    None,
-                )?;
-                artifacts.json(
-                    ArtifactKind::SourceIndex,
-                    "source_index.json",
-                    &result.source_index,
-                    None,
-                )?;
-                for (i, section) in result.sections.iter().enumerate() {
-                    artifacts.json(
-                        ArtifactKind::EstimateSection,
-                        &format!("section_{:02}.json", i + 1),
-                        section,
-                        Some(section.rows.len()),
-                    )?;
-                }
+        if !file_pass_through && let Some(normalizer) = registry.get(detection.format) {
+            let ctx = NormalizeCtx {
+                file: &manifest_file,
+                raw_path: &raw_abs,
+                out_dir: out,
+                per_document,
+                limits: &spec.limits,
+            };
+            for artifact in normalizer.normalize(&ctx)? {
+                manifest
+                    .normalized_artifacts
+                    .push(artifact.into_manifest_artifact(id));
             }
-            DetectedFormat::XmlGge => {
-                let result = normalize_gge(&bytes, &spec.limits)?;
-                artifacts.json(ArtifactKind::GgeTree, "gge_tree.json", &result.tree, None)?;
-                artifacts.json(
-                    ArtifactKind::SourceIndex,
-                    "source_index.json",
-                    &result.source_index,
-                    None,
-                )?;
-            }
-            DetectedFormat::Pdf if file_pass_through => {}
-            DetectedFormat::Pdf => {
-                let pages = split_pdf(
-                    &out.join(&raw_path),
-                    &out.join(document_dir("raw/pdf_pages", id, per_document)),
-                    &spec.limits,
-                )
-                .await?;
-                for path in pages {
-                    artifacts.add(ArtifactKind::PdfPageRef, &path, None)?;
-                }
-            }
-            DetectedFormat::Csv
-            | DetectedFormat::Txt
-            | DetectedFormat::Md
-            | DetectedFormat::Json => {}
         }
+        manifest.files.push(manifest_file);
     }
     let bytes = serde_json::to_vec(&manifest)?;
     validate_manifest(&bytes)?;
@@ -349,7 +333,7 @@ pub async fn run_worker(spec_path: &Path, out: &Path) -> Result<Manifest> {
     Ok(manifest)
 }
 
-fn document_dir(base: &str, id: Uuid, per_document: bool) -> String {
+pub fn document_dir(base: &str, id: Uuid, per_document: bool) -> String {
     if per_document {
         format!("{base}/{id}")
     } else {
@@ -357,22 +341,17 @@ fn document_dir(base: &str, id: Uuid, per_document: bool) -> String {
     }
 }
 
-// Check document identity and artifact ownership before the supervisor uses
-// worker output for OCR. SnapshotPublisher verifies the bytes during copying.
-fn verify_worker_manifest(
+pub fn verify_worker_manifest(
     manifest: &Manifest,
     spec: &IngestSpec,
     registry: &UploadRegistry,
+    normalizers: &NormalizerRegistry,
 ) -> Result<()> {
-    let names: BTreeMap<_, _> = spec
-        .files
-        .iter()
-        .map(|file| (file.file_id, &file.original_filename))
-        .collect();
+    let spec_files: BTreeMap<_, _> = spec.files.iter().map(|file| (file.file_id, file)).collect();
     if manifest.job_id != spec.job_id
         || manifest.created_at != spec.created_at
         || manifest.files.len() != registry.len()
-        || names.len() != registry.len()
+        || spec_files.len() != registry.len()
     {
         return Err(IngestError::invalid(
             "worker manifest does not match ingest spec",
@@ -384,10 +363,19 @@ fn verify_worker_manifest(
         let record = registry
             .get(&id)
             .ok_or_else(|| IngestError::invalid("unknown upload"))?;
-        let expected_pass_through = file_uses_pass_through(spec, &file.original_filename);
+        let spec_file = spec_files
+            .get(&id)
+            .ok_or_else(|| IngestError::invalid("unknown ingest file"))?;
+        let detection = Detection {
+            format: file.detected_format,
+            container_profile_id: file.container_profile_id.clone(),
+        };
+        let expected_pt = expected_pass_through(spec, &detection, normalizers);
         if formats.insert(id, file.detected_format).is_some()
-            || names.get(&id).copied() != Some(&file.original_filename)
-            || file.pass_through != expected_pass_through
+            || spec_file.original_filename != file.original_filename
+            || (spec_file.container_profile_id.is_some()
+                && spec_file.container_profile_id != file.container_profile_id)
+            || file.pass_through != expected_pt
             || file.raw_path != format!("/workspace/raw/{id}.{}", file.detected_format.extension())
             || file.sha256 != record.sha256
             || file.size_bytes != record.size_bytes
@@ -403,15 +391,21 @@ fn verify_worker_manifest(
         let format = formats
             .get(&id)
             .ok_or_else(|| IngestError::invalid("unknown artifact source"))?;
+        if normalizers.get(*format).is_none() {
+            return Err(IngestError::invalid("unexpected worker artifact kind"));
+        }
         let (base, extension) = match (format, artifact.kind) {
             (DetectedFormat::Pdf, ArtifactKind::PdfPageRef) => ("raw/pdf_pages", "pdf"),
-            (DetectedFormat::XmlGge, ArtifactKind::GgeTree | ArtifactKind::SourceIndex)
+            (DetectedFormat::Xml, ArtifactKind::XmlTree)
             | (
                 DetectedFormat::Xls | DetectedFormat::Xlsb | DetectedFormat::Xlsx,
                 ArtifactKind::WorkbookSummary
-                | ArtifactKind::EstimateSection
                 | ArtifactKind::FormulaAudit
-                | ArtifactKind::SourceIndex,
+                | ArtifactKind::SheetTable,
+            )
+            | (
+                _,
+                ArtifactKind::TextExtract | ArtifactKind::ReferenceBundle | ArtifactKind::Custom,
             ) => ("normalized", "json"),
             _ => return Err(IngestError::invalid("unexpected worker artifact kind")),
         };
@@ -427,50 +421,12 @@ fn verify_worker_manifest(
     Ok(())
 }
 
-struct Artifacts<'a> {
-    root: &'a Path,
-    id: Uuid,
-    paths: &'a mut Vec<Artifact>,
-    normalized: String,
-}
-
-impl Artifacts<'_> {
-    fn json(
-        &mut self,
-        kind: ArtifactKind,
-        name: &str,
-        data: &impl Serialize,
-        row_count: Option<usize>,
-    ) -> Result<()> {
-        let directory = self.root.join(&self.normalized);
-        fs::create_dir_all(&directory)?;
-        let path = directory.join(name);
-        let mut writer = BufWriter::new(File::create_new(&path)?);
-        serde_json::to_writer(&mut writer, data)?;
-        writer.flush()?;
-        self.add(kind, &path, row_count)
-    }
-
-    fn add(&mut self, kind: ArtifactKind, path: &Path, row_count: Option<usize>) -> Result<()> {
-        let relative = path
-            .strip_prefix(self.root)
-            .map_err(|_| IngestError::invalid("artifact outside staging"))?;
-        self.paths.push(Artifact {
-            kind,
-            source_file_id: self.id,
-            path: format!("/workspace/{}", relative.display()),
-            sha256: file_digest(path)?,
-            row_count,
-        });
-        Ok(())
-    }
-}
-
 pub struct IngestSupervisor<'a> {
     pub sandbox: &'a SandboxConfig,
     pub server_bin: &'a Path,
     pub worker_timeout: Duration,
-    pub ocr: &'a DoclingOcrConfig,
+    pub normalizers: &'a NormalizerRegistry,
+    pub hooks: &'a [Arc<dyn PostIngestHook>],
 }
 
 pub struct IngestJob<'a> {
@@ -483,8 +439,6 @@ pub struct IngestJob<'a> {
 }
 
 impl IngestSupervisor<'_> {
-    /// The upload directory contains server-generated UUID .bin files and the
-    /// server-generated ingest_spec.json. Staging is private to this job.
     pub async fn run(
         &self,
         upload: &Path,
@@ -542,7 +496,7 @@ impl IngestSupervisor<'_> {
         }
         self.run_isolated(upload, staging, cancel).await?;
         let root = staging.to_owned();
-        let manifest = spawn_blocking(move || {
+        let mut manifest = spawn_blocking(move || {
             validate_manifest(&read_artifact(
                 &root,
                 Path::new("manifest.json"),
@@ -550,19 +504,43 @@ impl IngestSupervisor<'_> {
             )?)
         })
         .await??;
-        verify_worker_manifest(&manifest, &spec, registry)?;
-        if self.ocr.enabled
-            && manifest.files.iter().any(|file| {
-                file.detected_format == DetectedFormat::Pdf
-                    && !file_uses_pass_through(&spec, &file.original_filename)
-            })
-        {
-            tokio::select! {
-                biased;
-                () = cancel.cancelled() => return Err(io::Error::from(io::ErrorKind::Interrupted).into()),
-                result = self.add_ocr(staging, manifest, &spec, registry, &spec.limits) => result?,
+        verify_worker_manifest(&manifest, &spec, registry, self.normalizers)?;
+
+        if !self.hooks.is_empty() {
+            let mut modified = false;
+            for hook in self.hooks {
+                if cancel.is_cancelled() {
+                    return Err(io::Error::from(io::ErrorKind::Interrupted).into());
+                }
+                let before = manifest.normalized_artifacts.len();
+                match hook.run(&mut manifest, staging, cancel).await {
+                    Ok(()) => {
+                        if manifest.normalized_artifacts.len() != before {
+                            modified = true;
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(hook = hook.id(), error = %err, "post-ingest hook failed; continuing");
+                    }
+                }
+            }
+            if modified {
+                let root = staging.to_owned();
+                let updated = manifest;
+                spawn_blocking(move || -> Result<()> {
+                    let bytes = serde_json::to_vec(&updated)?;
+                    validate_manifest(&bytes)?;
+                    let mut output = tempfile::NamedTempFile::new_in(&root)?;
+                    output.write_all(&bytes)?;
+                    output
+                        .persist(root.join("manifest.json"))
+                        .map_err(|error| error.error)?;
+                    Ok(())
+                })
+                .await??;
             }
         }
+
         let (staging, snapshots) = (staging.to_owned(), snapshots.to_owned());
         let (registry, presets) = (registry.clone(), presets.clone());
         Ok(spawn_blocking(move || {
@@ -593,8 +571,6 @@ impl IngestSupervisor<'_> {
             .map(str::to_owned)
             .into(),
         };
-        // Dropping the caller closes the channel. The task that owns the
-        // process and its cgroup stays alive until cleanup completes.
         let (caller, cancelled) = oneshot::channel();
         let mut process = tokio::spawn(run_worker_process(sandbox, profile, timeout, cancelled));
         tokio::select! {
@@ -604,81 +580,6 @@ impl IngestSupervisor<'_> {
                 process.await?
             }
         }
-    }
-
-    async fn add_ocr(
-        &self,
-        staging: &Path,
-        mut manifest: Manifest,
-        spec: &IngestSpec,
-        registry: &UploadRegistry,
-        limits: &IngestLimits,
-    ) -> Result<()> {
-        if !fs::symlink_metadata(staging.join("normalized"))?.is_dir() {
-            return Err(IngestError::invalid("unsafe OCR output directory"));
-        }
-        let ocr = PdfSidecar::new(self.ocr, limits.clone())?;
-        for file in manifest.files.iter().filter(|f| {
-            f.detected_format == DetectedFormat::Pdf
-                && !file_uses_pass_through(spec, &f.original_filename)
-        }) {
-            let id = file.file_id;
-            let record = registry
-                .get(&id)
-                .ok_or_else(|| IngestError::invalid("unknown PDF upload"))?;
-            let record = record.clone();
-            let root = staging.to_owned();
-            let path = relative(&file.raw_path)?.to_owned();
-            let max_bytes = limits.max_part_bytes;
-            let pdf = spawn_blocking(move || -> Result<Vec<u8>> {
-                let pdf = read_artifact(&root, &path, max_bytes)?;
-                if record.size_bytes != pdf.len() as u64 || record.sha256 != digest(&pdf) {
-                    return Err(IngestError::invalid("PDF upload digest mismatch"));
-                }
-                Ok(pdf)
-            })
-            .await??;
-            let pages = manifest
-                .normalized_artifacts
-                .iter()
-                .filter(|artifact| {
-                    artifact.kind == ArtifactKind::PdfPageRef && artifact.source_file_id == id
-                })
-                .count();
-            let html = ocr.extract_tables(pdf, pages as u64).await?;
-            let name = if manifest.files.len() == 1 {
-                "pdf_tables.html".into()
-            } else {
-                format!("{id}-pdf_tables.html")
-            };
-            let root = staging.to_owned();
-            let path = format!("normalized/{name}");
-            let artifact = spawn_blocking(move || -> Result<Artifact> {
-                let bytes = html.as_bytes();
-                File::create_new(root.join(&path))?.write_all(bytes)?;
-                Ok(Artifact {
-                    kind: ArtifactKind::PdfTablesHtml,
-                    source_file_id: id,
-                    path: format!("/workspace/{path}"),
-                    sha256: digest(bytes),
-                    row_count: None,
-                })
-            })
-            .await??;
-            manifest.normalized_artifacts.push(artifact);
-        }
-        let root = staging.to_owned();
-        spawn_blocking(move || -> Result<()> {
-            let bytes = serde_json::to_vec(&manifest)?;
-            validate_manifest(&bytes)?;
-            let mut output = tempfile::NamedTempFile::new_in(&root)?;
-            output.write_all(&bytes)?;
-            output
-                .persist(root.join("manifest.json"))
-                .map_err(|error| error.error)?;
-            Ok(())
-        })
-        .await?
     }
 }
 
@@ -784,37 +685,29 @@ async fn drain_log(input: impl tokio::io::AsyncRead + Unpin) -> io::Result<()> {
     Ok(())
 }
 
-/// Build the validator from the selected document in the immutable snapshot.
-pub fn validator_from_snapshot(
-    snapshot: &PublishedSnapshot,
-    file_id: Uuid,
-    methodology: MethodologyConfig,
-    max_index_bytes: u64,
-) -> Result<SmetaValidator> {
-    let manifest = validate_manifest(&read_artifact(
-        &snapshot.dir,
-        Path::new("manifest.json"),
-        MAX_MANIFEST_BYTES,
-    )?)?;
-    let mut indexes = manifest.normalized_artifacts.iter().filter(|artifact| {
-        artifact.kind == ArtifactKind::SourceIndex && artifact.source_file_id == file_id
-    });
-    let artifact = indexes
-        .next()
-        .filter(|_| indexes.next().is_none())
-        .ok_or_else(|| IngestError::invalid("expected one source index for the document"))?;
-    let bytes = read_artifact(&snapshot.dir, relative(&artifact.path)?, max_index_bytes)?;
-    if digest(&bytes) != artifact.sha256 {
-        return Err(IngestError::invalid("source index digest mismatch"));
-    }
-    let source: EstimateSourceIndex = serde_json::from_slice(&bytes)?;
-    SmetaValidator::new(source, methodology)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::registry::{NormalizedArtifact, Normalizer};
     use agenthub_sandbox::UploadRecord;
+
+    struct StubXmlNormalizer;
+    impl Normalizer for StubXmlNormalizer {
+        fn id(&self) -> &'static str {
+            "stub_xml"
+        }
+        fn formats(&self) -> &'static [DetectedFormat] {
+            &[DetectedFormat::Xml]
+        }
+        fn normalize(&self, ctx: &NormalizeCtx<'_>) -> Result<Vec<NormalizedArtifact>> {
+            Ok(vec![ctx.write_json(
+                ArtifactKind::XmlTree,
+                "xml_tree.json",
+                &serde_json::json!({"ok": true}),
+                None,
+            )?])
+        }
+    }
 
     #[tokio::test]
     async fn supervisor_checks_worker_artifact_ownership_before_ocr_or_publication() -> Result<()> {
@@ -825,16 +718,19 @@ mod tests {
             created_at: Utc::now(),
             limits: IngestLimits::default(),
             pass_through: false,
+            zip_profiles: vec![],
+            enabled_packs: vec![],
             files: Vec::new(),
         };
         let mut registry = UploadRegistry::new();
         let bytes = b"<Object/>";
-        for name in ["one.gge", "two.gge"] {
+        for name in ["one.xml", "two.xml"] {
             let id = Uuid::new_v4();
             fs::write(input.path().join(format!("{id}.bin")), bytes)?;
             spec.files.push(IngestFile {
                 file_id: id,
                 original_filename: name.into(),
+                container_profile_id: None,
             });
             registry.insert(
                 id,
@@ -846,13 +742,16 @@ mod tests {
         }
         let spec_path = input.path().join(SPEC_NAME);
         fs::write(&spec_path, serde_json::to_vec(&spec)?)?;
-        let mut manifest = run_worker(&spec_path, staging.path()).await?;
-        verify_worker_manifest(&manifest, &spec, &registry)?;
+        let mut normalizers = NormalizerRegistry::default();
+        normalizers.register(Arc::new(StubXmlNormalizer))?;
+
+        let mut manifest = run_worker(&spec_path, staging.path(), &normalizers).await?;
+        verify_worker_manifest(&manifest, &spec, &registry, &normalizers)?;
         manifest.normalized_artifacts[0].source_file_id = spec.files[1].file_id;
-        assert!(verify_worker_manifest(&manifest, &spec, &registry).is_err());
+        assert!(verify_worker_manifest(&manifest, &spec, &registry, &normalizers).is_err());
         manifest.normalized_artifacts[0].source_file_id = spec.files[0].file_id;
         manifest.normalized_artifacts[0].kind = ArtifactKind::PdfTablesHtml;
-        assert!(verify_worker_manifest(&manifest, &spec, &registry).is_err());
+        assert!(verify_worker_manifest(&manifest, &spec, &registry, &normalizers).is_err());
         Ok(())
     }
 }

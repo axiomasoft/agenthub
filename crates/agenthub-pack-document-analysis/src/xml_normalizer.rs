@@ -1,7 +1,10 @@
-//! Bounded XML parsing and GGE source coordinates.
+//! Bounded XML parsing with XXE/DTD/depth/node limits and Windows-1251 normalization.
 
-use std::{borrow::Cow, collections::BTreeMap, io::BufRead};
+use std::{borrow::Cow, collections::BTreeMap, fs, io::BufRead};
 
+use agenthub_ingest::{
+    DetectedFormat, NormalizeCtx, NormalizedArtifact, Normalizer, worker::ArtifactKind,
+};
 use encoding_rs::WINDOWS_1251;
 use quick_xml::{
     Reader,
@@ -10,10 +13,30 @@ use quick_xml::{
 use rust_decimal::Decimal;
 use serde::Serialize;
 
-use crate::{
-    EstimateSourceIndex, IngestError, IngestLimits, Result, SourceLineExpectation,
-    SourceSectionExpectation, limits::bound,
-};
+use crate::{IngestError, IngestLimits, Result, limits::bound};
+
+pub struct XmlNormalizer;
+
+impl Normalizer for XmlNormalizer {
+    fn id(&self) -> &'static str {
+        "xml"
+    }
+
+    fn formats(&self) -> &'static [DetectedFormat] {
+        &[DetectedFormat::Xml]
+    }
+
+    fn normalize(&self, ctx: &NormalizeCtx<'_>) -> Result<Vec<NormalizedArtifact>> {
+        let bytes = fs::read(ctx.raw_path)?;
+        let doc = normalize_xml(&bytes, ctx.limits)?;
+        Ok(vec![ctx.write_json(
+            ArtifactKind::XmlTree,
+            "xml_tree.json",
+            &doc.tree,
+            None,
+        )?])
+    }
+}
 
 pub(crate) fn attributes(element: &BytesStart<'_>) -> Result<BTreeMap<String, String>> {
     element
@@ -22,7 +45,9 @@ pub(crate) fn attributes(element: &BytesStart<'_>) -> Result<BTreeMap<String, St
             let attr = attr.map_err(|_| IngestError::invalid("invalid XML attribute"))?;
             Ok((
                 xml_name(attr.key.as_ref())?,
-                attr.unescape_value()?.into_owned(),
+                attr.unescape_value()
+                    .map_err(|e| IngestError::invalid(e.to_string()))?
+                    .into_owned(),
             ))
         })
         .collect()
@@ -48,7 +73,9 @@ pub(crate) fn scan_xml(
     let mut text_bytes = 0_u64;
     loop {
         buffer.clear();
-        let event = reader.read_event_into(&mut buffer)?;
+        let event = reader
+            .read_event_into(&mut buffer)
+            .map_err(|e| IngestError::invalid(format!("invalid XML document: {e}")))?;
         match &event {
             Event::DocType(_) => {
                 return Err(IngestError::invalid(
@@ -76,7 +103,9 @@ pub(crate) fn scan_xml(
                         "max_xml_attrs_per_node",
                     )?;
                     let attr = attr.map_err(|_| IngestError::invalid("invalid XML attribute"))?;
-                    let value = attr.unescape_value()?;
+                    let value = attr
+                        .unescape_value()
+                        .map_err(|e| IngestError::invalid(e.to_string()))?;
                     reject_external_reference(attr.key.as_ref(), &value)?;
                     text_bytes = text_bytes.saturating_add(value.len() as u64);
                 }
@@ -90,7 +119,9 @@ pub(crate) fn scan_xml(
                     .ok_or_else(|| IngestError::invalid("unexpected XML closing tag"))?;
             }
             Event::Text(text) => {
-                let text = text.unescape()?;
+                let text = text
+                    .unescape()
+                    .map_err(|e| IngestError::invalid(e.to_string()))?;
                 if depth == 0 && !text.trim().is_empty() {
                     return Err(IngestError::invalid("text outside XML root element"));
                 }
@@ -116,18 +147,17 @@ pub(crate) fn scan_xml(
 }
 
 #[derive(Debug, Serialize)]
-pub struct GgeNode {
+pub struct XmlNode {
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub xml_path: Option<String>,
     pub attributes: BTreeMap<String, String>,
     pub text: String,
-    pub children: Vec<GgeNode>,
+    pub children: Vec<XmlNode>,
 }
 
-pub struct GgeDocument {
-    pub tree: GgeNode,
-    pub source_index: EstimateSourceIndex,
+pub struct XmlDocument {
+    pub tree: XmlNode,
 }
 
 fn reject_external_reference(key: &[u8], value: &str) -> Result<()> {
@@ -145,18 +175,14 @@ fn reject_external_reference(key: &[u8], value: &str) -> Result<()> {
     Ok(())
 }
 
-fn node(start: &BytesStart<'_>) -> Result<GgeNode> {
-    Ok(GgeNode {
+fn node(start: &BytesStart<'_>) -> Result<XmlNode> {
+    Ok(XmlNode {
         name: xml_name(start.name().as_ref())?,
         xml_path: None,
         attributes: attributes(start)?,
         text: String::new(),
         children: Vec::new(),
     })
-}
-
-fn local_name(name: &str) -> &str {
-    name.rsplit(':').next().unwrap_or(name)
 }
 
 fn is_valid_xml_char(ch: char) -> bool {
@@ -364,7 +390,7 @@ fn find_xml_encoding_span(stripped: &[u8]) -> Option<(usize, usize)> {
     None
 }
 
-fn decode_gge_xml(bytes: &[u8]) -> Result<Cow<'_, [u8]>> {
+fn decode_xml_bytes(bytes: &[u8]) -> Result<Cow<'_, [u8]>> {
     let stripped = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
     if let Some((start, end)) = find_xml_encoding_span(stripped) {
         let enc = std::str::from_utf8(&stripped[start..end])
@@ -411,10 +437,21 @@ fn decode_gge_xml(bytes: &[u8]) -> Result<Cow<'_, [u8]>> {
     Ok(Cow::Owned(decoded.into_owned().into_bytes()))
 }
 
-pub fn normalize_gge(bytes: &[u8], limits: &IngestLimits) -> Result<GgeDocument> {
+fn assign_paths(node: &mut XmlNode, xml_path: &str) {
+    node.xml_path = Some(xml_path.to_owned());
+    let mut sibling_counts = BTreeMap::new();
+    for child in &mut node.children {
+        let n = sibling_counts.entry(child.name.clone()).or_insert(0_u64);
+        *n += 1;
+        let path = format!("{xml_path}/{}[{n}]", child.name);
+        assign_paths(child, &path);
+    }
+}
+
+pub fn normalize_xml(bytes: &[u8], limits: &IngestLimits) -> Result<XmlDocument> {
     bound(bytes.len() as u64, limits.max_part_bytes, "max_part_bytes")?;
-    let decoded = decode_gge_xml(bytes)?;
-    let mut stack = Vec::<GgeNode>::new();
+    let decoded = decode_xml_bytes(bytes)?;
+    let mut stack = Vec::<XmlNode>::new();
     let mut root = None;
     scan_xml(decoded.as_ref(), limits, |event| {
         let completed = match event {
@@ -426,7 +463,11 @@ pub fn normalize_gge(bytes: &[u8], limits: &IngestLimits) -> Result<GgeDocument>
             Event::End(_) => stack.pop(),
             Event::Text(text) => {
                 if let Some(node) = stack.last_mut() {
-                    node.text.push_str(&text.unescape()?);
+                    node.text.push_str(
+                        &text
+                            .unescape()
+                            .map_err(|e| IngestError::invalid(e.to_string()))?,
+                    );
                 }
                 None
             }
@@ -450,35 +491,14 @@ pub fn normalize_gge(bytes: &[u8], limits: &IngestLimits) -> Result<GgeDocument>
         }
         Ok(())
     })?;
-    let mut tree = root.ok_or_else(|| IngestError::invalid("missing GGE root"))?;
-    let mut source_index = EstimateSourceIndex::default();
+    let mut tree = root.ok_or_else(|| IngestError::invalid("missing XML root element"))?;
     let root_path = format!("/{}[1]", tree.name);
-    index_node(&mut tree, &root_path, None, &mut source_index)?;
-    Ok(GgeDocument { tree, source_index })
-}
-
-fn field<'a>(node: &'a GgeNode, aliases: &[&str]) -> Option<&'a str> {
-    aliases
-        .iter()
-        .find_map(|alias| {
-            node.attributes
-                .iter()
-                .find(|(name, _)| local_name(name).eq_ignore_ascii_case(alias))
-                .map(|(_, value)| value.as_str())
-                .or_else(|| {
-                    node.children
-                        .iter()
-                        .find(|child| local_name(&child.name).eq_ignore_ascii_case(alias))
-                        .map(|child| child.text.trim())
-                })
-        })
-        .filter(|value| !value.is_empty())
+    assign_paths(&mut tree, &root_path);
+    Ok(XmlDocument { tree })
 }
 
 pub(crate) fn decimal(value: &str) -> Result<Decimal> {
     let parsed = if value.contains(['e', 'E']) {
-        // from_scientific permits scale adjustment, so verify by expanding and
-        // using the exact parser used for plain decimals.
         let (mantissa, exponent) = value
             .split_once(['e', 'E'])
             .ok_or_else(|| IngestError::invalid("invalid decimal exponent"))?;
@@ -516,98 +536,4 @@ pub(crate) fn decimal(value: &str) -> Result<Decimal> {
         Decimal::from_str_exact(value)
     };
     parsed.map_err(|_| IngestError::invalid("invalid decimal or unsupported precision"))
-}
-
-fn index_node(
-    node: &mut GgeNode,
-    xml_path: &str,
-    parent_section: Option<&str>,
-    index: &mut EstimateSourceIndex,
-) -> Result<()> {
-    let tag = local_name(&node.name).to_ascii_lowercase();
-    let is_line =
-        matches!(tag.as_str(), "line" | "position") || tag == "item" && parent_section.is_some();
-    let number = |names: &[&str]| {
-        field(node, names)
-            .map(|value| {
-                decimal(value.trim()).map_err(|_| {
-                    IngestError::invalid(format!(
-                        "invalid estimate number for {} at {xml_path}",
-                        names.join("/")
-                    ))
-                })
-            })
-            .transpose()
-    };
-    let mut section = parent_section.map(str::to_owned);
-    if tag == "section" {
-        let id = field(node, &["section_id", "SectionId", "Number", "Id"]).ok_or_else(|| {
-            IngestError::invalid(format!("missing GGE section identifier at {xml_path}"))
-        })?;
-        let total = number(&["document_reported_section_total", "SectionTotal", "Total"])?
-            .ok_or_else(|| {
-                IngestError::invalid(format!("missing GGE section total at {xml_path}"))
-            })?;
-        index.expected_sections.insert(
-            xml_path.to_owned(),
-            SourceSectionExpectation {
-                section_id: id.to_owned(),
-                limited_charges_total: number(&["limited_charges_total", "LimitedChargesTotal"])?
-                    .unwrap_or(Decimal::ZERO),
-                document_reported_section_total: total,
-            },
-        );
-        section = Some(id.to_owned());
-    }
-    if is_line {
-        let required = |names: &[&str]| {
-            number(names)?.ok_or_else(|| {
-                IngestError::invalid(format!("missing {} at {xml_path}", names.join("/")))
-            })
-        };
-        let section_id = section.as_deref().ok_or_else(|| {
-            IngestError::invalid(format!("GGE position outside section at {xml_path}"))
-        })?;
-        let position =
-            field(node, &["position_no", "PositionNo", "Number", "Id"]).ok_or_else(|| {
-                IngestError::invalid(format!("missing GGE position number at {xml_path}"))
-            })?;
-        index.expected_lines.insert(
-            xml_path.to_owned(),
-            SourceLineExpectation {
-                section_id: section_id.to_owned(),
-                position_no: position.to_owned(),
-                qty: required(&["qty", "Quantity"])?,
-                unit_price: required(&["unit_price", "UnitPrice"])?,
-                combined_coeff: number(&["combined_coeff", "CombinedCoeff", "Coefficient"])?
-                    .unwrap_or(Decimal::ONE),
-                price_index: number(&["price_index", "PriceIndex", "Index"])?
-                    .unwrap_or(Decimal::ONE),
-                document_reported_total: required(&[
-                    "document_reported_total",
-                    "LineTotal",
-                    "Total",
-                ])?,
-            },
-        );
-    }
-    if matches!(
-        tag.as_str(),
-        "construction" | "object" | "localestimate" | "estimate"
-    ) && let Some(total) = number(&["document_reported_grand_total", "GrandTotal"])?
-        && index.expected_document_grand_total.replace(total).is_some()
-    {
-        return Err(IngestError::invalid("multiple GGE document totals"));
-    }
-    if tag == "section" || is_line {
-        node.xml_path = Some(xml_path.to_owned());
-    }
-    let mut sibling_counts = BTreeMap::new();
-    for child in &mut node.children {
-        let n = sibling_counts.entry(child.name.clone()).or_insert(0_u64);
-        *n += 1;
-        let path = format!("{xml_path}/{}[{n}]", child.name);
-        index_node(child, &path, section.as_deref(), index)?;
-    }
-    Ok(())
 }

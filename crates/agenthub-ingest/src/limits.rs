@@ -8,7 +8,7 @@ use crate::{IngestError, Result};
 pub const DEFAULT_UPLOAD_TIMEOUT_SECS: u64 = 120;
 pub const DEFAULT_OCR_TIMEOUT_SECS: u64 = 120;
 
-pub(crate) fn bound(value: u64, limit: u64, name: &'static str) -> Result<()> {
+pub fn bound(value: u64, limit: u64, name: &'static str) -> Result<()> {
     if value > limit {
         return Err(IngestError::Limit(name));
     }

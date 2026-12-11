@@ -8,6 +8,10 @@ license.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = ["pack-document-analysis"]
+pack-document-analysis = ["dep:agenthub-pack-document-analysis"]
+
 [dependencies]
 agenthub-core.workspace = true
 agenthub-db.workspace = true
@@ -15,6 +19,7 @@ agenthub-sandbox.workspace = true
 agenthub-runners.workspace = true
 agenthub-auth.workspace = true
 agenthub-ingest.workspace = true
+agenthub-pack-document-analysis = { workspace = true, optional = true }
 embacle.workspace = true
 axum.workspace = true
 tower.workspace = true

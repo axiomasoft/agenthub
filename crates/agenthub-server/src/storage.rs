@@ -67,6 +67,8 @@ pub struct InputFile {
     pub server_rel_path: String,
     pub size_bytes: u64,
     pub sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container_profile_id: Option<String>,
 }
 
 pub fn file_digests(files: &[InputFile]) -> Vec<(String, u64, String)> {
@@ -103,6 +105,7 @@ pub async fn receive(field: &mut Field<'_>, dir: &Path, limit: u64) -> Result<In
         server_rel_path,
         size_bytes,
         sha256: hex::encode(digest.finalize()),
+        container_profile_id: None,
     })
 }
 

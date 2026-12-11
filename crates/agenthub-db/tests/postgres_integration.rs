@@ -1182,6 +1182,7 @@ async fn immutable_presets_client_and_file_retention() -> TestResult {
         purpose: "user_data".into(),
         original_filename: "data.csv".into(),
         detected_format: "csv".into(),
+        container_profile_id: None,
         storage_path: "/upload/data".into(),
         size_bytes: 12,
         sha256: "ab".repeat(32),

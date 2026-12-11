@@ -11,11 +11,11 @@ use uuid::Uuid;
 fn ingest_worker_keeps_document_contents_out_of_stderr() -> Result<(), Box<dyn std::error::Error>> {
     let canary = "PrivateDocumentText";
     for (document, code) in [
+        (format!("PK\x03\x04{canary}"), "ingest_invalid_input"),
         (
-            format!(r#"<Object><Section Number="1" Total="{canary}"/></Object>"#),
+            format!("<Object><{canary}></Object>"),
             "ingest_invalid_input",
         ),
-        (format!("<Object><{canary}></Object>"), "ingest_invalid_xml"),
     ] {
         let tmp = tempfile::tempdir()?;
         let file_id = Uuid::new_v4();
@@ -30,9 +30,12 @@ fn ingest_worker_keeps_document_contents_out_of_stderr() -> Result<(), Box<dyn s
                 created_at: Utc::now(),
                 limits: IngestLimits::default(),
                 pass_through: false,
+                zip_profiles: vec![],
+                enabled_packs: vec!["document-analysis".into()],
                 files: vec![IngestFile {
                     file_id,
-                    original_filename: "estimate.xml".into(),
+                    original_filename: "document.xml".into(),
+                    container_profile_id: None,
                 }],
             })?,
         )?;

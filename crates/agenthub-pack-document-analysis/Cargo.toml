@@ -1,0 +1,31 @@
+[package]
+name = "agenthub-pack-document-analysis"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+agenthub-core.workspace = true
+agenthub-ingest.workspace = true
+calamine.workspace = true
+quick-xml.workspace = true
+zip.workspace = true
+reqwest.workspace = true
+rust_decimal.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true
+uuid.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+encoding_rs = "0.8"
+tempfile = "3"
+
+[dev-dependencies]
+chrono.workspace = true

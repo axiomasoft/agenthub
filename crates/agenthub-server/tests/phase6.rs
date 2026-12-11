@@ -14,7 +14,9 @@ use std::{
     time::Duration,
 };
 
-use agenthub_core::{AttemptId, JobId, TenantId, models::*, validation::ResponseValidator};
+#[cfg(feature = "pack-document-analysis")]
+use agenthub_core::validation::{CompiledJsonSchemaValidator, ResponseValidator};
+use agenthub_core::{AttemptId, JobId, TenantId, models::*};
 use agenthub_db::{
     jobs,
     lease::{self, AttemptResult, FinalizeOutcome, FinalizeParams, ProfileOwner},
@@ -22,7 +24,7 @@ use agenthub_db::{
     quotas::Usage,
 };
 use agenthub_ingest::{
-    IngestLimits, SmetaValidator,
+    IngestLimits,
     worker::{IngestFile, IngestSpec},
 };
 use agenthub_server::webhook_worker::{
@@ -215,9 +217,12 @@ fn run_ingest(filename: &str, bytes: &[u8], limits: IngestLimits) -> TestResult 
             created_at: Utc::now(),
             limits,
             pass_through: false,
+            zip_profiles: vec![],
+            enabled_packs: vec!["document-analysis".into()],
             files: vec![IngestFile {
                 file_id: id,
                 original_filename: filename.into(),
+                container_profile_id: None,
             }],
         })?,
     )?;
@@ -633,20 +638,21 @@ async fn s09_cli_and_http_repair_publish_once_and_never_leak_unvalidated_text() 
     h.close().await
 }
 
+#[cfg(feature = "pack-document-analysis")]
 #[test]
-fn s10_source_discrepancy_is_valid_and_fabrications_have_diagnostics() -> TestResult {
+fn s10_workbook_normalization_and_schema_validation() -> TestResult {
     let mut archive = zip::ZipWriter::new(Cursor::new(Vec::new()));
     for (name, data) in [
         (
             "xl/workbook.xml",
-            r#"<workbook xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Estimate" sheetId="1" r:id="rId1"/></sheets></workbook>"#,
+            r#"<workbook xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>"#,
         ),
         (
             "xl/_rels/workbook.xml.rels",
-            r#"<Relationships><Relationship Id="rId1" Target="worksheets/estimate.xml"/></Relationships>"#,
+            r#"<Relationships><Relationship Id="rId1" Target="worksheets/sheet1.xml"/></Relationships>"#,
         ),
         (
-            "xl/worksheets/estimate.xml",
+            "xl/worksheets/sheet1.xml",
             include_str!("support/estimate_worksheet.xml"),
         ),
     ] {
@@ -654,55 +660,45 @@ fn s10_source_discrepancy_is_valid_and_fabrications_have_diagnostics() -> TestRe
         archive.write_all(data.as_bytes())?;
     }
     let bytes = archive.finish()?.into_inner();
-    let source = agenthub_ingest::xlsx_normalizer::normalize_workbook(&bytes, &Default::default())?
-        .source_index;
-    let method = serde_json::from_value(preset("audit", true)["methodology_config"].clone())?;
-    let validator = SmetaValidator::new(source, method)?;
-    let mut report = audit_output();
-    let section = &mut report["sections"][0];
-    section["source_ref"] = json!("Estimate!A3");
-    section["document_reported_section_total"] = json!("13001.00");
-    section["recalculated_section_total"] = json!("13000.00");
-    section["source_discrepancy"] = json!(true);
-    section["lines"][0]["source_ref"] = json!("Estimate!H4");
-    let mut line = section["lines"][0].clone();
-    line["source_ref"] = json!("Estimate!H5");
-    line["position_no"] = json!("2");
-    line["qty"] = json!("1");
-    line["unit_price"] = json!("1000.00");
-    line["document_reported_total"] = json!("1001.00");
-    line["recalculated_total"] = json!("1000.00");
-    line["source_discrepancy"] = json!(true);
-    line["discrepancy_delta"] = json!("1.00");
-    section["lines"]
-        .as_array_mut()
-        .ok_or("lines missing")?
-        .push(line);
-    report["summary"] = json!({"recalculated_subtotal":"13000.00","recalculated_vat":"2860.00",
-        "recalculated_grand_total":"15860.00","document_reported_grand_total":"15601.20","source_discrepancy":true});
-    assert!(validator.validate(&report.to_string()).is_ok());
-    for (path, value) in [
-        ("/sections", json!([])),
-        ("/sections/0/lines/0/source_ref", json!("invented!A1")),
-        ("/sections/0/lines", json!([])),
-        (
-            "/sections/0/lines/0/qty",
-            json!("79228162514264337593543950336"),
-        ),
-    ] {
-        let mut invalid = report.clone();
-        *invalid.pointer_mut(path).ok_or("invalid test pointer")? = value;
-        let diagnostics = validator
-            .validate(&invalid.to_string())
-            .err()
-            .ok_or("invalid estimate accepted")?;
-        assert!(
-            diagnostics
-                .iter()
-                .any(|d| d.json_pointer == path || d.json_pointer.starts_with(&format!("{path}/"))),
-            "{diagnostics:?}"
-        );
-    }
+    let artifacts = agenthub_pack_document_analysis::workbook_normalizer::normalize_workbook(
+        &bytes,
+        &Default::default(),
+    )?;
+    assert_eq!(artifacts.workbook_summary.sheets.len(), 1);
+    assert!(!artifacts.sheets.is_empty());
+
+    let schema = json!({
+        "type": "object",
+        "required": ["items"],
+        "additionalProperties": false,
+        "properties": {
+            "items": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                    "type": "object",
+                    "required": ["qty", "unit_price"],
+                    "properties": {
+                        "qty": {"type": "string", "pattern": "^-?[0-9]{1,15}(\\.[0-9]{1,7})?$"},
+                        "unit_price": {"type": "string", "pattern": "^-?[0-9]{1,15}(\\.[0-9]{1,7})?$"}
+                    }
+                }
+            }
+        }
+    });
+    let validator = CompiledJsonSchemaValidator::compile(&schema)?;
+    assert!(
+        validator
+            .validate(&json!({"items": [{"qty": "10", "unit_price": "1200.00"}]}).to_string())
+            .is_ok()
+    );
+    let diags = validator
+        .validate(
+            &json!({"items": [{"qty": "79228162514264337593543950336", "unit_price": "1.00"}]})
+                .to_string(),
+        )
+        .expect_err("overlong number rejected");
+    assert!(diags.iter().any(|d| d.json_pointer == "/items/0/qty"));
     Ok(())
 }
 

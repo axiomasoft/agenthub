@@ -16,6 +16,8 @@ pub struct UploadedFile {
     pub size_bytes: i64,
     pub sha256: String,
     pub expires_at: DateTime<Utc>,
+    #[sqlx(default)]
+    pub container_profile_id: Option<String>,
 }
 
 pub async fn register<'e>(db: impl sqlx::PgExecutor<'e>, f: &UploadedFile) -> Result<(), DbError> {
@@ -24,7 +26,7 @@ pub async fn register<'e>(db: impl sqlx::PgExecutor<'e>, f: &UploadedFile) -> Re
     }
     sqlx::query(
         "INSERT INTO uploaded_files(id,tenant_id,node_id,purpose,original_filename,detected_format,
-        storage_path,size_bytes,sha256,expires_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)",
+        storage_path,size_bytes,sha256,expires_at,container_profile_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)",
     )
     .bind(f.id)
     .bind(f.tenant_id)
@@ -36,6 +38,7 @@ pub async fn register<'e>(db: impl sqlx::PgExecutor<'e>, f: &UploadedFile) -> Re
     .bind(f.size_bytes)
     .bind(&f.sha256)
     .bind(f.expires_at)
+    .bind(&f.container_profile_id)
     .execute(db)
     .await?;
     Ok(())

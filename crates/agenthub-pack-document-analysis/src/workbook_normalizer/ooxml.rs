@@ -10,10 +10,10 @@ use quick_xml::events::{BytesStart, Event};
 use super::{Coord, Formulas, RawNumbers, SheetBounds, WorkbookZip, coordinate, formula};
 use crate::{
     IngestError, IngestLimits, Result,
-    gge_xml::{attributes, scan_xml},
     limits::bound,
-    magic::{is_xl_embeddings_entry, safe_zip_name},
+    xml_normalizer::{attributes, scan_xml},
 };
+use agenthub_ingest::magic::{is_xl_embeddings_entry, safe_zip_name};
 
 pub(super) fn relationships(
     archive: &mut WorkbookZip<'_>,
@@ -322,12 +322,18 @@ impl WorksheetScan {
                 self.end(start.local_name().as_ref())?;
             }
             Event::End(end) => self.end(end.local_name().as_ref())?,
-            Event::Text(text) if self.reading_value => {
-                self.numeric_value.push_str(&text.unescape()?)
-            }
+            Event::Text(text) if self.reading_value => self.numeric_value.push_str(
+                &text
+                    .unescape()
+                    .map_err(|_| IngestError::invalid("invalid worksheet text"))?,
+            ),
             Event::Text(text) => {
                 if let Some((_, formula)) = &mut self.formula {
-                    formula.push_str(&text.unescape()?);
+                    formula.push_str(
+                        &text
+                            .unescape()
+                            .map_err(|_| IngestError::invalid("invalid worksheet formula text"))?,
+                    );
                 }
             }
             Event::CData(text) if self.reading_value => {

@@ -1,21 +1,18 @@
-//! Bounded document ingestion and deterministic estimate validation.
+//! Bounded document ingestion, container profile detection, and normalizer registry.
 
-pub mod gge_xml;
 pub mod limits;
 pub mod magic;
-pub mod pdf_sidecar;
-pub mod smeta_guardrail;
-pub mod smeta_validator;
+pub mod registry;
 pub mod worker;
-pub mod xlsx_normalizer;
+pub mod zip_profiles;
 
 pub use limits::IngestLimits;
 pub use magic::DetectedFormat;
-pub use smeta_guardrail::SmetaGuardrail;
-pub use smeta_validator::{
-    EstimateSourceIndex, MethodologyConfig, SmetaValidator, SourceLineExpectation,
-    SourceSectionExpectation,
+pub use registry::{
+    NormalizeCtx, NormalizedArtifact, Normalizer, NormalizerRegistry, PostIngestHook,
+    expected_pass_through,
 };
+pub use zip_profiles::{Detection, ZipProfileSet};
 
 #[derive(Debug, thiserror::Error)]
 pub enum IngestError {
@@ -23,27 +20,29 @@ pub enum IngestError {
     Invalid(String),
     #[error("ingest limit exceeded: {0}")]
     Limit(&'static str),
+    #[error("ingest profile unavailable: {0}")]
+    ProfileUnavailable(String),
     #[error(transparent)]
     Io(#[from] std::io::Error),
     #[error(transparent)]
     Zip(#[from] zip::result::ZipError),
-    #[error("invalid XML document")]
-    Xml(#[from] quick_xml::Error),
     #[error(transparent)]
     Json(#[from] serde_json::Error),
-    #[error(transparent)]
-    Http(#[from] reqwest::Error),
     #[error("ingest task failed")]
     Join(#[from] tokio::task::JoinError),
 }
 
 impl IngestError {
-    pub(crate) fn invalid(message: impl Into<String>) -> Self {
+    pub fn invalid(message: impl Into<String>) -> Self {
         Self::Invalid(message.into())
     }
 
-    pub(crate) fn unsupported(message: impl Into<String>) -> Self {
+    pub fn unsupported(message: impl Into<String>) -> Self {
         Self::Invalid(message.into())
+    }
+
+    pub fn profile_unavailable(message: impl Into<String>) -> Self {
+        Self::ProfileUnavailable(message.into())
     }
 }
 

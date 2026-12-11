@@ -1,34 +1,37 @@
-//! Content detection and streaming ZIP verification.
+//! Content detection and OLE2/text/ZIP magic classification.
 
-use std::{
-    borrow::Cow,
-    collections::HashSet,
-    io::{self, Cursor, Read},
-};
+use std::{borrow::Cow, collections::HashSet};
 
 use encoding_rs::WINDOWS_1251;
 use serde::{Deserialize, Serialize};
-use zip::ZipArchive;
 
-use crate::{IngestError, IngestLimits, Result, limits::bound};
+use crate::{
+    IngestError, IngestLimits, Result,
+    limits::bound,
+    zip_profiles::{Detection, ZipProfileSet, verify_zip},
+};
 
-const OLE: &[u8] = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1";
+pub(crate) const OLE: &[u8] = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1";
 const OLE_END: u32 = 0xffff_fffe;
 const OLE_FREE: u32 = 0xffff_ffff;
 const MAX_OLE_DIR_ENTRIES: usize = 16_384;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DetectedFormat {
     Xlsx,
     Xlsb,
     Xls,
-    XmlGge,
+    Docx,
+    Ods,
+    #[serde(alias = "xml_gge")] // domain-leak-allow: legacy alias, remove in v1.2
+    Xml,
     Pdf,
     Csv,
     Txt,
     Md,
     Json,
+    OpaqueContainer,
 }
 
 impl DetectedFormat {
@@ -37,27 +40,59 @@ impl DetectedFormat {
             Self::Xlsx => "xlsx",
             Self::Xlsb => "xlsb",
             Self::Xls => "xls",
-            Self::XmlGge => "xml",
+            Self::Docx => "docx",
+            Self::Ods => "ods",
+            Self::Xml => "xml",
             Self::Pdf => "pdf",
             Self::Csv => "csv",
             Self::Txt => "txt",
             Self::Md => "md",
             Self::Json => "json",
+            Self::OpaqueContainer => "bin",
+        }
+    }
+
+    pub fn from_db_str(s: &str) -> Option<Self> {
+        match s {
+            "xlsx" => Some(Self::Xlsx),
+            "xlsb" => Some(Self::Xlsb),
+            "xls" => Some(Self::Xls),
+            "docx" => Some(Self::Docx),
+            "ods" => Some(Self::Ods),
+            // domain-leak-allow: legacy DB value, remove in v1.2
+            "xml" | "xml_gge" => Some(Self::Xml),
+            "pdf" => Some(Self::Pdf),
+            "csv" => Some(Self::Csv),
+            "txt" => Some(Self::Txt),
+            "md" => Some(Self::Md),
+            "json" => Some(Self::Json),
+            "opaque_container" => Some(Self::OpaqueContainer),
+            _ => None,
         }
     }
 }
 
-pub fn detect_format(bytes: &[u8], limits: &IngestLimits) -> Result<DetectedFormat> {
+pub fn detect_format(
+    bytes: &[u8],
+    limits: &IngestLimits,
+    profiles: &ZipProfileSet,
+) -> Result<Detection> {
     use DetectedFormat::*;
     bound(bytes.len() as u64, limits.max_part_bytes, "max_part_bytes")?;
     if bytes.starts_with(b"PK\x03\x04") {
-        return verify_zip_bounds(bytes, limits);
+        return verify_zip(bytes, limits, profiles);
     }
     if bytes.starts_with(OLE) {
-        return detect_ole_format(bytes, limits);
+        return Ok(Detection {
+            format: detect_ole_format(bytes, limits)?,
+            container_profile_id: None,
+        });
     }
     if bytes.starts_with(b"%PDF-") {
-        return Ok(Pdf);
+        return Ok(Detection {
+            format: Pdf,
+            container_profile_id: None,
+        });
     }
     let text = decode_text(bytes)?;
     let start = text.trim_start();
@@ -66,10 +101,13 @@ pub fn detect_format(bytes: &[u8], limits: &IngestLimits) -> Result<DetectedForm
         .and_then(|tail| tail.chars().next())
         .is_some_and(|first| first.is_alphabetic() || matches!(first, '?' | '!' | '_' | ':'))
     {
-        return Ok(XmlGge);
+        return Ok(Detection {
+            format: Xml,
+            container_profile_id: None,
+        });
     }
-    Ok(
-        if start
+    Ok(Detection {
+        format: if start
             .lines()
             .next()
             .is_some_and(|line| line.contains([';', ',']))
@@ -78,7 +116,8 @@ pub fn detect_format(bytes: &[u8], limits: &IngestLimits) -> Result<DetectedForm
         } else {
             Txt
         },
-    )
+        container_profile_id: None,
+    })
 }
 
 fn ole_u16(bytes: &[u8], offset: usize) -> Result<u16> {
@@ -233,8 +272,6 @@ fn detect_ole_format(bytes: &[u8], limits: &IngestLimits) -> Result<DetectedForm
         if entry[66] == 0 {
             return Err(IngestError::invalid("unallocated OLE2 directory entry"));
         }
-        // Walk ONLY root storage's sibling red-black tree (left/right links);
-        // never descend into child_id of nested sub-storages.
         let left_id = ole_u32(entry, 68)?;
         let right_id = ole_u32(entry, 72)?;
         if left_id != OLE_FREE {
@@ -291,7 +328,7 @@ pub(crate) fn decode_text(bytes: &[u8]) -> Result<Cow<'_, str>> {
     Ok(text)
 }
 
-fn nested_archive(name: &str, prefix: &[u8]) -> bool {
+pub(crate) fn nested_archive(name: &str, prefix: &[u8]) -> bool {
     let extension = name
         .rsplit_once('.')
         .map(|(_, suffix)| suffix.to_ascii_lowercase());
@@ -332,7 +369,7 @@ fn nested_archive(name: &str, prefix: &[u8]) -> bool {
         || prefix.get(257..262) == Some(b"ustar")
 }
 
-pub(crate) fn safe_zip_name(name: &str) -> bool {
+pub fn safe_zip_name(name: &str) -> bool {
     !name.contains(['\\', ':', '\0'])
         && name
             .trim_end_matches('/')
@@ -340,190 +377,10 @@ pub(crate) fn safe_zip_name(name: &str) -> bool {
             .all(|part| !matches!(part, "" | "." | ".."))
 }
 
-fn zip_field<const N: usize>(bytes: &[u8], offset: usize) -> Result<[u8; N]> {
-    bytes
-        .get(offset..offset + N)
-        .and_then(|value| value.try_into().ok())
-        .ok_or_else(|| IngestError::invalid("truncated ZIP directory"))
-}
-
-fn directory_bounds(bytes: &[u8], max_entries: u64) -> Result<(u64, u64)> {
-    let invalid = || IngestError::invalid("invalid ZIP directory");
-    let is_footer = |offset: usize, block: &[u8]| {
-        block.starts_with(b"PK\x05\x06")
-            && usize::from(u16::from_le_bytes([block[20], block[21]]))
-                <= bytes.len() - offset - block.len()
-    };
-    let end = bytes
-        .windows(22)
-        .enumerate()
-        .rev()
-        .find_map(|(offset, block)| is_footer(offset, block).then_some(offset))
-        .ok_or_else(invalid)?;
-    let footer = &bytes[end..];
-    let disk_count = u16::from_le_bytes(zip_field(footer, 8)?);
-    let count = u16::from_le_bytes(zip_field(footer, 10)?);
-    let size = u32::from_le_bytes(zip_field(footer, 12)?);
-    let start = u32::from_le_bytes(zip_field(footer, 16)?);
-    if zip_field::<4>(footer, 4)? != [0; 4] || disk_count != count {
-        return Err(invalid());
-    }
-    let locator = end
-        .checked_sub(20)
-        .filter(|&offset| bytes[offset..].starts_with(b"PK\x06\x07"));
-    let (start, size, count, end) = if let Some(locator) = locator {
-        let record = usize::try_from(u64::from_le_bytes(zip_field(&bytes[locator..], 8)?))
-            .map_err(|_| invalid())?;
-        let data = bytes
-            .get(record..locator)
-            .filter(|data| data.len() >= 56 && data.starts_with(b"PK\x06\x06"))
-            .ok_or_else(invalid)?;
-        if u64::from_le_bytes(zip_field(data, 4)?) != (data.len() - 12) as u64
-            || zip_field::<8>(data, 16)? != [0; 8]
-            || zip_field::<4>(&bytes[locator..], 4)? != [0; 4]
-            || u32::from_le_bytes(zip_field(&bytes[locator..], 16)?) != 1
-            || zip_field::<8>(data, 24)? != zip_field::<8>(data, 32)?
-        {
-            return Err(invalid());
-        }
-        let zip64_start = u64::from_le_bytes(zip_field(data, 48)?);
-        let zip64_size = u64::from_le_bytes(zip_field(data, 40)?);
-        let zip64_count = u64::from_le_bytes(zip_field(data, 32)?);
-        if (start != u32::MAX && u64::from(start) != zip64_start)
-            || (size != u32::MAX && u64::from(size) != zip64_size)
-            || (count != u16::MAX && u64::from(count) != zip64_count)
-        {
-            return Err(invalid());
-        }
-        (zip64_start, zip64_size, zip64_count, record)
-    } else {
-        (u64::from(start), u64::from(size), u64::from(count), end)
-    };
-    bound(count, max_entries, "max_zip_entries")?;
-    if start.checked_add(size) != Some(end as u64) {
-        return Err(invalid());
-    }
-    let mut rest = &bytes[start as usize..end];
-    let mut entries = 0_u64;
-    while !rest.is_empty() {
-        if !rest.starts_with(b"PK\x01\x02") {
-            return Err(invalid());
-        }
-        entries += 1;
-        bound(entries, max_entries, "max_zip_entries")?;
-        let length = |offset| zip_field(rest, offset).map(|n| usize::from(u16::from_le_bytes(n)));
-        let end = 46 + length(28)? + length(30)? + length(32)?;
-        rest = rest.get(end..).ok_or_else(invalid)?;
-    }
-    if entries != count {
-        return Err(invalid());
-    }
-    // The ZIP reader can fall back to earlier end records if metadata parsing
-    // fails. Require an unambiguous footer before letting it allocate an index.
-    if bytes
-        .windows(22)
-        .take(end)
-        .enumerate()
-        .any(|(offset, block)| is_footer(offset, block))
-    {
-        return Err(IngestError::invalid("ambiguous ZIP footer"));
-    }
-    Ok((start, entries))
-}
-
-pub(crate) fn is_xl_embeddings_entry(name: &str, is_dir: bool) -> bool {
+pub fn is_xl_embeddings_entry(name: &str, is_dir: bool) -> bool {
     let lower = name.to_ascii_lowercase();
     lower.starts_with("xl/embeddings/")
         || (is_dir && lower == "xl/embeddings")
         || lower.starts_with("xl/printersettings/")
         || (is_dir && lower == "xl/printersettings")
-}
-
-pub fn verify_zip_bounds(bytes: &[u8], limits: &IngestLimits) -> Result<DetectedFormat> {
-    bound(bytes.len() as u64, limits.max_part_bytes, "max_part_bytes")?;
-    let (start, entries) = directory_bounds(bytes, limits.max_zip_entries)?;
-    let mut archive = ZipArchive::new(Cursor::new(bytes))?;
-    // zip indexes entries by name, so an exact duplicate would be hidden.
-    if archive.central_directory_start() != start || archive.len() as u64 != entries {
-        return Err(IngestError::invalid("ambiguous ZIP directory"));
-    }
-    let mut seen = HashSet::new();
-    let mut xlsx = false;
-    let mut xlsb = false;
-    for index in 0..archive.len() {
-        let entry = archive.by_index(index)?;
-        let name = entry.name();
-        if !safe_zip_name(name)
-            || !seen.insert(name.trim_end_matches('/').to_ascii_lowercase())
-            || entry
-                .unix_mode()
-                .is_some_and(|mode| !matches!(mode & 0o170000, 0 | 0o040000 | 0o100000))
-        {
-            return Err(IngestError::invalid("unsafe or duplicate ZIP entry"));
-        }
-        xlsx |= name == "xl/workbook.xml" && !entry.is_dir();
-        xlsb |= name == "xl/workbook.bin" && !entry.is_dir();
-    }
-    let format = match (xlsx, xlsb) {
-        (true, false) => DetectedFormat::Xlsx,
-        (false, true) => DetectedFormat::Xlsb,
-        _ => return Err(IngestError::invalid("unknown or ambiguous workbook ZIP")),
-    };
-    let max_ratio = if format == DetectedFormat::Xlsx {
-        limits.max_xlsx_compression_ratio
-    } else {
-        limits.max_zip_compression_ratio
-    };
-
-    let mut total = 0_u64;
-    for index in 0..archive.len() {
-        let mut entry = archive.by_index(index)?;
-        let name = entry.name().to_owned();
-        if format == DetectedFormat::Xlsx && is_xl_embeddings_entry(&name, entry.is_dir()) {
-            // Count skipped xl/embeddings/ entries' declared uncompressed sizes
-            // against the total archive byte budget without extracting them.
-            let next_total = total.checked_add(entry.size()).ok_or(IngestError::Limit(
-                "ZIP entry size, total size or compression ratio",
-            ))?;
-            bound(
-                next_total,
-                limits.max_zip_total_uncompressed_bytes,
-                "ZIP entry size, total size or compression ratio",
-            )?;
-            total = next_total;
-            continue;
-        }
-        let allowed = limits
-            .max_zip_entry_uncompressed_bytes
-            .min(
-                limits
-                    .max_zip_total_uncompressed_bytes
-                    .saturating_sub(total),
-            )
-            .min(entry.compressed_size().saturating_mul(max_ratio));
-        if entry.size() > allowed {
-            return Err(IngestError::Limit(
-                "ZIP entry size, total size or compression ratio",
-            ));
-        }
-        let mut reader = (&mut entry).take(allowed.saturating_add(1));
-        let mut prefix = Vec::new();
-        (&mut reader).take(512).read_to_end(&mut prefix)?;
-        if nested_archive(&name, &prefix) {
-            return Err(IngestError::invalid("nested archive in workbook"));
-        }
-        let actual = prefix.len() as u64 + io::copy(&mut reader, &mut io::sink())?;
-        bound(
-            actual,
-            allowed,
-            "ZIP entry size, total size or compression ratio",
-        )?;
-        if actual != entry.size() {
-            return Err(IngestError::invalid("ZIP entry size mismatch"));
-        }
-        total = total.checked_add(actual).ok_or(IngestError::Limit(
-            "ZIP entry size, total size or compression ratio",
-        ))?;
-    }
-    Ok(format)
 }

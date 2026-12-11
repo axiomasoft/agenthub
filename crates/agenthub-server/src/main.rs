@@ -1,6 +1,10 @@
-use agenthub_ingest::IngestError;
+use agenthub_ingest::{IngestError, worker::IngestSpec};
+use agenthub_sandbox::workspace::read_artifact;
 use clap::{Parser, Subcommand};
-use std::{io, path::PathBuf};
+use std::{
+    io,
+    path::{Path, PathBuf},
+};
 
 #[derive(Parser)]
 struct Cli {
@@ -48,6 +52,7 @@ enum Command {
         #[command(subcommand)]
         action: CleanupCommand,
     },
+    BuildInfo,
 }
 
 #[derive(Subcommand)]
@@ -121,20 +126,48 @@ async fn run(command: Command) -> agenthub_server::ServerResult<()> {
             agenthub_server::preflight(&agenthub_server::load_config(&config)?, host_only).await
         }
         Command::IngestWorker { spec, out } => {
-            agenthub_ingest::worker::run_worker(&spec, &out)
+            let input = spec
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            let spec_name = spec
+                .file_name()
+                .ok_or_else(|| io::Error::other("ingest_invalid_input"))?;
+            let spec_bytes = read_artifact(input, Path::new(spec_name), 4 << 20)
+                .map_err(|_| io::Error::other("ingest_invalid_input"))?;
+            let parsed: IngestSpec = serde_json::from_slice(&spec_bytes)
+                .map_err(|_| io::Error::other("ingest_invalid_json"))?;
+            let registry = agenthub_server::packs::normalizer_registry(&parsed.enabled_packs)
+                .map_err(|_| io::Error::other("ingest_processing_error"))?;
+            agenthub_ingest::worker::run_worker(&spec, &out, &registry)
                 .await
                 .map_err(|error| {
                     let code = match error {
                         IngestError::Invalid(_) => "ingest_invalid_input",
                         IngestError::Limit(_) => "ingest_limit_exceeded",
+                        IngestError::ProfileUnavailable(_) => "ingest_profile_unavailable",
                         IngestError::Io(_) => "ingest_io_error",
                         IngestError::Zip(_) => "ingest_invalid_zip",
-                        IngestError::Xml(_) => "ingest_invalid_xml",
                         IngestError::Json(_) => "ingest_invalid_json",
-                        IngestError::Http(_) | IngestError::Join(_) => "ingest_processing_error",
+                        IngestError::Join(_) => "ingest_processing_error",
                     };
                     io::Error::other(code)
                 })?;
+            Ok(())
+        }
+        Command::BuildInfo => {
+            let compiled_packs = agenthub_server::packs::compiled_packs();
+            let features: &[&str] = if cfg!(feature = "pack-document-analysis") {
+                &["pack-document-analysis"]
+            } else {
+                &[]
+            };
+            let info = serde_json::json!({
+                "version": env!("CARGO_PKG_VERSION"),
+                "features": features,
+                "compiled_packs": compiled_packs,
+            });
+            println!("{info}");
             Ok(())
         }
         Command::Healthcheck { url } => {

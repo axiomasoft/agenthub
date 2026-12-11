@@ -7,6 +7,7 @@ members = [
     "crates/agenthub-runners",
     "crates/agenthub-auth",
     "crates/agenthub-ingest",
+    "crates/agenthub-pack-document-analysis",
     "crates/agenthub-server",
 ]
 
@@ -41,6 +42,7 @@ agenthub-sandbox = { path = "crates/agenthub-sandbox" }
 agenthub-runners = { path = "crates/agenthub-runners" }
 agenthub-auth    = { path = "crates/agenthub-auth" }
 agenthub-ingest  = { path = "crates/agenthub-ingest" }
+agenthub-pack-document-analysis = { path = "crates/agenthub-pack-document-analysis" }
 
 # Верифицированное ядро LLM-абстракций, декораторов и HTTP-фолбэков (точная версия =0.48.1!)
 embacle = { version = "=0.48.1", default-features = false, features = ["http-api"] }
@@ -75,7 +77,7 @@ rand         = "0.8"
 url          = "2.5"
 unicode-normalization = "0.1"
 
-# Нативный парсинг таблиц Excel (.xlsx/.xls/.xlsb), ZIP pre-scan и XML-схем Минстроя (.xml/.gge)
+# Нативный парсинг таблиц Excel (.xlsx/.xls/.xlsb), ZIP pre-scan и XML-документов
 # calamine =0.26.1 зафиксирован под верифицированный API (worksheet_merge_cells / load_merged_regions / merged_regions_by_sheet)
 calamine  = "=0.26.1"
 zip       = { version = "2.2", default-features = false, features = ["deflate"] }

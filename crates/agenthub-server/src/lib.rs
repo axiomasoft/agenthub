@@ -5,6 +5,7 @@ mod auth_mw;
 mod error;
 mod execution;
 mod lifecycle;
+pub mod packs;
 mod routes;
 mod storage;
 

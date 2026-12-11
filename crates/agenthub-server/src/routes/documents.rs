@@ -607,7 +607,10 @@ mod tests {
     use super::*;
     use agenthub_core::config::AgentHubConfig;
     use agenthub_db::clients::Client;
-    use agenthub_ingest::worker::{IngestFile, IngestSpec, run_worker};
+    use agenthub_ingest::{
+        NormalizerRegistry,
+        worker::{IngestFile, IngestSpec, run_worker},
+    };
     use agenthub_runners::{
         encode_native_attachment_payload, http_context::HttpFallbackContextBuilder,
     };
@@ -741,12 +744,15 @@ mod tests {
             created_at: chrono::Utc::now(),
             limits: cfg.ingest_limits.clone(),
             pass_through: req_manifest.pass_through,
+            zip_profiles: cfg.ingest.zip_profiles.clone(),
+            enabled_packs: vec![],
             files: req_manifest
                 .uploaded_files
                 .iter()
                 .map(|file| IngestFile {
                     file_id: file.file_id,
                     original_filename: file.original_filename.clone(),
+                    container_profile_id: file.container_profile_id.clone(),
                 })
                 .collect(),
         };
@@ -754,7 +760,7 @@ mod tests {
         storage::write_durable(&spec_path, &serde_json::to_vec(&spec)?).await?;
         let staging = cfg.storage.staging_dir.join(id.to_string());
         storage::private_dir(&staging).await?;
-        run_worker(&spec_path, &staging).await?;
+        run_worker(&spec_path, &staging, &NormalizerRegistry::default()).await?;
 
         let registry: UploadRegistry = req_manifest
             .uploaded_files
@@ -850,6 +856,7 @@ mod tests {
             size_bytes: 12,
             sha256: "deadbeef".repeat(8),
             server_rel_path: "f.bin".into(),
+            container_profile_id: None,
         };
         let default_task = Task {
             preset: Some("structured-document-auditor".into()),

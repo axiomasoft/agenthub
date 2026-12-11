@@ -28,7 +28,12 @@
           "original_filename": { "type": "string", "maxLength": 255 },
           "detected_format": {
             "type": "string",
-            "enum": ["xlsx", "xls", "xlsb", "xml_gge", "pdf", "csv", "txt", "md", "json", "image"]
+            "$comment": "domain-leak-allow: xml_gge kept as legacy alias until v1.2",
+            "enum": ["xlsx", "xlsb", "xls", "ods", "docx", "xml", "xml_gge", "pdf", "csv", "txt", "md", "json", "opaque_container"]
+          },
+          "container_profile_id": {
+            "type": ["string", "null"],
+            "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
           },
           "raw_path": {
             "type": "string",
@@ -49,7 +54,17 @@
         "properties": {
           "kind": {
             "type": "string",
-            "enum": ["workbook_summary", "formula_audit", "source_index", "estimate_section", "gge_tree", "pdf_tables_html", "pdf_page_ref"]
+            "enum": [
+              "workbook_summary",
+              "formula_audit",
+              "sheet_table",
+              "xml_tree",
+              "pdf_page_ref",
+              "pdf_tables_html",
+              "text_extract",
+              "reference_bundle",
+              "custom"
+            ]
           },
           "path": {
             "type": "string",

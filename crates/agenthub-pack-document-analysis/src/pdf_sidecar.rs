@@ -1,62 +1,170 @@
-//! PDF page extraction inside the worker and OCR over the supervisor's internal network.
+//! PDF page extraction inside the worker and OCR hook over the supervisor's internal network.
 
 use std::{
+    fs::{self, File},
+    future::Future,
+    io::{Read, Write},
     path::{Path, PathBuf},
-    process::Stdio,
+    pin::Pin,
+    process::{Command, Stdio},
     time::Duration,
 };
 
 use agenthub_core::config::DoclingOcrConfig;
+use agenthub_ingest::{
+    DetectedFormat, NormalizeCtx, NormalizedArtifact, Normalizer, PostIngestHook,
+    worker::{Artifact, ArtifactKind, Manifest, digest, relative},
+};
 use serde::Deserialize;
-use tokio::{io::AsyncReadExt, process::Command};
+use tokio::task::spawn_blocking;
+use tokio_util::sync::CancellationToken;
 
 use crate::{IngestError, IngestLimits, Result, limits::bound};
 
 const DPI: f64 = 200.0;
 
-pub(crate) async fn split_pdf(
-    path: &Path,
-    out: &Path,
-    limits: &IngestLimits,
-) -> Result<Vec<PathBuf>> {
+pub struct PdfSplitNormalizer;
+
+impl Normalizer for PdfSplitNormalizer {
+    fn id(&self) -> &'static str {
+        "pdf_split"
+    }
+
+    fn formats(&self) -> &'static [DetectedFormat] {
+        &[DetectedFormat::Pdf]
+    }
+
+    fn normalize(&self, ctx: &NormalizeCtx<'_>) -> Result<Vec<NormalizedArtifact>> {
+        let pages = split_pdf(ctx.raw_path, &ctx.pdf_pages_dir(), ctx.limits)?;
+        pages
+            .into_iter()
+            .map(|page| ctx.register_file(ArtifactKind::PdfPageRef, &page, None))
+            .collect()
+    }
+}
+
+pub struct DoclingHook {
+    config: DoclingOcrConfig,
+    limits: IngestLimits,
+}
+
+impl DoclingHook {
+    pub fn new(config: DoclingOcrConfig, limits: IngestLimits) -> Self {
+        Self { config, limits }
+    }
+}
+
+impl PostIngestHook for DoclingHook {
+    fn id(&self) -> &'static str {
+        "docling_ocr"
+    }
+
+    fn run<'a>(
+        &'a self,
+        manifest: &'a mut Manifest,
+        staging: &'a Path,
+        cancel: &'a CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
+        Box::pin(async move {
+            let pdf_files: Vec<(uuid::Uuid, String)> = manifest
+                .files
+                .iter()
+                .filter(|f| f.detected_format == DetectedFormat::Pdf && !f.pass_through)
+                .map(|f| (f.file_id, f.raw_path.clone()))
+                .collect();
+            if pdf_files.is_empty() {
+                return Ok(());
+            }
+            if !fs::symlink_metadata(staging.join("normalized"))?.is_dir() {
+                return Err(IngestError::invalid("unsafe OCR output directory"));
+            }
+            let ocr = PdfSidecar::new(&self.config, self.limits.clone())?;
+            let multi_file = manifest.files.len() > 1;
+            for (id, raw_path) in pdf_files {
+                if cancel.is_cancelled() {
+                    return Err(std::io::Error::from(std::io::ErrorKind::Interrupted).into());
+                }
+                let root = staging.to_owned();
+                let rel = relative(&raw_path)?.to_owned();
+                let max_bytes = self.limits.max_part_bytes;
+                let pdf = spawn_blocking(move || -> Result<Vec<u8>> {
+                    let mut buf = Vec::new();
+                    File::open(root.join(&rel))?
+                        .take(max_bytes.saturating_add(1))
+                        .read_to_end(&mut buf)?;
+                    bound(buf.len() as u64, max_bytes, "max_part_bytes")?;
+                    Ok(buf)
+                })
+                .await??;
+                let pages = manifest
+                    .normalized_artifacts
+                    .iter()
+                    .filter(|artifact| {
+                        artifact.kind == ArtifactKind::PdfPageRef && artifact.source_file_id == id
+                    })
+                    .count();
+                let html = tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => {
+                        return Err(std::io::Error::from(std::io::ErrorKind::Interrupted).into());
+                    }
+                    res = ocr.extract_tables(pdf, pages as u64) => res?,
+                };
+                let name = if multi_file {
+                    format!("{id}-pdf_tables.html")
+                } else {
+                    "pdf_tables.html".into()
+                };
+                let root = staging.to_owned();
+                let path = format!("normalized/{name}");
+                let artifact = spawn_blocking(move || -> Result<Artifact> {
+                    let bytes = html.as_bytes();
+                    File::create_new(root.join(&path))?.write_all(bytes)?;
+                    Ok(Artifact {
+                        kind: ArtifactKind::PdfTablesHtml,
+                        source_file_id: id,
+                        path: format!("/workspace/{path}"),
+                        sha256: digest(bytes),
+                        row_count: None,
+                    })
+                })
+                .await??;
+                manifest.normalized_artifacts.push(artifact);
+            }
+            Ok(())
+        })
+    }
+}
+
+pub fn split_pdf(path: &Path, out: &Path, limits: &IngestLimits) -> Result<Vec<PathBuf>> {
     let mut info = poppler("/usr/bin/pdfinfo");
     info.args(["-box", "-f", "1", "-l", &limits.max_pdf_pages.to_string()])
         .arg(path);
-    let mut child = info.stdout(Stdio::piped()).spawn()?;
-    let mut output = Vec::new();
-    child
-        .stdout
-        .take()
-        .ok_or_else(|| IngestError::invalid("missing pdfinfo stdout"))?
-        .take((1 << 20) + 1)
-        .read_to_end(&mut output)
-        .await?;
-    bound(output.len() as u64, 1 << 20, "pdfinfo output")?;
-    if !child.wait().await?.success() {
+    let output_res = info.output()?;
+    if !output_res.status.success() {
         return Err(IngestError::invalid("pdfinfo failed"));
     }
-    let output =
-        std::str::from_utf8(&output).map_err(|_| IngestError::invalid("invalid pdfinfo output"))?;
+    bound(output_res.stdout.len() as u64, 1 << 20, "pdfinfo output")?;
+    let output = std::str::from_utf8(&output_res.stdout)
+        .map_err(|_| IngestError::invalid("invalid pdfinfo output"))?;
     let count = inspect_pdf_info(output, limits)?;
     let mut total = 0_u64;
     let mut paths = Vec::new();
-    tokio::fs::create_dir_all(out).await?;
+    fs::create_dir_all(out)?;
     for page in 1..=count {
         let output = out.join(format!("page_{page:03}.pdf"));
-        // pdfseparate accepts a single filename when selecting one page.
         let selector = page.to_string();
         let status = poppler("/usr/bin/pdfseparate")
             .args(["-f", &selector, "-l", &selector])
             .arg(path)
             .arg(&output)
-            .status()
-            .await?;
+            .status()?;
         if !status.success() {
             return Err(IngestError::invalid(format!(
                 "cannot extract PDF page {page}"
             )));
         }
-        let size = tokio::fs::metadata(&output).await?.len();
+        let size = fs::metadata(&output)?.len();
         bound(size, limits.max_part_bytes, "PDF slice size")?;
         total = total.saturating_add(size);
         bound(total, limits.max_total_upload_bytes, "total PDF slice size")?;
@@ -69,15 +177,12 @@ fn poppler(program: &str) -> Command {
     let mut cmd = Command::new(program);
     cmd.env_clear()
         .env("LC_ALL", "C")
-        .kill_on_drop(true)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
         .stderr(Stdio::null());
     cmd
 }
 
-fn inspect_pdf_info(info: &str, limits: &IngestLimits) -> Result<u64> {
-    // Poppler prints user-controlled metadata before its own Pages field.
+pub(crate) fn inspect_pdf_info(info: &str, limits: &IngestLimits) -> Result<u64> {
     let (pages, geometry) = info
         .rsplit_once("\nPages:")
         .map(|(_, tail)| tail)
@@ -159,7 +264,8 @@ impl PdfSidecar {
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(config.timeout_secs))
-            .build()?;
+            .build()
+            .map_err(|e| IngestError::invalid(e.to_string()))?;
         Ok(Self {
             client,
             endpoint,
@@ -167,8 +273,6 @@ impl PdfSidecar {
         })
     }
 
-    /// The supervisor supplies the verified original and the page count
-    /// established inside the ingest worker before any OCR request.
     pub async fn extract_tables(&self, pdf: Vec<u8>, expected_pages: u64) -> Result<String> {
         bound(
             pdf.len() as u64,
@@ -181,14 +285,17 @@ impl PdfSidecar {
         }
         let part = reqwest::multipart::Part::bytes(pdf)
             .file_name("document.pdf")
-            .mime_str("application/pdf")?;
-        let mut response = self
+            .mime_str("application/pdf")
+            .map_err(|e| IngestError::invalid(e.to_string()))?;
+        let response = self
             .client
             .post(self.endpoint.clone())
             .multipart(reqwest::multipart::Form::new().part("file", part))
             .send()
-            .await?
-            .error_for_status()?;
+            .await
+            .map_err(|e| IngestError::invalid(e.to_string()))?
+            .error_for_status()
+            .map_err(|e| IngestError::invalid(e.to_string()))?;
         if !response.status().is_success() {
             return Err(IngestError::invalid("unexpected OCR response status"));
         }
@@ -196,15 +303,20 @@ impl PdfSidecar {
         if let Some(length) = response.content_length() {
             bound(length, limit, "max_ocr_output_bytes")?;
         }
+        let mut response = response;
         let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await? {
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|e| IngestError::invalid(e.to_string()))?
+        {
             append_chunk(&mut bytes, &chunk, limit)?;
         }
         decode_response(&bytes, expected_pages, limit)
     }
 }
 
-fn append_chunk(bytes: &mut Vec<u8>, chunk: &[u8], limit: u64) -> Result<()> {
+pub(crate) fn append_chunk(bytes: &mut Vec<u8>, chunk: &[u8], limit: u64) -> Result<()> {
     bound(
         (bytes.len() as u64).saturating_add(chunk.len() as u64),
         limit,
@@ -214,7 +326,7 @@ fn append_chunk(bytes: &mut Vec<u8>, chunk: &[u8], limit: u64) -> Result<()> {
     Ok(())
 }
 
-fn decode_response(bytes: &[u8], expected_pages: u64, limit: u64) -> Result<String> {
+pub(crate) fn decode_response(bytes: &[u8], expected_pages: u64, limit: u64) -> Result<String> {
     let payload: OcrResponse = serde_json::from_slice(bytes)?;
     if payload.page_count != expected_pages || payload.table_count != payload.tables_html.len() {
         return Err(IngestError::invalid("unexpected OCR page or table count"));
@@ -275,8 +387,6 @@ fn escape_text(text: &str, output: &mut String, limit: u64) -> Result<()> {
         match c {
             '<' => output.push_str("&lt;"),
             '>' => output.push_str("&gt;"),
-            // Character references in text cannot become HTML syntax. Retain
-            // them so that spaces and literal ampersands render correctly.
             c => output.push(c),
         }
     }
@@ -284,5 +394,5 @@ fn escape_text(text: &str, output: &mut String, limit: u64) -> Result<()> {
 }
 
 #[cfg(test)]
-#[path = "../tests/ingest/pdf_response.rs"]
+#[path = "pdf_sidecar_tests.rs"]
 mod tests;

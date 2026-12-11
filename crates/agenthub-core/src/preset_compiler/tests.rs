@@ -11,8 +11,15 @@ const PROVIDERS: [ProviderKind; 5] = [
 const AUDITOR_PRESET: &str =
     include_str!("../../../../config/seed_presets/structured-document-auditor.toml");
 const ARCHITECT_PRESET: &str = include_str!("../../../../config/seed_presets/code-architect.toml");
-const AUDIT_RESULT_SCHEMA: &str =
-    include_str!("../../../../config/schemas/smeta_audit_result.v1.schema.json");
+const AUDIT_RESULT_SCHEMA: &str = r#"{
+    "type": "object",
+    "required": ["sections", "summary", "findings"],
+    "properties": {
+        "sections": {"type": "array"},
+        "summary": {"type": "object"},
+        "findings": {"type": "array"}
+    }
+}"#;
 const MANIFEST_SCHEMA: &str = include_str!("../../../../config/schemas/manifest.v1.schema.json");
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;

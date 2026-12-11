@@ -664,6 +664,7 @@ pub(super) async fn enqueue_dialogue_inputs(
             server_rel_path: name,
             size_bytes: u64::try_from(file.size_bytes).map_err(|_| ApiError::internal())?,
             sha256: file.sha256,
+            container_profile_id: file.container_profile_id,
         });
     }
     let total = task

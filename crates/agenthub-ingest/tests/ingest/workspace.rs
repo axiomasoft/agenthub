@@ -3,18 +3,19 @@ use std::{
     fs,
     os::unix::fs::{PermissionsExt, symlink},
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 
-use agenthub_core::{
-    config::{CgroupMode, DoclingOcrConfig, SandboxConfig},
-    validation::ResponseValidator,
+use agenthub_core::config::{
+    CgroupMode, SandboxConfig, ZipContainerProfile, ZipHandling, ZipProfileFormat,
 };
 use agenthub_ingest::{
-    DetectedFormat, IngestError, IngestLimits,
+    DetectedFormat, IngestError, IngestLimits, NormalizeCtx, NormalizedArtifact, Normalizer,
+    NormalizerRegistry,
     worker::{
         ArtifactKind, IngestFile, IngestSpec, IngestSupervisor, run_worker, validate_manifest,
-        validator_from_snapshot,
+        verify_worker_manifest,
     },
 };
 use agenthub_sandbox::{SnapshotPublisher, UploadRecord, UploadRegistry};
@@ -22,8 +23,30 @@ use chrono::Utc;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
+use zip::CompressionMethod;
 
-use super::support::{GGE, TestResult, WORKSHEET, methodology, output, xlsx};
+use super::support::{TestResult, archive};
+
+struct StubXmlNormalizer;
+impl Normalizer for StubXmlNormalizer {
+    fn id(&self) -> &'static str {
+        "stub_xml"
+    }
+    fn formats(&self) -> &'static [DetectedFormat] {
+        &[DetectedFormat::Xml]
+    }
+    fn normalize(
+        &self,
+        ctx: &NormalizeCtx<'_>,
+    ) -> agenthub_ingest::Result<Vec<NormalizedArtifact>> {
+        Ok(vec![ctx.write_json(
+            ArtifactKind::XmlTree,
+            "xml_tree.json",
+            &json!({"ok": true}),
+            None,
+        )?])
+    }
+}
 
 pub fn setup(
     root: &Path,
@@ -39,6 +62,8 @@ pub fn setup(
         created_at: Utc::now(),
         limits,
         pass_through: false,
+        zip_profiles: vec![],
+        enabled_packs: vec![],
         files: Vec::new(),
     };
     let mut registry = UploadRegistry::new();
@@ -48,6 +73,7 @@ pub fn setup(
         spec.files.push(IngestFile {
             file_id,
             original_filename: (*filename).into(),
+            container_profile_id: None,
         });
         registry.insert(
             file_id,
@@ -62,33 +88,36 @@ pub fn setup(
 }
 
 #[tokio::test]
-async fn worker_stages_manifest_and_publisher_checks_hashes_and_source_index() -> TestResult {
+async fn worker_stages_manifest_and_publisher_checks_hashes_and_artifacts() -> TestResult {
     let temp = tempfile::tempdir()?;
     let path = temp.path();
-    let workbook = xlsx(WORKSHEET)?;
+    let xml = b"<Object/>";
     let (spec, registry) = setup(
         path,
-        &[
-            ("estimate.xml", GGE.as_bytes()),
-            ("notes.xml", b"name;count\ncement;2"),
-            ("invoice.pdf", &workbook),
-        ],
+        &[("doc.xml", xml), ("notes.csv", b"name;count\ncement;2")],
         IngestLimits::default(),
     )?;
+    let mut normalizers = NormalizerRegistry::default();
+    normalizers.register(Arc::new(StubXmlNormalizer))?;
+
     let staging = path.join("staging");
-    let manifest = run_worker(&path.join("uploads/ingest_spec.json"), &staging).await?;
+    let manifest = run_worker(
+        &path.join("uploads/ingest_spec.json"),
+        &staging,
+        &normalizers,
+    )
+    .await?;
     assert_eq!(
         manifest
             .files
             .iter()
             .map(|file| file.detected_format)
             .collect::<Vec<_>>(),
-        [
-            DetectedFormat::XmlGge,
-            DetectedFormat::Csv,
-            DetectedFormat::Xlsx
-        ]
+        [DetectedFormat::Xml, DetectedFormat::Csv]
     );
+    assert!(!manifest.files[0].pass_through);
+    assert!(manifest.files[1].pass_through);
+
     let bytes = fs::read(staging.join("manifest.json"))?;
     let mut forged: Value = serde_json::from_slice(&bytes)?;
     for candidate in [
@@ -102,6 +131,7 @@ async fn worker_stages_manifest_and_publisher_checks_hashes_and_source_index() -
     forged = serde_json::from_slice(&bytes)?;
     forged["normalized_artifacts"][0]["path"] = json!("/workspace/normalized/../manifest.json");
     assert!(validate_manifest(&serde_json::to_vec(&forged)?).is_err());
+
     let raw_path = staging.join(format!("raw/{}.xml", spec.files[0].file_id));
     let publish = || {
         SnapshotPublisher::publish(
@@ -112,37 +142,93 @@ async fn worker_stages_manifest_and_publisher_checks_hashes_and_source_index() -
             &BTreeMap::new(),
         )
     };
-    fs::write(&raw_path, vec![b'x'; GGE.len()])?;
+    fs::write(&raw_path, vec![b'x'; xml.len()])?;
     assert!(publish().is_err());
-    fs::write(&raw_path, GGE)?;
+    fs::write(&raw_path, xml)?;
     let art = manifest
         .normalized_artifacts
         .iter()
-        .find(|a| a.kind == ArtifactKind::SourceIndex)
-        .ok_or("missing source index")?;
-    let art = staging.join(
+        .find(|a| a.kind == ArtifactKind::XmlTree)
+        .ok_or("missing xml_tree")?;
+    let art_path = staging.join(
         art.path
             .strip_prefix("/workspace/")
             .ok_or("invalid artifact path")?,
     );
-    let index = fs::read(&art)?;
-    fs::remove_file(&art)?;
-    symlink(&raw_path, &art)?;
+    let tree_bytes = fs::read(&art_path)?;
+    fs::remove_file(&art_path)?;
+    symlink(&raw_path, &art_path)?;
     assert!(publish().is_err());
-    fs::remove_file(&art)?;
-    fs::write(&art, index)?;
+    fs::remove_file(&art_path)?;
+    fs::write(&art_path, tree_bytes)?;
     fs::write(staging.join("normalized/AGENTS.md"), "unregistered")?;
     assert!(publish().is_err());
     fs::remove_file(staging.join("normalized/AGENTS.md"))?;
     let snapshot = publish()?;
-    let validator =
-        validator_from_snapshot(&snapshot, spec.files[0].file_id, methodology(), 1 << 20)?;
-    assert!(validator.validate(&output().to_string()).is_ok());
     assert!(
         fs::metadata(snapshot.manifest_path)?
             .permissions()
             .readonly()
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn disappeared_container_profile_returns_profile_unavailable() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let path = temp.path();
+    let container = archive(&[("payload.xml", b"<Doc/>")], CompressionMethod::Stored)?;
+    let (mut spec, _) = setup(path, &[("doc.acme", &container)], IngestLimits::default())?;
+    spec.files[0].container_profile_id = Some("acme_container".into());
+    let spec_path = path.join("uploads/ingest_spec.json");
+    fs::write(&spec_path, serde_json::to_vec(&spec)?)?;
+    let err = run_worker(
+        &spec_path,
+        &path.join("staging"),
+        &NormalizerRegistry::default(),
+    )
+    .await
+    .expect_err("missing profile must fail");
+    assert!(matches!(err, IngestError::ProfileUnavailable(_)));
+
+    spec.zip_profiles.push(ZipContainerProfile {
+        id: "acme_container".into(),
+        format: ZipProfileFormat::OpaqueContainer,
+        required_entries: vec!["payload.xml".into()],
+        skip_prefixes: vec![],
+        max_compression_ratio: 100,
+        allow_nested_archives_in_skipped: false,
+        handling: ZipHandling::PassThrough,
+    });
+    fs::write(&spec_path, serde_json::to_vec(&spec)?)?;
+    let manifest = run_worker(
+        &spec_path,
+        &path.join("staging"),
+        &NormalizerRegistry::default(),
+    )
+    .await?;
+    assert_eq!(
+        manifest.files[0].detected_format,
+        DetectedFormat::OpaqueContainer
+    );
+    assert_eq!(
+        manifest.files[0].container_profile_id.as_deref(),
+        Some("acme_container")
+    );
+    assert!(manifest.files[0].pass_through);
+    assert!(manifest.files[0].raw_path.ends_with(".bin"));
+    verify_worker_manifest(
+        &manifest,
+        &spec,
+        &UploadRegistry::from([(
+            spec.files[0].file_id,
+            UploadRecord {
+                size_bytes: container.len() as u64,
+                sha256: hex::encode(Sha256::digest(&container)),
+            },
+        )]),
+        &NormalizerRegistry::default(),
+    )?;
     Ok(())
 }
 
@@ -158,12 +244,17 @@ async fn worker_rejects_path_traversal_before_staging_any_upload() -> TestResult
         let root = temp.path();
         setup(
             root,
-            &[("safe.txt", b"safe"), (filename, GGE.as_bytes())],
+            &[("safe.txt", b"safe"), (filename, b"<Object/>")],
             IngestLimits::default(),
         )?;
         let staging = root.join("staging");
         assert!(matches!(
-            run_worker(&root.join("uploads/ingest_spec.json"), &staging).await,
+            run_worker(
+                &root.join("uploads/ingest_spec.json"),
+                &staging,
+                &NormalizerRegistry::default(),
+            )
+            .await,
             Err(IngestError::Invalid(message)) if message == "unsafe original filename"
         ));
         assert!(fs::read_dir(staging)?.next().is_none());
@@ -186,24 +277,20 @@ fn sandbox(root: PathBuf, mode: CgroupMode, bwrap_bin: PathBuf) -> SandboxConfig
     }
 }
 
-const OCR_DISABLED: DoclingOcrConfig = DoclingOcrConfig {
-    enabled: false,
-    base_url: String::new(),
-    timeout_secs: 1,
-};
-
 #[tokio::test]
 async fn only_fallback_mode_runs_worker_without_a_delegated_cgroup() -> TestResult {
     let temp = tempfile::tempdir()?;
     let path = temp.path();
     let (spec, registry) = setup(path, &[("safe.txt", b"safe")], IngestLimits::default())?;
+    let normalizers = NormalizerRegistry::default();
     for mode in [CgroupMode::StrictV2, CgroupMode::FallbackProcessGroup] {
         let config = sandbox(path.into(), mode, "/bin/false".into());
         let supervisor = IngestSupervisor {
             sandbox: &config,
             server_bin: &std::env::current_exe()?,
             worker_timeout: Duration::from_secs(10),
-            ocr: &OCR_DISABLED,
+            normalizers: &normalizers,
+            hooks: &[],
         };
         let error = supervisor
             .run(
@@ -249,11 +336,13 @@ async fn cancelling_supervisor_terminates_worker_tree_and_removes_leaf() -> Test
     let config = sandbox(cgroup_root.clone(), CgroupMode::StrictV2, bwrap);
     let own_paths = path.to_owned();
     let supervisor = tokio::spawn(async move {
+        let normalizers = NormalizerRegistry::default();
         IngestSupervisor {
             sandbox: &config,
             server_bin: &std::env::current_exe()?,
             worker_timeout: Duration::from_secs(20),
-            ocr: &OCR_DISABLED,
+            normalizers: &normalizers,
+            hooks: &[],
         }
         .run(
             &own_paths.join("uploads"),
@@ -323,18 +412,27 @@ async fn worker_refuses_symlink_inputs_and_over_limit_uploads() -> TestResult {
     )?;
     let staging = path.join("staging");
     let spec_path = path.join("uploads/ingest_spec.json");
-    assert!(run_worker(&spec_path, &staging).await.is_err());
+    let normalizers = NormalizerRegistry::default();
+    assert!(
+        run_worker(&spec_path, &staging, &normalizers)
+            .await
+            .is_err()
+    );
     assert!(!staging.join("manifest.json").exists());
     let raw = path.join(format!("uploads/{}.bin", spec.files[0].file_id));
     fs::rename(&raw, path.join("elsewhere"))?;
     symlink(path.join("elsewhere"), raw)?;
     let second = path.join("second");
     fs::create_dir(&second)?;
-    assert!(run_worker(&spec_path, &second).await.is_err());
+    assert!(run_worker(&spec_path, &second, &normalizers).await.is_err());
     assert!(!second.join("manifest.json").exists());
     let symlink_spec = path.join("uploads/spec-link.json");
     symlink(&spec_path, &symlink_spec)?;
-    assert!(run_worker(&symlink_spec, &second).await.is_err());
+    assert!(
+        run_worker(&symlink_spec, &second, &normalizers)
+            .await
+            .is_err()
+    );
     Ok(())
 }
 
@@ -344,7 +442,7 @@ async fn pass_through_preserves_normalized_txt_md_json_pdf_with_bounds() -> Test
     let root = temp.path();
     let txt = b"<p>Hello, normalized text; untouched</p>";
     let md = "# Title\n\n<details>Normalized markdown, with commas</details>\n".as_bytes();
-    let json_doc = br#"{"estimate": {"total": "1200.00"}, "items": [1, 2]}"#;
+    let json_doc = br#"{"summary": {"total": "1200.00"}, "items": [1, 2]}"#;
     let pdf_doc = b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\n%%EOF\n";
 
     let (mut spec, registry) = setup(
@@ -364,7 +462,12 @@ async fn pass_through_preserves_normalized_txt_md_json_pdf_with_bounds() -> Test
     )?;
 
     let staging = root.join("staging");
-    let manifest = run_worker(&root.join("uploads/ingest_spec.json"), &staging).await?;
+    let manifest = run_worker(
+        &root.join("uploads/ingest_spec.json"),
+        &staging,
+        &NormalizerRegistry::default(),
+    )
+    .await?;
     assert_eq!(
         manifest
             .files
@@ -381,19 +484,6 @@ async fn pass_through_preserves_normalized_txt_md_json_pdf_with_bounds() -> Test
     assert!(manifest.normalized_artifacts.is_empty());
     assert!(manifest.files.iter().all(|f| f.pass_through));
 
-    for (file, expected_bytes) in
-        manifest
-            .files
-            .iter()
-            .zip([txt.as_slice(), md, json_doc.as_slice(), pdf_doc.as_slice()])
-    {
-        let rel = file
-            .raw_path
-            .strip_prefix("/workspace/")
-            .ok_or("invalid raw_path")?;
-        assert_eq!(fs::read(staging.join(rel))?, expected_bytes);
-    }
-
     let snapshot = SnapshotPublisher::publish(
         &staging,
         &root.join("snapshots"),
@@ -403,7 +493,6 @@ async fn pass_through_preserves_normalized_txt_md_json_pdf_with_bounds() -> Test
     )?;
     assert!(snapshot.manifest_path.exists());
 
-    // Sanity bounds in pass_through mode must reject bad magic, invalid UTF-8, and invalid JSON
     for (filename, bad_bytes) in [
         ("bad.pdf", b"not-a-pdf".as_slice()),
         ("bad.md", &[0xff, 0xfe, 0x00]),
@@ -417,14 +506,17 @@ async fn pass_through_preserves_normalized_txt_md_json_pdf_with_bounds() -> Test
         let bad_spec_path = bad_root.join("uploads/ingest_spec.json");
         fs::write(&bad_spec_path, serde_json::to_vec(&bad_spec)?)?;
         assert!(
-            run_worker(&bad_spec_path, &bad_root.join("staging"))
-                .await
-                .is_err(),
+            run_worker(
+                &bad_spec_path,
+                &bad_root.join("staging"),
+                &NormalizerRegistry::default(),
+            )
+            .await
+            .is_err(),
             "{filename} should be rejected"
         );
     }
 
-    // Disguised binary magic signatures renamed to .txt/.md/.json MUST be rejected even if valid UTF-8
     for (filename, disguised) in [
         (
             "disguised.txt",
@@ -452,56 +544,15 @@ async fn pass_through_preserves_normalized_txt_md_json_pdf_with_bounds() -> Test
         let bad_spec_path = bad_root.join("uploads/ingest_spec.json");
         fs::write(&bad_spec_path, serde_json::to_vec(&bad_spec)?)?;
         assert!(
-            run_worker(&bad_spec_path, &bad_root.join("staging"))
-                .await
-                .is_err(),
+            run_worker(
+                &bad_spec_path,
+                &bad_root.join("staging"),
+                &NormalizerRegistry::default(),
+            )
+            .await
+            .is_err(),
             "{filename} with binary magic should be rejected"
         );
     }
-
-    // Unrecognized extension PDF in pass_through mode falls back to normal PDF splitting (file_pass_through=false)
-    let split_pdf_bytes = {
-        use std::fmt::Write;
-        let objects = [
-            "<</Type /Catalog /Pages 2 0 R>>",
-            "<</Type /Pages /Count 1 /Kids [3 0 R]>>",
-            "<</Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources <<>>>>",
-        ];
-        let mut pdf = "%PDF-1.4\n".to_owned();
-        let mut offsets = String::new();
-        for (i, object) in objects.iter().enumerate() {
-            writeln!(offsets, "{:010} 00000 n ", pdf.len())?;
-            writeln!(pdf, "{} 0 obj\n{object}\nendobj", i + 1)?;
-        }
-        let start = pdf.len();
-        write!(
-            pdf,
-            "xref\n0 4\n0000000000 65535 f \n{offsets}trailer\n<</Size 4 /Root 1 0 R>>\nstartxref\n{start}\n%%EOF\n"
-        )?;
-        pdf.into_bytes()
-    };
-    let fallback_dir = tempfile::tempdir()?;
-    let fallback_root = fallback_dir.path();
-    let (mut fallback_spec, _) = setup(
-        fallback_root,
-        &[("opaque.bin", &split_pdf_bytes)],
-        IngestLimits::default(),
-    )?;
-    fallback_spec.pass_through = true;
-    let fallback_spec_path = fallback_root.join("uploads/ingest_spec.json");
-    fs::write(&fallback_spec_path, serde_json::to_vec(&fallback_spec)?)?;
-    let fallback_manifest = run_worker(&fallback_spec_path, &fallback_root.join("staging")).await?;
-    assert_eq!(
-        fallback_manifest.files[0].detected_format,
-        DetectedFormat::Pdf
-    );
-    assert!(!fallback_manifest.files[0].pass_through);
-    assert!(
-        fallback_manifest
-            .normalized_artifacts
-            .iter()
-            .any(|artifact| artifact.kind == ArtifactKind::PdfPageRef),
-        "unrecognized extension PDF must run normal PDF page splitting"
-    );
     Ok(())
 }

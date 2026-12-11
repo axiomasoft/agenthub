@@ -84,15 +84,10 @@ version = "0.1.0"
 dependencies = [
  "agenthub-core",
  "agenthub-sandbox",
- "calamine",
  "chrono",
- "embacle",
  "encoding_rs",
  "hex",
  "jsonschema",
- "quick-xml 0.37.5",
- "reqwest",
- "rust_decimal",
  "serde",
  "serde_json",
  "sha2",
@@ -100,6 +95,31 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
+ "tracing",
+ "uuid",
+ "zip",
+]
+
+[[package]]
+name = "agenthub-pack-document-analysis"
+version = "0.1.0"
+dependencies = [
+ "agenthub-core",
+ "agenthub-ingest",
+ "calamine",
+ "chrono",
+ "encoding_rs",
+ "hex",
+ "quick-xml 0.37.5",
+ "reqwest",
+ "rust_decimal",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "tracing",
  "uuid",
  "zip",
 ]
@@ -111,7 +131,6 @@ dependencies = [
  "agenthub-auth",
  "agenthub-core",
  "agenthub-db",
- "agenthub-ingest",
  "agenthub-sandbox",
  "async-trait",
  "chrono",
@@ -165,6 +184,7 @@ dependencies = [
  "agenthub-core",
  "agenthub-db",
  "agenthub-ingest",
+ "agenthub-pack-document-analysis",
  "agenthub-runners",
  "agenthub-sandbox",
  "async-trait",

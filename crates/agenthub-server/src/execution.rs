@@ -8,22 +8,21 @@ use std::{
 
 use agenthub_core::{
     AccountId, JobId, TenantId, TraceContext,
-    errors::{DomainError, TimeoutStage, ValidationDiagnostic},
+    config::ExternalValidatorConfig,
+    errors::{DomainError, TimeoutStage},
     models::{
         AccountPolicy, AccountStatus, AgentPreset, ExecutionMode, JobContext, ProviderKind,
-        QuotaWindowState, ReasoningEffort, RoutingPolicy, SandboxPolicy,
+        QuotaWindowState, ReasoningEffort, RoutingPolicy, SandboxPolicy, ValidatorSpec,
     },
     pamws::AccountCandidate,
     preset_compiler::{PresetCompiler, TenantContext},
-    validation::ResponseValidator,
+    validation::{CompiledJsonSchemaValidator, CompositeValidator, ResponseValidator},
 };
 use agenthub_db::{
     DbError, DedicatedPgListener, jobs,
     lease::{self, TerminalNoAttempt},
 };
-use agenthub_ingest::worker::{
-    IngestFile, IngestJob, IngestSpec, IngestSupervisor, validator_from_snapshot,
-};
+use agenthub_ingest::worker::{IngestFile, IngestJob, IngestSpec, IngestSupervisor};
 use agenthub_runners::{
     CliSandbox,
     http_context::HttpFallbackContextBuilder,
@@ -893,6 +892,13 @@ async fn execute(
     job.traceparent = Some(worker_trace.to_header_value());
     job.sandbox_policy = preset.sandbox_policy;
     job.enable_smeta_validator = preset.enable_smeta_validator;
+    job.validators = preset.validators.clone();
+    job.effective_packs = crate::packs::enabled_ingest_packs(&app.cfg)
+        .into_iter()
+        .filter(|p| preset.capability_packs.contains(p))
+        .collect();
+    job.validator_config = preset.validator_config.clone();
+    job.repair_prompt_template = preset.repair_prompt_template.clone();
     job.max_repair_turns = manifest
         .dialogue
         .as_ref()
@@ -954,7 +960,6 @@ async fn execute(
             );
         }
     }
-    let native_stream = request.stream && schema.is_none() && !preset.enable_smeta_validator;
     let mut staged = BTreeMap::from([(
         PathBuf::from("task_instructions.md"),
         render_task_instructions(&manifest.instructions),
@@ -1013,7 +1018,9 @@ async fn execute(
     }
     job.snapshot_dir = snapshot.dir.clone();
     job.snapshot_sha256 = snapshot.snapshot_sha256.clone();
-    let validator = validator(&job, &snapshot, schema)?;
+    let validator = build_composite_validator(&job, &snapshot, schema, &app.cfg.validators)?;
+    let native_stream = request.stream && schema.is_none() && validator.is_none();
+    let validator = validator.map(|v| Arc::new(v) as Arc<dyn ResponseValidator>);
     let job = Arc::new(job);
     let attempt: i32 = sqlx::query_scalar(
         "SELECT COALESCE(MAX(attempt_number),0)+1 FROM execution_attempts WHERE job_id=$1",
@@ -1095,12 +1102,15 @@ async fn stage(
             created_at: Utc::now(),
             limits: app.cfg.ingest_limits.clone(),
             pass_through: request.pass_through,
+            zip_profiles: app.cfg.ingest.zip_profiles.clone(),
+            enabled_packs: crate::packs::enabled_ingest_packs(&app.cfg),
             files: request
                 .uploaded_files
                 .iter()
                 .map(|file| IngestFile {
                     file_id: file.file_id,
                     original_filename: file.original_filename.clone(),
+                    container_profile_id: file.container_profile_id.clone(),
                 })
                 .collect(),
         };
@@ -1147,11 +1157,15 @@ async fn publish(
     let time_left = (manifest.deadline_at - Utc::now())
         .to_std()
         .unwrap_or_default();
+    let normalizers =
+        crate::packs::normalizer_registry(&crate::packs::enabled_ingest_packs(&app.cfg))?;
+    let hooks = crate::packs::post_ingest_hooks(&app.cfg);
     let supervisor = IngestSupervisor {
         sandbox: &app.cfg.sandbox,
         server_bin: &app.bin,
         worker_timeout: Duration::from_secs(app.cfg.timeouts.ingest_timeout_secs).min(time_left),
-        ocr: &app.cfg.docling_ocr,
+        normalizers: &normalizers,
+        hooks: &hooks,
     };
     Ok(supervisor
         .run_cancellable(
@@ -1168,80 +1182,48 @@ async fn publish(
         .await?)
 }
 
-struct OutputValidator {
-    schema: Option<jsonschema::Validator>,
-    smeta: Vec<Box<dyn ResponseValidator>>,
-}
-
-impl ResponseValidator for OutputValidator {
-    fn validate(&self, raw_json: &str) -> std::result::Result<(), Vec<ValidationDiagnostic>> {
-        if let Some(schema) = &self.schema {
-            let value = serde_json::from_str::<Value>(raw_json)
-                .map_err(|_| vec![diagnostic("", "invalid JSON")])?;
-            if let Err(error) = schema.validate(&value) {
-                return Err(vec![diagnostic(
-                    &error.instance_path.to_string(),
-                    "output does not match JSON Schema",
-                )]);
+fn build_composite_validator(
+    job: &JobContext,
+    _snapshot: &PublishedSnapshot,
+    schema: Option<&Value>,
+    validators: &BTreeMap<String, ExternalValidatorConfig>,
+) -> ServerResult<Option<CompositeValidator>> {
+    if job.validators.is_empty() && schema.is_none() {
+        return Ok(None);
+    }
+    let mut chain: Vec<Arc<dyn ResponseValidator>> = Vec::new();
+    let wants_schema = schema.is_some()
+        || job
+            .validators
+            .iter()
+            .any(|v| matches!(v, ValidatorSpec::JsonSchema));
+    if wants_schema && let Some(schema) = schema {
+        chain.push(Arc::new(CompiledJsonSchemaValidator::compile(schema)?));
+    }
+    for spec in &job.validators {
+        match spec {
+            ValidatorSpec::JsonSchema => {}
+            ValidatorSpec::ExternalCommand { validator_id } => {
+                let cfg = validators.get(validator_id).ok_or_else(|| {
+                    DomainError::ValidatorUnavailable(format!(
+                        "validator '{validator_id}' is not configured"
+                    ))
+                })?;
+                if !job.effective_packs.iter().any(|p| p == &cfg.pack_id) {
+                    return Err(DomainError::ValidatorUnavailable(format!(
+                        "validator '{validator_id}' pack '{}' is not enabled for job",
+                        cfg.pack_id
+                    ))
+                    .into());
+                }
+                return Err(DomainError::ValidatorUnavailable(format!(
+                    "external validator '{validator_id}' not yet wired"
+                ))
+                .into());
             }
         }
-        for validator in &self.smeta {
-            validator.validate(raw_json)?;
-        }
-        Ok(())
     }
-}
-
-fn diagnostic(path: &str, message: &str) -> ValidationDiagnostic {
-    ValidationDiagnostic {
-        rule: "json_schema".into(),
-        json_pointer: path.into(),
-        source_ref: None,
-        expected: Some("valid structured output".into()),
-        actual: Some("invalid output".into()),
-        message: message.into(),
-    }
-}
-
-fn validator(
-    job: &JobContext,
-    snapshot: &PublishedSnapshot,
-    schema: Option<&Value>,
-) -> ServerResult<Option<Arc<dyn ResponseValidator>>> {
-    let schema = schema
-        .map(jsonschema::validator_for)
-        .transpose()
-        .map_err(|_| io::Error::other("invalid output schema"))?;
-    let mut smeta = Vec::<Box<dyn ResponseValidator>>::new();
-    if job.enable_smeta_validator {
-        let invalid = || {
-            DomainError::InvalidRequest(
-                "A single estimate source and methodology are required".into(),
-            )
-        };
-        let method = job.methodology_config.clone().ok_or_else(invalid)?;
-        let manifest = agenthub_ingest::worker::validate_manifest(&read_artifact(
-            &snapshot.dir,
-            Path::new("manifest.json"),
-            4 << 20,
-        )?)?;
-        let mut sources = manifest
-            .normalized_artifacts
-            .iter()
-            .filter(|item| item.kind == agenthub_ingest::worker::ArtifactKind::SourceIndex);
-        let source = sources
-            .next()
-            .filter(|_| sources.next().is_none())
-            .ok_or_else(invalid)?;
-        smeta.push(Box::new(validator_from_snapshot(
-            snapshot,
-            source.source_file_id,
-            method,
-            64 << 20,
-        )?));
-    }
-    Ok((schema.is_some() || !smeta.is_empty())
-        .then(|| Arc::new(OutputValidator { schema, smeta }) as Arc<dyn ResponseValidator>))
+    Ok((!chain.is_empty()).then_some(CompositeValidator(chain)))
 }
 
 pub struct SandboxResources {
@@ -1916,6 +1898,7 @@ mod tests {
             size_bytes: 42,
             sha256: "deadbeef".into(),
             role: Some("primary".into()),
+            container_profile_id: None,
         };
         append_dialogue_context(&mut md, true, &[file]);
         assert!(md.contains(
@@ -2001,7 +1984,10 @@ mod tests {
     -> TestResult {
         use agenthub_core::config::AgentHubConfig;
         use agenthub_db::clients::Client;
-        use agenthub_ingest::worker::{IngestSpec, run_worker};
+        use agenthub_ingest::{
+            NormalizerRegistry,
+            worker::{IngestSpec, run_worker},
+        };
         use agenthub_sandbox::{SnapshotPublisher, UploadRecord, UploadRegistry};
         use axum::{extract::FromRequest, http::header};
         use rust_decimal::Decimal;
@@ -2056,7 +2042,7 @@ mod tests {
         storage::private_dir(&upload).await?;
         let raw_txt = b"Original normalized text, untouched;";
         let raw_pdf = b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\n%%EOF\n";
-        let boundary = "ageltonpassboundary";
+        let boundary = "testpassboundary";
         let mut body = Vec::new();
         for (fname, ctype, data) in [
             ("notes.txt", "text/plain", raw_txt.as_slice()),
@@ -2104,7 +2090,8 @@ mod tests {
         let spec: IngestSpec = serde_json::from_slice(&std::fs::read(&spec_path)?)?;
         assert!(spec.pass_through);
 
-        let ingest_manifest = run_worker(&spec_path, &staging).await?;
+        let ingest_manifest =
+            run_worker(&spec_path, &staging, &NormalizerRegistry::default()).await?;
         assert!(ingest_manifest.normalized_artifacts.is_empty());
         let registry: UploadRegistry = manifest
             .uploaded_files

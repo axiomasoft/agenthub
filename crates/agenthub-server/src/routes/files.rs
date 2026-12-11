@@ -55,10 +55,50 @@ pub async fn upload(
     let expires = Utc::now()
         .checked_add_signed(ttl)
         .ok_or_else(ApiError::internal)?;
-    let detected_format = if storage::is_pdf_file(&dir.path().join(&input.server_rel_path)).await {
-        "pdf"
+    let staged_path = dir.path().join(&input.server_rel_path);
+    let (detected_format, container_profile_id) = if storage::is_pdf_file(&staged_path).await {
+        ("pdf".to_owned(), None)
     } else {
-        "unclassified"
+        let mut head = [0u8; 4];
+        let is_zip = tokio::fs::File::open(&staged_path)
+            .await
+            .ok()
+            .map(|mut f| async move {
+                use tokio::io::AsyncReadExt;
+                f.read_exact(&mut head).await.is_ok() && &head == b"PK\x03\x04"
+            });
+        let is_zip = match is_zip {
+            Some(fut) => fut.await,
+            None => false,
+        };
+        if is_zip {
+            let zip_profiles = app.cfg.ingest.zip_profiles.clone();
+            let limits = app.cfg.ingest_limits.clone();
+            let path = staged_path.clone();
+            let detection =
+                tokio::task::spawn_blocking(move || -> std::result::Result<_, String> {
+                    let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
+                    let profiles =
+                        agenthub_ingest::ZipProfileSet::with_host(&zip_profiles, &limits)
+                            .map_err(|e| e.to_string())?;
+                    agenthub_ingest::magic::detect_format(&bytes, &limits, &profiles)
+                        .map_err(|e| e.to_string())
+                })
+                .await
+                .map_err(|_| ApiError::internal())?;
+            match detection {
+                Ok(d) => (
+                    serde_json::to_value(d.format)
+                        .ok()
+                        .and_then(|v| v.as_str().map(str::to_owned))
+                        .unwrap_or_else(|| "unclassified".into()),
+                    d.container_profile_id,
+                ),
+                Err(_) => return Err(ApiError::invalid("Invalid or unsupported ZIP container")),
+            }
+        } else {
+            ("unclassified".to_owned(), None)
+        }
     };
     let file = UploadedFile {
         id: input.file_id,
@@ -66,11 +106,12 @@ pub async fn upload(
         node_id: app.cfg.server.node_id.clone(),
         purpose,
         original_filename: input.original_filename,
-        detected_format: detected_format.into(),
+        detected_format,
         storage_path: storage::path_str(&path)?.into(),
         size_bytes: i64::try_from(input.size_bytes).map_err(|_| storage::too_large())?,
         sha256: input.sha256,
         expires_at: expires,
+        container_profile_id,
     };
     let mut tx = app.db.begin().await?;
     uploaded_files::lock_file(&mut tx, file.id, true).await?;
