@@ -162,6 +162,16 @@ pub fn load_config(path: &Path) -> ServerResult<AgentHubConfig> {
     if let Ok(allow) = std::env::var("AGENTHUB_WEBHOOK_ALLOW_HTTP_FOR_PRIVATE") {
         cfg.webhooks.allow_http_for_private = allow.parse()?;
     }
+    if let Ok(hosts) = std::env::var("AGENTHUB_ALLOWED_INTERNAL_HOSTS") {
+        let parsed: Vec<String> = hosts
+            .split(',')
+            .map(str::trim)
+            .filter(|host| !host.is_empty())
+            .map(str::to_owned)
+            .collect();
+        cfg.ssrf.allowed_internal_hosts = parsed.clone();
+        cfg.webhooks.allowed_internal_hosts = parsed;
+    }
     if let Ok(hosts) = std::env::var("AGENTHUB_WEBHOOK_ALLOWED_INTERNAL_HOSTS") {
         cfg.webhooks.allowed_internal_hosts = hosts
             .split(',')
@@ -174,6 +184,7 @@ pub fn load_config(path: &Path) -> ServerResult<AgentHubConfig> {
         let trimmed = path.trim();
         cfg.webhooks.custom_ca_bundle_path = (!trimmed.is_empty()).then(|| PathBuf::from(trimmed));
     }
+    cfg.validate()?;
     Ok(cfg)
 }
 
@@ -373,6 +384,7 @@ pub(crate) fn app_for_config(cfg: AgentHubConfig, db: PgPool) -> ServerResult<Ap
             ingest_sandbox_ok: false,
             cgroup_v2_ok: false,
             routes: Vec::new(),
+            packs: Vec::new(),
         },
         manifest_validator: manifest_validator()?,
         http_routes: Vec::new(),

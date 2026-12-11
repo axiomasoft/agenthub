@@ -84,6 +84,23 @@ pub enum SandboxPolicy {
     WorkspaceCompute,
 }
 
+pub type SandboxPolicyKind = SandboxPolicy;
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ValidatorSpec {
+    JsonSchema,
+    ExternalCommand { validator_id: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExtraSkill {
+    pub name: String,
+    pub content_md: String,
+    pub sha256: String,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum AccountStatus {
@@ -404,9 +421,21 @@ pub struct JobContext {
     pub allow_retry_on_unknown_outcome: bool,
     #[serde(default)]
     pub traceparent: Option<String>,
+    /// LEGACY: remove in PR 1.3
     pub enable_smeta_validator: bool,
     pub max_repair_turns: u8,
+    /// LEGACY: remove in PR 1.3
     pub methodology_config: Option<MethodologyConfig>,
+    #[serde(default)]
+    pub effective_packs: Vec<String>,
+    #[serde(default)]
+    pub extra_skills: Vec<ExtraSkill>,
+    #[serde(default)]
+    pub validators: Vec<ValidatorSpec>,
+    #[serde(default)]
+    pub validator_config: Option<serde_json::Value>,
+    #[serde(default)]
+    pub repair_prompt_template: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -451,12 +480,22 @@ pub struct AgentPreset {
     pub default_json_schema_path: Option<String>,
     #[serde(default)]
     pub default_json_schema: Option<serde_json::Value>,
+    /// LEGACY: remove in PR 1.3
     #[serde(default)]
     pub enable_smeta_validator: bool,
     #[serde(default)]
     pub max_repair_turns: u8,
+    /// LEGACY: remove in PR 1.3
     #[serde(default)]
     pub methodology_config: Option<MethodologyConfig>,
+    #[serde(default)]
+    pub capability_packs: Vec<String>,
+    #[serde(default)]
+    pub validators: Vec<ValidatorSpec>,
+    #[serde(default)]
+    pub validator_config: Option<serde_json::Value>,
+    #[serde(default)]
+    pub repair_prompt_template: Option<String>,
 }
 
 fn default_empty_json_object() -> serde_json::Value {

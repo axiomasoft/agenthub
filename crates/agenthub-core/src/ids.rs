@@ -3,6 +3,17 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+pub const ID_RE: &str = r"\A[a-z0-9][a-z0-9_-]{0,63}\z";
+
+pub fn is_id(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    (1..=64).contains(&bytes.len())
+        && matches!(bytes[0], b'a'..=b'z' | b'0'..=b'9')
+        && bytes[1..]
+            .iter()
+            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-'))
+}
+
 macro_rules! define_id {
     ($name:ident) => {
         #[derive(
@@ -77,5 +88,20 @@ mod tests {
         check_id!(LeaseId);
         check_id!(AuthSessionId);
         Ok(())
+    }
+
+    #[test]
+    fn is_id_enforces_identifier_contract() {
+        assert!(is_id("document-analysis"));
+        assert!(is_id("a"));
+        assert!(is_id("acme_v1_0"));
+        assert!(is_id(&"a".repeat(64)));
+        assert!(!is_id(""));
+        assert!(!is_id(&"a".repeat(65)));
+        assert!(!is_id("-leading-dash"));
+        assert!(!is_id("_leading_underscore"));
+        assert!(!is_id("UpperCase"));
+        assert!(!is_id("dot.name"));
+        assert!(!is_id("slash/name"));
     }
 }

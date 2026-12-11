@@ -687,3 +687,118 @@ fn compiler_rejects_banned_models() -> TestResult {
     }
     Ok(())
 }
+
+#[test]
+fn warm_session_hashes_isolate_packs_extra_skills_validators_and_prompts() -> TestResult {
+    use crate::models::{ExtraSkill, ValidatorSpec};
+    use std::collections::BTreeMap;
+
+    let mut preset = auditor_preset()?;
+    preset.capability_packs = vec!["document-analysis".into()];
+    preset.validators = vec![ValidatorSpec::JsonSchema];
+    let tenant = tenant();
+    let acc = account(ProviderKind::Agy);
+
+    let base_ctx = CompilePackContext {
+        effective_packs: vec!["document-analysis".into()],
+        pack_versions: BTreeMap::from([("document-analysis".into(), "1.1.0".into())]),
+        extra_skills: vec![ExtraSkill {
+            name: "z-skill".into(),
+            content_md: "# Z".into(),
+            sha256: "a".repeat(64),
+        }],
+        validators: None,
+        validator_config: Some(json!({"mode": "strict", "tolerance": "0.01"})),
+        repair_prompt_template: Some("Fix: {{diagnostics}} ({{attempt}})".into()),
+    };
+    let base =
+        PresetCompiler::compile_with_packs(&acc, &preset, &tenant, &json!({}), 31, &base_ctx)?;
+
+    // Reordering keys in validator_config must preserve hashes.
+    let mut reordered = base_ctx.clone();
+    reordered.validator_config = Some(json!({"tolerance": "0.01", "mode": "strict"}));
+    let same =
+        PresetCompiler::compile_with_packs(&acc, &preset, &tenant, &json!({}), 31, &reordered)?;
+    assert_eq!(base.tool_policy_hash, same.tool_policy_hash);
+    assert_eq!(
+        base.session_compatibility_hash,
+        same.session_compatibility_hash
+    );
+    assert_eq!(base.effective_preset_hash, same.effective_preset_hash);
+
+    // Changing pack, pack version, or extra_skills sha256 changes all 3 hashes.
+    let mut diff_pack = base_ctx.clone();
+    diff_pack.effective_packs = vec!["document-analysis".into(), "extra-pack".into()];
+    let c1 =
+        PresetCompiler::compile_with_packs(&acc, &preset, &tenant, &json!({}), 31, &diff_pack)?;
+    assert_ne!(base.tool_policy_hash, c1.tool_policy_hash);
+    assert_ne!(
+        base.session_compatibility_hash,
+        c1.session_compatibility_hash
+    );
+    assert_ne!(base.effective_preset_hash, c1.effective_preset_hash);
+
+    let mut diff_ver = base_ctx.clone();
+    diff_ver
+        .pack_versions
+        .insert("document-analysis".into(), "1.1.1".into());
+    let c2 = PresetCompiler::compile_with_packs(&acc, &preset, &tenant, &json!({}), 31, &diff_ver)?;
+    assert_ne!(base.tool_policy_hash, c2.tool_policy_hash);
+    assert_ne!(
+        base.session_compatibility_hash,
+        c2.session_compatibility_hash
+    );
+
+    let mut diff_skill = base_ctx.clone();
+    diff_skill.extra_skills[0].sha256 = "b".repeat(64);
+    let c3 =
+        PresetCompiler::compile_with_packs(&acc, &preset, &tenant, &json!({}), 31, &diff_skill)?;
+    assert_ne!(base.tool_policy_hash, c3.tool_policy_hash);
+    assert_ne!(
+        base.session_compatibility_hash,
+        c3.session_compatibility_hash
+    );
+
+    // Changing validators, validator_config value, or repair_prompt_template changes session/effective hashes.
+    let mut diff_val = base_ctx.clone();
+    diff_val.validators = Some(vec![
+        ValidatorSpec::JsonSchema,
+        ValidatorSpec::ExternalCommand {
+            validator_id: "acme_v1".into(),
+        },
+    ]);
+    let c4 = PresetCompiler::compile_with_packs(&acc, &preset, &tenant, &json!({}), 31, &diff_val)?;
+    assert_ne!(
+        base.session_compatibility_hash,
+        c4.session_compatibility_hash
+    );
+    assert_ne!(base.effective_preset_hash, c4.effective_preset_hash);
+
+    let mut diff_vcfg = base_ctx.clone();
+    diff_vcfg.validator_config = Some(json!({"mode": "lenient", "tolerance": "0.01"}));
+    let c5 =
+        PresetCompiler::compile_with_packs(&acc, &preset, &tenant, &json!({}), 31, &diff_vcfg)?;
+    assert_ne!(
+        base.session_compatibility_hash,
+        c5.session_compatibility_hash
+    );
+    assert_ne!(base.effective_preset_hash, c5.effective_preset_hash);
+
+    let mut diff_tmpl = base_ctx;
+    diff_tmpl.repair_prompt_template = Some("Retry {{attempt}}: {{diagnostics}}".into());
+    let c6 =
+        PresetCompiler::compile_with_packs(&acc, &preset, &tenant, &json!({}), 31, &diff_tmpl)?;
+    assert_ne!(
+        base.session_compatibility_hash,
+        c6.session_compatibility_hash
+    );
+    assert_ne!(base.effective_preset_hash, c6.effective_preset_hash);
+
+    // Extra skill appears in agy agent frontmatter after preset skills.
+    let agent_md = base
+        .files_to_stage
+        .get(std::path::Path::new(".agents/agents/preset/agent.md"))
+        .expect("agy agent.md");
+    assert!(agent_md.contains("skills/z-skill"));
+    Ok(())
+}

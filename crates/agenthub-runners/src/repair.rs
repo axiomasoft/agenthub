@@ -457,8 +457,8 @@ pub(crate) fn repair_prompt(diagnostics: &[ValidationDiagnostic]) -> String {
             d.rule,
             d.json_pointer,
             d.source_ref.as_deref().unwrap_or("n/a"),
-            d.expected,
-            d.actual,
+            d.expected.as_deref().unwrap_or("n/a"),
+            d.actual.as_deref().unwrap_or("n/a"),
             d.message
         );
     }
@@ -583,6 +583,11 @@ mod tests {
             enable_smeta_validator: false,
             max_repair_turns: 0,
             methodology_config: None,
+            effective_packs: vec![],
+            extra_skills: vec![],
+            validators: vec![],
+            validator_config: None,
+            repair_prompt_template: None,
         };
         let mut pricing = HashMap::new();
         pricing.insert(

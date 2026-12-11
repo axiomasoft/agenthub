@@ -1,14 +1,18 @@
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, BTreeSet, HashMap},
     net::{IpAddr, SocketAddr},
-    path::PathBuf,
+    path::{Component, Path, PathBuf},
 };
 
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
-use crate::models::{ContractTier, ProviderKind, ReasoningEffort};
 pub use crate::pamws::SchedulerConfig;
+use crate::{
+    errors::DomainError,
+    ids::is_id,
+    models::{ContractTier, ProviderKind, ReasoningEffort, SandboxPolicyKind},
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentHubConfig {
@@ -33,6 +37,137 @@ pub struct AgentHubConfig {
     pub accounts: Vec<DeclarativeAccountConfig>,
     #[serde(default)]
     pub provider_models: Vec<crate::models::ProviderModel>,
+    #[serde(default)]
+    pub capability_packs: BTreeMap<String, CapabilityPackConfig>,
+    #[serde(default)]
+    pub validators: BTreeMap<String, ExternalValidatorConfig>,
+    #[serde(default)]
+    pub ingest: IngestConfig,
+    #[serde(default)]
+    pub jobs: JobsConfig,
+    #[serde(default)]
+    pub ssrf: SsrfConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CapabilityPackConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    pub mount_dir: PathBuf,
+    #[serde(default)]
+    pub skills_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub manifest: Option<PathBuf>,
+    #[serde(default)]
+    pub requires_binaries: Vec<String>,
+    #[serde(default)]
+    pub sandbox_policies: Vec<SandboxPolicyKind>,
+    #[serde(default)]
+    pub required: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ZipProfileFormat {
+    Xlsx,
+    Docx,
+    Ods,
+    OpaqueContainer,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ZipHandling {
+    #[default]
+    PassThrough,
+}
+
+fn default_zip_profile_ratio() -> u32 {
+    100
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ZipContainerProfile {
+    pub id: String,
+    pub format: ZipProfileFormat,
+    pub required_entries: Vec<String>,
+    #[serde(default)]
+    pub skip_prefixes: Vec<String>,
+    #[serde(default = "default_zip_profile_ratio")]
+    pub max_compression_ratio: u32,
+    #[serde(default)]
+    pub allow_nested_archives_in_skipped: bool,
+    #[serde(default)]
+    pub handling: ZipHandling,
+}
+
+fn default_validator_timeout_secs() -> u32 {
+    15
+}
+
+fn default_validator_max_memory_bytes() -> u64 {
+    256 * 1024 * 1024
+}
+
+fn default_validator_max_stdout_bytes() -> u64 {
+    1024 * 1024
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExternalValidatorConfig {
+    pub pack_id: String,
+    pub binary_rel_path: PathBuf,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default = "default_validator_timeout_secs")]
+    pub timeout_secs: u32,
+    #[serde(default = "default_validator_max_memory_bytes")]
+    pub max_memory_bytes: u64,
+    #[serde(default = "default_validator_max_stdout_bytes")]
+    pub max_stdout_bytes: u64,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IngestConfig {
+    #[serde(default)]
+    pub zip_profiles: Vec<ZipContainerProfile>,
+    #[serde(default)]
+    pub docling_url: Option<String>,
+}
+
+fn default_validators_max_parallel() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| (n.get() / 2).max(1))
+        .unwrap_or(1)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JobsConfig {
+    #[serde(default)]
+    pub extra_skills_enabled: bool,
+    #[serde(default = "default_validators_max_parallel")]
+    pub validators_max_parallel: usize,
+}
+
+impl Default for JobsConfig {
+    fn default() -> Self {
+        Self {
+            extra_skills_enabled: false,
+            validators_max_parallel: default_validators_max_parallel(),
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SsrfConfig {
+    #[serde(default)]
+    pub allowed_internal_hosts: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -556,6 +691,306 @@ pub struct HttpFallbackConfig {
 impl CgroupMode {
     #[allow(non_upper_case_globals)]
     pub const FallbackPgroup: Self = Self::FallbackProcessGroup;
+}
+
+impl AgentHubConfig {
+    pub fn validate(&self) -> Result<(), DomainError> {
+        let storage_dirs: Vec<PathBuf> = [
+            &self.storage.data_root,
+            &self.storage.profiles_dir,
+            &self.storage.uploads_dir,
+            &self.storage.files_dir,
+            &self.storage.staging_dir,
+            &self.storage.snapshots_dir,
+            &self.storage.runtime_dir,
+            &self.storage.results_dir,
+            &self.storage.locks_dir,
+            &self.storage.skills_root_dir,
+        ]
+        .into_iter()
+        .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()))
+        .collect();
+
+        let mut canonical_mounts: BTreeMap<String, PathBuf> = BTreeMap::new();
+        for (pack_id, pack) in &self.capability_packs {
+            if !is_id(pack_id) {
+                return Err(DomainError::InvalidRequest(format!(
+                    "invalid capability pack id '{pack_id}'"
+                )));
+            }
+            if !pack.mount_dir.is_absolute() {
+                return Err(DomainError::InvalidRequest(format!(
+                    "pack '{pack_id}' mount_dir must be absolute"
+                )));
+            }
+            let mount_canon = if pack.enabled || pack.mount_dir.exists() {
+                std::fs::canonicalize(&pack.mount_dir).map_err(|e| {
+                    DomainError::InvalidRequest(format!(
+                        "pack '{pack_id}' mount_dir cannot be canonicalized: {e}"
+                    ))
+                })?
+            } else {
+                pack.mount_dir.clone()
+            };
+            if is_forbidden_pack_root(&mount_canon) {
+                return Err(DomainError::InvalidRequest(format!(
+                    "pack '{pack_id}' mount_dir resolves to forbidden system root"
+                )));
+            }
+            for sdir in &storage_dirs {
+                if paths_overlap(&mount_canon, sdir) {
+                    return Err(DomainError::InvalidRequest(format!(
+                        "pack '{pack_id}' mount_dir overlaps storage directory {}",
+                        sdir.display()
+                    )));
+                }
+            }
+            for (other_id, other_mount) in &canonical_mounts {
+                if paths_overlap(&mount_canon, other_mount) {
+                    return Err(DomainError::InvalidRequest(format!(
+                        "pack '{pack_id}' mount_dir overlaps pack '{other_id}'"
+                    )));
+                }
+            }
+            if let Some(skills_dir) = &pack.skills_dir {
+                if !skills_dir.is_absolute() {
+                    return Err(DomainError::InvalidRequest(format!(
+                        "pack '{pack_id}' skills_dir must be absolute"
+                    )));
+                }
+                let skills_canon = if pack.enabled || skills_dir.exists() {
+                    std::fs::canonicalize(skills_dir).map_err(|e| {
+                        DomainError::InvalidRequest(format!(
+                            "pack '{pack_id}' skills_dir cannot be canonicalized: {e}"
+                        ))
+                    })?
+                } else {
+                    skills_dir.clone()
+                };
+                if is_forbidden_pack_root(&skills_canon) {
+                    return Err(DomainError::InvalidRequest(format!(
+                        "pack '{pack_id}' skills_dir resolves to forbidden system root"
+                    )));
+                }
+            }
+            if let Some(manifest) = &pack.manifest {
+                if !manifest.is_absolute() {
+                    return Err(DomainError::InvalidRequest(format!(
+                        "pack '{pack_id}' manifest must be absolute"
+                    )));
+                }
+                let manifest_canon = if pack.enabled || manifest.exists() {
+                    std::fs::canonicalize(manifest).map_err(|e| {
+                        DomainError::InvalidRequest(format!(
+                            "pack '{pack_id}' manifest cannot be canonicalized: {e}"
+                        ))
+                    })?
+                } else {
+                    manifest.clone()
+                };
+                if is_forbidden_pack_root(&manifest_canon) {
+                    return Err(DomainError::InvalidRequest(format!(
+                        "pack '{pack_id}' manifest resolves to forbidden system root"
+                    )));
+                }
+            }
+            canonical_mounts.insert(pack_id.clone(), mount_canon);
+        }
+
+        for (validator_id, val) in &self.validators {
+            if !is_id(validator_id) {
+                return Err(DomainError::InvalidRequest(format!(
+                    "invalid validator id '{validator_id}'"
+                )));
+            }
+            let Some(pack) = self.capability_packs.get(&val.pack_id) else {
+                return Err(DomainError::InvalidRequest(format!(
+                    "validator '{validator_id}' references unknown pack '{}'",
+                    val.pack_id
+                )));
+            };
+            if val.binary_rel_path.as_os_str().is_empty()
+                || val.binary_rel_path.is_absolute()
+                || !val
+                    .binary_rel_path
+                    .components()
+                    .all(|c| matches!(c, Component::Normal(_)))
+            {
+                return Err(DomainError::InvalidRequest(format!(
+                    "validator '{validator_id}' binary_rel_path must be a clean relative path"
+                )));
+            }
+            if val.args.len() > 32 || val.args.iter().any(|a| a.contains('\0')) {
+                return Err(DomainError::InvalidRequest(format!(
+                    "validator '{validator_id}' args invalid"
+                )));
+            }
+            if !(1..=120).contains(&val.timeout_secs) {
+                return Err(DomainError::InvalidRequest(format!(
+                    "validator '{validator_id}' timeout_secs must be 1..=120"
+                )));
+            }
+            if !(16 * 1024 * 1024..=2 * 1024 * 1024 * 1024).contains(&val.max_memory_bytes) {
+                return Err(DomainError::InvalidRequest(format!(
+                    "validator '{validator_id}' max_memory_bytes out of bounds"
+                )));
+            }
+            if val.max_stdout_bytes == 0 || val.max_stdout_bytes > 1024 * 1024 {
+                return Err(DomainError::InvalidRequest(format!(
+                    "validator '{validator_id}' max_stdout_bytes must be 1..=1MiB"
+                )));
+            }
+            if pack.enabled
+                && let Some(mount_canon) = canonical_mounts.get(&val.pack_id)
+            {
+                let bin_path = std::fs::canonicalize(mount_canon.join(&val.binary_rel_path))
+                    .map_err(|e| {
+                        DomainError::InvalidRequest(format!(
+                            "validator '{validator_id}' binary cannot be canonicalized: {e}"
+                        ))
+                    })?;
+                if !bin_path.starts_with(mount_canon) {
+                    return Err(DomainError::InvalidRequest(format!(
+                        "validator '{validator_id}' binary escapes pack mount_dir"
+                    )));
+                }
+                let meta = std::fs::metadata(&bin_path).map_err(|e| {
+                    DomainError::InvalidRequest(format!(
+                        "validator '{validator_id}' binary metadata error: {e}"
+                    ))
+                })?;
+                if !meta.is_file() {
+                    return Err(DomainError::InvalidRequest(format!(
+                        "validator '{validator_id}' binary is not a regular file"
+                    )));
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let mode = meta.permissions().mode();
+                    if mode & 0o111 == 0 || mode & 0o022 != 0 {
+                        return Err(DomainError::InvalidRequest(format!(
+                            "validator '{validator_id}' binary permissions must be executable and not group/world-writable"
+                        )));
+                    }
+                }
+            }
+        }
+
+        validate_host_zip_profiles(&self.ingest.zip_profiles, &self.ingest_limits)?;
+
+        for hosts in [
+            &self.webhooks.allowed_internal_hosts,
+            &self.ssrf.allowed_internal_hosts,
+        ] {
+            if hosts.len() > 32 {
+                return Err(DomainError::InvalidRequest(
+                    "allowed_internal_hosts exceeds maximum of 32 entries".into(),
+                ));
+            }
+            for host in hosts {
+                if !is_valid_rfc1123_hostname(host) {
+                    return Err(DomainError::InvalidRequest(format!(
+                        "invalid allowed_internal_hosts entry '{host}'"
+                    )));
+                }
+            }
+        }
+
+        Ok(())
+    }
+}
+
+fn is_forbidden_pack_root(path: &Path) -> bool {
+    matches!(
+        path.to_str(),
+        Some("/" | "/proc" | "/sys" | "/dev" | "/etc" | "/home" | "/root" | "/tmp")
+    )
+}
+
+fn paths_overlap(a: &Path, b: &Path) -> bool {
+    a.starts_with(b) || b.starts_with(a)
+}
+
+pub fn is_valid_rfc1123_hostname(host: &str) -> bool {
+    if host.is_empty() || host.len() > 253 || host.contains('*') || host.contains('/') {
+        return false;
+    }
+    host.split('.').all(|label| {
+        let bytes = label.as_bytes();
+        (1..=63).contains(&bytes.len())
+            && bytes.first().is_some_and(u8::is_ascii_alphanumeric)
+            && bytes.last().is_some_and(u8::is_ascii_alphanumeric)
+            && bytes
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+    })
+}
+
+fn validate_host_zip_profiles(
+    profiles: &[ZipContainerProfile],
+    limits: &IngestLimits,
+) -> Result<(), DomainError> {
+    const BUILTIN_IDS: [&str; 3] = ["ooxml_xlsx", "ooxml_docx", "odf_ods"];
+    let mut ids = BTreeSet::new();
+    let mut entry_sets: Vec<BTreeSet<&str>> = Vec::new();
+    for profile in profiles {
+        if !is_id(&profile.id) {
+            return Err(DomainError::InvalidRequest(format!(
+                "invalid zip profile id '{}'",
+                profile.id
+            )));
+        }
+        if BUILTIN_IDS.contains(&profile.id.as_str()) || !ids.insert(profile.id.as_str()) {
+            return Err(DomainError::InvalidRequest(format!(
+                "duplicate or reserved zip profile id '{}'",
+                profile.id
+            )));
+        }
+        if profile.format != ZipProfileFormat::OpaqueContainer {
+            return Err(DomainError::InvalidRequest(format!(
+                "host zip profile '{}' must use format 'opaque_container'",
+                profile.id
+            )));
+        }
+        if profile.required_entries.is_empty() || profile.required_entries.len() > 16 {
+            return Err(DomainError::InvalidRequest(format!(
+                "zip profile '{}' required_entries must have 1..=16 entries",
+                profile.id
+            )));
+        }
+        if u64::from(profile.max_compression_ratio) > limits.max_zip_compression_ratio {
+            return Err(DomainError::InvalidRequest(format!(
+                "zip profile '{}' max_compression_ratio exceeds ingest limit",
+                profile.id
+            )));
+        }
+        for prefix in &profile.skip_prefixes {
+            if prefix == "/"
+                || !prefix.ends_with('/')
+                || prefix.contains("..")
+                || prefix.contains('\0')
+            {
+                return Err(DomainError::InvalidRequest(format!(
+                    "zip profile '{}' has invalid skip_prefix '{prefix}'",
+                    profile.id
+                )));
+            }
+        }
+        let set: BTreeSet<&str> = profile
+            .required_entries
+            .iter()
+            .map(String::as_str)
+            .collect();
+        if entry_sets.contains(&set) {
+            return Err(DomainError::InvalidRequest(format!(
+                "zip profile '{}' duplicates required_entries of another profile",
+                profile.id
+            )));
+        }
+        entry_sets.push(set);
+    }
+    Ok(())
 }
 
 #[cfg(test)]

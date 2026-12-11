@@ -73,6 +73,7 @@ hex          = "0.4"
 subtle       = "2.6"
 rand         = "0.8"
 url          = "2.5"
+unicode-normalization = "0.1"
 
 # Нативный парсинг таблиц Excel (.xlsx/.xls/.xlsb), ZIP pre-scan и XML-схем Минстроя (.xml/.gge)
 # calamine =0.26.1 зафиксирован под верифицированный API (worksheet_merge_cells / load_merged_regions / merged_regions_by_sheet)

@@ -134,8 +134,8 @@ fn push_overflow(
         rule: "decimal_overflow".into(),
         json_pointer: ptr,
         source_ref,
-        expected: "bounded Decimal without overflow".into(),
-        actual: op.into(),
+        expected: Some("bounded Decimal without overflow".into()),
+        actual: Some(op.into()),
         message: format!("Переполнение десятичной арифметики при операции {op}"),
     });
 }
@@ -162,8 +162,8 @@ pub fn validate_smeta_against_source(
                 rule: "unknown_finding_source_ref".into(),
                 json_pointer: format!("/findings/{i}/source_ref"),
                 source_ref: Some(reference.clone()),
-                expected: "known section or line ref from source_index.json".into(),
-                actual: reference.clone(),
+                expected: Some("known section or line ref from source_index.json".into()),
+                actual: Some(reference.clone()),
                 message: "Замечание ссылается на неизвестный раздел или позицию".into(),
             });
         }
@@ -174,8 +174,8 @@ pub fn validate_smeta_against_source(
             rule: "methodology_version_mismatch".into(),
             json_pointer: "/methodology_version".into(),
             source_ref: None,
-            expected: cfg.version.clone(),
-            actual: output.methodology_version.clone(),
+            expected: Some(cfg.version.clone()),
+            actual: Some(output.methodology_version.clone()),
             message: "Несоответствие версии методики расчёта".into(),
         });
     }
@@ -185,8 +185,8 @@ pub fn validate_smeta_against_source(
             rule: "empty_sections_for_non_empty_source".into(),
             json_pointer: "/sections".into(),
             source_ref: None,
-            expected: format!("{} source line(s)", source.expected_lines.len()),
-            actual: "0 sections".into(),
+            expected: Some(format!("{} source line(s)", source.expected_lines.len())),
+            actual: Some("0 sections".into()),
             message: "Модель вернула пустой список разделов по непустой исходной смете".into(),
         });
     }
@@ -201,8 +201,8 @@ pub fn validate_smeta_against_source(
                 rule: "duplicate_section_source_ref".into(),
                 json_pointer: format!("{sec_ptr}/source_ref"),
                 source_ref: Some(sec.source_ref.clone()),
-                expected: "unique section source_ref".into(),
-                actual: sec.source_ref.clone(),
+                expected: Some("unique section source_ref".into()),
+                actual: Some(sec.source_ref.clone()),
                 message: "Дублирование раздела исходной сметы".into(),
             });
         }
@@ -218,8 +218,8 @@ pub fn validate_smeta_against_source(
                     rule: "section_id_mismatch".into(),
                     json_pointer: format!("{sec_ptr}/section_id"),
                     source_ref: Some(sec.source_ref.clone()),
-                    expected: src_sec.section_id.clone(),
-                    actual: sec.section_id.clone(),
+                    expected: Some(src_sec.section_id.clone()),
+                    actual: Some(sec.section_id.clone()),
                     message: "Идентификатор раздела не совпадает с source_index".into(),
                 });
             }
@@ -228,8 +228,8 @@ pub fn validate_smeta_against_source(
                     rule: "source_limited_charges_mismatch".into(),
                     json_pointer: format!("{sec_ptr}/limited_charges_total"),
                     source_ref: Some(sec.source_ref.clone()),
-                    expected: src_sec.limited_charges_total.to_string(),
-                    actual: sec.limited_charges_total.to_string(),
+                    expected: Some(src_sec.limited_charges_total.to_string()),
+                    actual: Some(sec.limited_charges_total.to_string()),
                     message: "Лимитированные начисления раздела изменены относительно источника"
                         .into(),
                 });
@@ -239,8 +239,8 @@ pub fn validate_smeta_against_source(
                     rule: "source_section_total_mismatch".into(),
                     json_pointer: format!("{sec_ptr}/document_reported_section_total"),
                     source_ref: Some(sec.source_ref.clone()),
-                    expected: src_sec.document_reported_section_total.to_string(),
-                    actual: sec.document_reported_section_total.to_string(),
+                    expected: Some(src_sec.document_reported_section_total.to_string()),
+                    actual: Some(sec.document_reported_section_total.to_string()),
                     message: "Сумма раздела документа изменена относительно исходного индекса"
                         .into(),
                 });
@@ -255,8 +255,8 @@ pub fn validate_smeta_against_source(
                 rule: "unknown_section_source_ref".into(),
                 json_pointer: format!("{sec_ptr}/source_ref"),
                 source_ref: Some(sec.source_ref.clone()),
-                expected: "known section ref from source_index.json".into(),
-                actual: sec.source_ref.clone(),
+                expected: Some("known section ref from source_index.json".into()),
+                actual: Some(sec.source_ref.clone()),
                 message: "Ссылка на раздел отсутствует в доверенном source_index.json".into(),
             });
             (
@@ -274,8 +274,8 @@ pub fn validate_smeta_against_source(
                     rule: "duplicate_source_ref".into(),
                     json_pointer: format!("{line_ptr}/source_ref"),
                     source_ref: Some(line.source_ref.clone()),
-                    expected: "unique source_ref".into(),
-                    actual: line.source_ref.clone(),
+                    expected: Some("unique source_ref".into()),
+                    actual: Some(line.source_ref.clone()),
                     message: "Дублирование исходной позиции сметы".into(),
                 });
             }
@@ -288,8 +288,8 @@ pub fn validate_smeta_against_source(
                         rule: "line_wrong_section".into(),
                         json_pointer: format!("{line_ptr}/source_ref"),
                         source_ref: Some(line.source_ref.clone()),
-                        expected: src_line.section_id.clone(),
-                        actual: sec.section_id.clone(),
+                        expected: Some(src_line.section_id.clone()),
+                        actual: Some(sec.section_id.clone()),
                         message: "Позиция перемещена в чужой раздел сметы".into(),
                     });
                 }
@@ -298,8 +298,8 @@ pub fn validate_smeta_against_source(
                         rule: "position_no_mismatch".into(),
                         json_pointer: format!("{line_ptr}/position_no"),
                         source_ref: Some(line.source_ref.clone()),
-                        expected: src_line.position_no.clone(),
-                        actual: line.position_no.clone(),
+                        expected: Some(src_line.position_no.clone()),
+                        actual: Some(line.position_no.clone()),
                         message: "Номер позиции изменён относительно исходной сметы".into(),
                     });
                 }
@@ -335,8 +335,8 @@ pub fn validate_smeta_against_source(
                             rule: rule.into(),
                             json_pointer: format!("{line_ptr}/{field}"),
                             source_ref: Some(line.source_ref.clone()),
-                            expected: exp_v.to_string(),
-                            actual: actual_v.to_string(),
+                            expected: Some(exp_v.to_string()),
+                            actual: Some(actual_v.to_string()),
                             message: format!("Поле {field} не совпадает с исходным документом"),
                         });
                     }
@@ -355,8 +355,8 @@ pub fn validate_smeta_against_source(
                     rule: "unknown_line_source_ref".into(),
                     json_pointer: format!("{line_ptr}/source_ref"),
                     source_ref: Some(line.source_ref.clone()),
-                    expected: "known line ref from source_index.json".into(),
-                    actual: line.source_ref.clone(),
+                    expected: Some("known line ref from source_index.json".into()),
+                    actual: Some(line.source_ref.clone()),
                     message: "Выдуманная или отсутствующая в source_index.json ссылка на позицию"
                         .into(),
                 });
@@ -389,8 +389,8 @@ pub fn validate_smeta_against_source(
                     rule: "line_recalculation_error".into(),
                     json_pointer: format!("{line_ptr}/recalculated_total"),
                     source_ref: Some(line.source_ref.clone()),
-                    expected: expected_line.to_string(),
-                    actual: line.recalculated_total.to_string(),
+                    expected: Some(expected_line.to_string()),
+                    actual: Some(line.recalculated_total.to_string()),
                     message: format!("Ошибка пересчёта модели в позиции {}", line.position_no),
                 }),
                 None => push_overflow(
@@ -419,8 +419,8 @@ pub fn validate_smeta_against_source(
                     rule: "discrepancy_delta_mismatch".into(),
                     json_pointer: format!("{line_ptr}/discrepancy_delta"),
                     source_ref: Some(line.source_ref.clone()),
-                    expected: expected_delta.to_string(),
-                    actual: line.discrepancy_delta.to_string(),
+                    expected: Some(expected_delta.to_string()),
+                    actual: Some(line.discrepancy_delta.to_string()),
                     message:
                         "discrepancy_delta не равен document_reported_total - recalculated_total"
                             .into(),
@@ -440,8 +440,8 @@ pub fn validate_smeta_against_source(
                     rule: "source_discrepancy_flag_mismatch".into(),
                     json_pointer: format!("{line_ptr}/source_discrepancy"),
                     source_ref: Some(line.source_ref.clone()),
-                    expected: line_has_diff.to_string(),
-                    actual: line.source_discrepancy.to_string(),
+                    expected: Some(line_has_diff.to_string()),
+                    actual: Some(line.source_discrepancy.to_string()),
                     message: "Флаг source_discrepancy противоречит дельте строки".into(),
                 });
             }
@@ -474,8 +474,8 @@ pub fn validate_smeta_against_source(
                 rule: "section_total_mismatch".into(),
                 json_pointer: format!("{sec_ptr}/recalculated_section_total"),
                 source_ref: Some(sec.source_ref.clone()),
-                expected: expected_section.to_string(),
-                actual: sec.recalculated_section_total.to_string(),
+                expected: Some(expected_section.to_string()),
+                actual: Some(sec.recalculated_section_total.to_string()),
                 message: format!(
                     "Итог раздела {} не сходится с независимым пересчётом",
                     sec.section_id
@@ -499,8 +499,8 @@ pub fn validate_smeta_against_source(
                         rule: "section_source_discrepancy_flag_mismatch".into(),
                         json_pointer: format!("{sec_ptr}/source_discrepancy"),
                         source_ref: Some(sec.source_ref.clone()),
-                        expected: sec_has_diff.to_string(),
-                        actual: sec.source_discrepancy.to_string(),
+                        expected: Some(sec_has_diff.to_string()),
+                        actual: Some(sec.source_discrepancy.to_string()),
                         message: "Флаг source_discrepancy раздела не совпадает с дельтой".into(),
                     });
                 }
@@ -531,8 +531,8 @@ pub fn validate_smeta_against_source(
                 rule: "missing_source_section".into(),
                 json_pointer: "/sections".into(),
                 source_ref: Some(missing_sec.clone()),
-                expected: missing_sec.clone(),
-                actual: "omitted".into(),
+                expected: Some(missing_sec.clone()),
+                actual: Some("omitted".into()),
                 message: format!("Раздел исходной сметы {missing_sec} пропущен в ответе модели"),
             });
         }
@@ -545,8 +545,8 @@ pub fn validate_smeta_against_source(
                     .get(expected_line.section_id.as_str())
                     .map_or_else(|| "/sections".into(), |i| format!("/sections/{i}/lines")),
                 source_ref: Some(missing_ref.clone()),
-                expected: missing_ref.clone(),
-                actual: "omitted".into(),
+                expected: Some(missing_ref.clone()),
+                actual: Some("omitted".into()),
                 message: format!("Позиция исходной сметы {missing_ref} пропущена в ответе модели"),
             });
         }
@@ -574,8 +574,8 @@ pub fn validate_smeta_against_source(
             rule: "missing_source_grand_total".into(),
             json_pointer: "/summary/document_reported_grand_total".into(),
             source_ref: None,
-            expected: "non-null expected_document_grand_total in source_index.json".into(),
-            actual: "null".into(),
+            expected: Some("non-null expected_document_grand_total in source_index.json".into()),
+            actual: Some("null".into()),
             message:
                 "Отсутствует доверенный итог документа в source_index.json — сверка невозможна"
                     .into(),
@@ -588,8 +588,8 @@ pub fn validate_smeta_against_source(
             rule: "source_grand_total_mismatch".into(),
             json_pointer: "/summary/document_reported_grand_total".into(),
             source_ref: None,
-            expected: expected_doc_grand.to_string(),
-            actual: output.summary.document_reported_grand_total.to_string(),
+            expected: Some(expected_doc_grand.to_string()),
+            actual: Some(output.summary.document_reported_grand_total.to_string()),
             message: "Итог исходного документа изменён относительно source_index".into(),
         });
     }
@@ -622,8 +622,8 @@ pub fn validate_smeta_against_source(
                 rule: rule.into(),
                 json_pointer: ptr.into(),
                 source_ref: None,
-                expected: exp_v.to_string(),
-                actual: actual_v.to_string(),
+                expected: Some(exp_v.to_string()),
+                actual: Some(actual_v.to_string()),
                 message: msg.into(),
             }),
             None => push_overflow(&mut diags, ptr.into(), None, rule),
@@ -639,8 +639,8 @@ pub fn validate_smeta_against_source(
                     rule: "summary_source_discrepancy_flag_mismatch".into(),
                     json_pointer: "/summary/source_discrepancy".into(),
                     source_ref: None,
-                    expected: grand_has_diff.to_string(),
-                    actual: output.summary.source_discrepancy.to_string(),
+                    expected: Some(grand_has_diff.to_string()),
+                    actual: Some(output.summary.source_discrepancy.to_string()),
                     message: "Флаг source_discrepancy сводки противоречит дельте итога".into(),
                 });
             }
@@ -712,8 +712,8 @@ fn invalid_response(rule: &str, pointer: String, message: String) -> ValidationD
         rule: rule.into(),
         json_pointer: pointer,
         source_ref: None,
-        expected: "smeta_audit_result.v1".into(),
-        actual: "invalid response".into(),
+        expected: Some("smeta_audit_result.v1".into()),
+        actual: Some("invalid response".into()),
         message,
     }
 }

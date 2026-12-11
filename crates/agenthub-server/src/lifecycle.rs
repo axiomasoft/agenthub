@@ -234,6 +234,7 @@ pub async fn load_preset_schema(
 pub fn host_ready(cfg: &AgentHubConfig, report: &PreflightReport) -> bool {
     report.bwrap_ok
         && report.ingest_sandbox_ok
+        && report.packs.iter().all(|p| !p.required || p.ok)
         && (cfg.sandbox.cgroup_mode != CgroupMode::StrictV2 || report.cgroup_v2_ok)
 }
 
@@ -281,7 +282,9 @@ pub async fn preflight(
         timeout: Duration::from_secs(cfg.timeouts.probe_rpc_timeout_secs),
     };
     if host_only {
-        return Ok(checker.host_only().await);
+        let mut report = checker.host_only().await;
+        report.packs = agenthub_sandbox::preflight::check_packs(&cfg.capability_packs);
+        return Ok(report);
     }
 
     let scratch = tempfile::tempdir_in(&cfg.storage.runtime_dir)?;
@@ -371,6 +374,7 @@ pub async fn preflight(
         }
     }
     let mut report = checker.run(&probes, &CliProbeExecutor).await;
+    report.packs = agenthub_sandbox::preflight::check_packs(&cfg.capability_packs);
     report.routes.extend(failures);
     Ok(report)
 }
@@ -953,6 +957,7 @@ mod tests {
                 ingest_sandbox_ok: false,
                 cgroup_v2_ok: false,
                 routes: Vec::new(),
+                packs: Vec::new(),
             },
             manifest_validator: crate::manifest_validator()?,
             http_routes: Vec::new(),

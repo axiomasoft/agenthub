@@ -81,5 +81,10 @@ pub fn job() -> JobContext {
         enable_smeta_validator: false,
         max_repair_turns: 0,
         methodology_config: None,
+        effective_packs: vec![],
+        extra_skills: vec![],
+        validators: vec![],
+        validator_config: None,
+        repair_prompt_template: None,
     }
 }

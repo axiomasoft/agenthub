@@ -135,6 +135,11 @@ exec bash "$dir/bundle/cli" "$@"
             enable_smeta_validator: true,
             max_repair_turns: 1,
             methodology_config: None,
+            effective_packs: vec![],
+            extra_skills: vec![],
+            validators: vec![],
+            validator_config: None,
+            repair_prompt_template: None,
         };
         let preset: AgentPreset = serde_json::from_value(
             json!({"slug":"audit","title":"audit","version":1,"system_prompt":"audit","preferred_models":{name:"gemini-2.5-pro"},"reasoning_effort":"low","max_reasoning_effort":"high","sandbox_policy":"doc_read","allowed_tools":[],"default_json_schema":{"type":"object"},"enable_smeta_validator":true,"max_repair_turns":1}),
@@ -201,8 +206,8 @@ impl ResponseValidator for StubResponseValidator {
             rule: "stub".into(),
             json_pointer: "/summary/recalculated_subtotal".into(),
             source_ref: Some("ЛСР!H15".into()),
-            expected: "12000.00".into(),
-            actual: "invalid".into(),
+            expected: Some("12000.00".into()),
+            actual: Some("invalid".into()),
             message: "check total".into(),
         }])
     }

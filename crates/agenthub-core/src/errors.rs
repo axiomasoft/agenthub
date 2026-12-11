@@ -17,9 +17,12 @@ pub enum TimeoutStage {
 pub struct ValidationDiagnostic {
     pub rule: String,
     pub json_pointer: String,
+    #[serde(default)]
     pub source_ref: Option<String>,
-    pub expected: String,
-    pub actual: String,
+    #[serde(default)]
+    pub expected: Option<String>,
+    #[serde(default)]
+    pub actual: Option<String>,
     pub message: String,
 }
 
@@ -73,6 +76,10 @@ pub enum DomainError {
     ValidationFailed {
         diagnostics: Vec<ValidationDiagnostic>,
     },
+    #[error("validator unavailable: {0}")]
+    ValidatorUnavailable(String),
+    #[error("validator execution failed: {0}")]
+    ValidatorExecutionFailed(String),
 
     #[error("storage fault: {0}")]
     StorageFault(String),
@@ -88,12 +95,15 @@ impl DomainError {
             Self::PolicyDenied(_) => 403,
             Self::NotFound(_) => 404,
             Self::Conflict(_) | Self::IdempotencyConflict(_) => 409,
-            Self::ValidationFailed { .. } => 422,
+            Self::ValidationFailed { .. } | Self::ValidatorUnavailable(_) => 422,
             Self::QuotaExhausted { .. } => 429,
             Self::Cancelled => 499,
             Self::Internal(_) => 500,
             Self::UnimplementedParameter(_) => 501,
-            Self::UnknownOutcome(_) | Self::SandboxFault(_) | Self::RepairRouteFault(_) => 502,
+            Self::UnknownOutcome(_)
+            | Self::SandboxFault(_)
+            | Self::RepairRouteFault(_)
+            | Self::ValidatorExecutionFailed(_) => 502,
             Self::NoEligibleRoute(_)
             | Self::PoolBusy { .. }
             | Self::AuthRequired
@@ -127,6 +137,8 @@ impl DomainError {
             Self::SandboxFault(_) => "sandbox_fault",
             Self::RepairRouteFault(_) => "repair_route_fault",
             Self::ValidationFailed { .. } => "validation_failed",
+            Self::ValidatorUnavailable(_) => "validator_unavailable",
+            Self::ValidatorExecutionFailed(_) => "validator_execution_failed",
             Self::StorageFault(_) => "storage_fault",
             Self::Internal(_) => "internal",
         }

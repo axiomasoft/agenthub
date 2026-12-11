@@ -13,6 +13,7 @@ use std::{
     },
     path::{Component, Path, PathBuf},
 };
+use unicode_normalization::UnicodeNormalization;
 use uuid::Uuid;
 
 pub struct AttemptDirs {
@@ -111,6 +112,14 @@ fn inventory(dir: &File, prefix: &Path, files: &mut HashSet<PathBuf>) -> io::Res
             continue;
         }
         let path = prefix.join(name);
+        let normalized_lower: String = name
+            .to_string_lossy()
+            .nfc()
+            .collect::<String>()
+            .to_ascii_lowercase();
+        if normalized_lower == ".skills" || normalized_lower == "validator_config.json" {
+            return Err(invalid("reserved preset name in staging"));
+        }
         if matches!(
             name.to_str(),
             Some(
@@ -336,6 +345,35 @@ fn thaw(path: &Path) {
             if entry.file_type().is_ok_and(|t| t.is_dir()) {
                 thaw(&entry.path());
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn inventory_rejects_reserved_skills_and_validator_config_case_insensitive_at_any_depth() {
+        for rel in [
+            ".skills/x/SKILL.md",
+            "raw/.SKILLS/c",
+            "normalized/sub/.Skills/d",
+            "validator_config.json",
+            "raw/sub/Validator_Config.json",
+        ] {
+            let tmp = tempdir().expect("tempdir");
+            let path = tmp.path().join(rel);
+            fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+            fs::write(&path, b"evil").expect("write");
+            let root = File::from(
+                at::open(tmp.path(), OPEN | OFlags::DIRECTORY, Mode::empty()).expect("open"),
+            );
+            let mut files = HashSet::new();
+            let err =
+                inventory(&root, Path::new(""), &mut files).expect_err("must reject reserved name");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "rel={rel}");
         }
     }
 }

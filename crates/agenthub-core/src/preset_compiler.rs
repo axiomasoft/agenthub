@@ -8,7 +8,8 @@ use crate::{
     config::IngestLimits,
     errors::DomainError,
     models::{
-        AccountPolicy, AgentPreset, ProviderKind, ReasoningEffort, RoutingPolicy, SandboxPolicy,
+        AccountPolicy, AgentPreset, ExtraSkill, ProviderKind, ReasoningEffort, RoutingPolicy,
+        SandboxPolicy, ValidatorSpec,
     },
     validation::validate_json_schema,
 };
@@ -73,6 +74,29 @@ impl TryFrom<&Value> for PerRequestOverrides {
     }
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CompilePackContext {
+    pub effective_packs: Vec<String>,
+    pub pack_versions: BTreeMap<String, String>,
+    pub extra_skills: Vec<ExtraSkill>,
+    pub validators: Option<Vec<ValidatorSpec>>,
+    pub validator_config: Option<Value>,
+    pub repair_prompt_template: Option<String>,
+}
+
+impl CompilePackContext {
+    pub fn from_preset(preset: &AgentPreset) -> Self {
+        Self {
+            effective_packs: preset.capability_packs.clone(),
+            pack_versions: BTreeMap::new(),
+            extra_skills: Vec::new(),
+            validators: None,
+            validator_config: None,
+            repair_prompt_template: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct CompiledPreset {
     pub provider: ProviderKind,
@@ -83,6 +107,8 @@ pub struct CompiledPreset {
     pub routing_hint: Option<ProviderKind>,
     pub allowed_tools: Vec<String>,
     pub skills_enabled: Vec<String>,
+    pub effective_packs: Vec<String>,
+    pub extra_skills: Vec<ExtraSkill>,
     pub mcp_servers: Value,
     pub json_schema: Option<Value>,
     /// Paths are relative to the workspace snapshot root.
@@ -149,6 +175,34 @@ impl PresetCompiler {
             timeout,
             Some(target),
             token_cap,
+            &CompilePackContext::from_preset(preset),
+        )
+    }
+
+    pub fn compile_for_target_with_packs(
+        account: &AccountPolicy,
+        preset: &AgentPreset,
+        tenant: &TenantContext,
+        overrides: &Value,
+        target: &crate::models::CatalogTarget,
+        token_cap: Option<u32>,
+        timeout: u64,
+        pack_ctx: &CompilePackContext,
+    ) -> Result<CompiledPreset, DomainError> {
+        if account.account_id != target.account_id || account.provider != target.provider {
+            return Err(DomainError::PolicyDenied(
+                "catalog target does not match account".into(),
+            ));
+        }
+        Self::compile_effective(
+            account,
+            preset,
+            tenant,
+            overrides,
+            timeout,
+            Some(target),
+            token_cap,
+            pack_ctx,
         )
     }
 
@@ -167,9 +221,31 @@ impl PresetCompiler {
             print_timeout_secs,
             None,
             None,
+            &CompilePackContext::from_preset(preset),
         )
     }
 
+    pub fn compile_with_packs(
+        account: &AccountPolicy,
+        preset: &AgentPreset,
+        tenant: &TenantContext,
+        raw_overrides: &Value,
+        print_timeout_secs: u64,
+        pack_ctx: &CompilePackContext,
+    ) -> Result<CompiledPreset, DomainError> {
+        Self::compile_effective(
+            account,
+            preset,
+            tenant,
+            raw_overrides,
+            print_timeout_secs,
+            None,
+            None,
+            pack_ctx,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn compile_effective(
         account: &AccountPolicy,
         preset: &AgentPreset,
@@ -178,6 +254,7 @@ impl PresetCompiler {
         print_timeout_secs: u64,
         target: Option<&crate::models::CatalogTarget>,
         token_cap: Option<u32>,
+        pack_ctx: &CompilePackContext,
     ) -> Result<CompiledPreset, DomainError> {
         let overrides = PerRequestOverrides::try_from(raw_overrides)?;
         let provider = account.provider;
@@ -343,7 +420,12 @@ impl PresetCompiler {
             ProviderKind::Agy => {
                 files.insert(
                     ".agents/agents/preset/agent.md".into(),
-                    agy_agent(preset, &allowed_tools, &system_prompt)?,
+                    agy_agent(
+                        preset,
+                        &allowed_tools,
+                        &system_prompt,
+                        &pack_ctx.extra_skills,
+                    )?,
                 );
                 files.insert("AGENTS.md".into(), project_instructions.clone());
                 let mut args = argv(["-p", BOOTSTRAP_PROMPT]);
@@ -494,7 +576,46 @@ impl PresetCompiler {
             _ => (None, None),
         };
 
-        let tool_policy_hash = sha256(&(provider, sandbox, &allowed_tools, skills, &mcp_servers))?;
+        let mut skills_sorted = skills.clone();
+        skills_sorted.sort_unstable();
+        let mut effective_packs_sorted = pack_ctx.effective_packs.clone();
+        effective_packs_sorted.sort_unstable();
+        effective_packs_sorted.dedup();
+        let pack_versions: Vec<(&String, Option<&String>)> = effective_packs_sorted
+            .iter()
+            .map(|id| (id, pack_ctx.pack_versions.get(id)))
+            .collect();
+        let mut extra_skills_name_sha_sorted: Vec<(&str, &str)> = pack_ctx
+            .extra_skills
+            .iter()
+            .map(|s| (s.name.as_str(), s.sha256.as_str()))
+            .collect();
+        extra_skills_name_sha_sorted.sort_unstable();
+        let mut validators_sorted = pack_ctx
+            .validators
+            .clone()
+            .unwrap_or_else(|| preset.validators.clone());
+        validators_sorted.sort();
+        let canonical_validator_config = pack_ctx
+            .validator_config
+            .clone()
+            .or_else(|| preset.validator_config.clone())
+            .map(canonical_json);
+        let effective_repair_prompt = pack_ctx
+            .repair_prompt_template
+            .as_deref()
+            .or(preset.repair_prompt_template.as_deref());
+
+        let tool_policy_hash = sha256(&(
+            provider,
+            sandbox,
+            &allowed_tools,
+            &skills_sorted,
+            &mcp_servers,
+            &effective_packs_sorted,
+            &pack_versions,
+            &extra_skills_name_sha_sorted,
+        ))?;
         let mut stable_files = files.clone();
         stable_files.remove(std::path::Path::new("task_instructions.md"));
         let session_compatibility_hash = sha256(&(
@@ -511,6 +632,9 @@ impl PresetCompiler {
             preset.enable_smeta_validator,
             preset.max_repair_turns,
             &preset.methodology_config,
+            &validators_sorted,
+            &canonical_validator_config,
+            effective_repair_prompt,
         ))?;
         let effective_preset_hash = sha256(&(
             &preset.slug,
@@ -525,6 +649,9 @@ impl PresetCompiler {
             preset.enable_smeta_validator,
             preset.max_repair_turns,
             &preset.methodology_config,
+            &validators_sorted,
+            &canonical_validator_config,
+            effective_repair_prompt,
         ))?;
 
         Ok(CompiledPreset {
@@ -536,6 +663,8 @@ impl PresetCompiler {
             routing_hint: overrides.routing_hint,
             allowed_tools,
             skills_enabled: skills.clone(),
+            effective_packs: effective_packs_sorted,
+            extra_skills: pack_ctx.extra_skills.clone(),
             mcp_servers,
             json_schema: schema,
             files_to_stage: files,
@@ -596,6 +725,7 @@ fn agy_agent(
     preset: &AgentPreset,
     tools: &[String],
     system_prompt: &str,
+    extra_skills: &[ExtraSkill],
 ) -> Result<String, DomainError> {
     if !is_slug(&preset.slug) {
         return Err(DomainError::InvalidRequest("invalid agy agent name".into()));
@@ -603,9 +733,13 @@ fn agy_agent(
     let description = serde_json::to_string(&preset.title)
         .map_err(|error| DomainError::Internal(error.to_string()))?;
     let tools = yaml_list(tools.iter().map(String::as_str));
+    let mut extra_names: Vec<&str> = extra_skills.iter().map(|s| s.name.as_str()).collect();
+    extra_names.sort_unstable();
     let skill_paths: Vec<_> = preset
         .skills_enabled
         .iter()
+        .map(String::as_str)
+        .chain(extra_names)
         .map(|name| format!("skills/{name}"))
         .collect();
     let skills = yaml_list(skill_paths.iter().map(String::as_str));

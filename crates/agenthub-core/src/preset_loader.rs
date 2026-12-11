@@ -5,7 +5,11 @@ use std::{collections::BTreeSet, fs, path::Path};
 use rust_decimal::Decimal;
 
 use crate::{
-    decimal::BoundedDecimal, errors::DomainError, models::AgentPreset, preset_compiler::is_slug,
+    decimal::BoundedDecimal,
+    errors::DomainError,
+    ids::is_id,
+    models::{AgentPreset, ValidatorSpec},
+    preset_compiler::is_slug,
     validation::validate_json_schema,
 };
 
@@ -59,6 +63,55 @@ impl PresetLoader {
             if !is_slug(skill) {
                 return Err(DomainError::InvalidRequest(
                     "invalid preset skill slug".into(),
+                ));
+            }
+        }
+        if preset.capability_packs.len() > 8 {
+            return Err(DomainError::InvalidRequest(
+                "preset capability_packs must contain <= 8 items".into(),
+            ));
+        }
+        let mut seen_packs = BTreeSet::new();
+        for pack in &preset.capability_packs {
+            if !is_id(pack) || !seen_packs.insert(pack.as_str()) {
+                return Err(DomainError::InvalidRequest(format!(
+                    "invalid or duplicate capability_pack '{pack}'"
+                )));
+            }
+        }
+        let mut seen_validators = BTreeSet::new();
+        for validator in &preset.validators {
+            if !seen_validators.insert(validator) {
+                return Err(DomainError::InvalidRequest(
+                    "duplicate validator in preset".into(),
+                ));
+            }
+            if let ValidatorSpec::ExternalCommand { validator_id } = validator
+                && !is_id(validator_id)
+            {
+                return Err(DomainError::InvalidRequest(format!(
+                    "invalid validator_id '{validator_id}'"
+                )));
+            }
+        }
+        if let Some(cfg) = &preset.validator_config {
+            let serialized = serde_json::to_vec(cfg).map_err(|err| {
+                DomainError::InvalidRequest(format!("invalid validator_config: {err}"))
+            })?;
+            if serialized.len() > 32 * 1024 {
+                return Err(DomainError::InvalidRequest(
+                    "preset validator_config exceeds 32 KiB".into(),
+                ));
+            }
+        }
+        if let Some(template) = &preset.repair_prompt_template {
+            if template.len() > 4 * 1024
+                || template
+                    .chars()
+                    .any(|c| c == '\0' || (c.is_control() && !matches!(c, '\n' | '\t')))
+            {
+                return Err(DomainError::InvalidRequest(
+                    "invalid preset repair_prompt_template".into(),
                 ));
             }
         }

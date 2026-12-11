@@ -141,7 +141,10 @@ impl ManagedChild {
     ) -> io::Result<Self> {
         let mask = opts.umask_077 || matches!(opts.profile, BwrapProfile::Login { .. });
         let mut cmd = Command::new(opts.bwrap_bin);
-        let seccomp_pipe = if matches!(opts.profile, BwrapProfile::Ingest { .. }) {
+        let seccomp_pipe = if matches!(
+            opts.profile,
+            BwrapProfile::Ingest { .. } | BwrapProfile::Validator { .. }
+        ) {
             let (read_fd, write_fd) = pipe()?;
             let filter = ingest_seccomp_bpf_bytes();
             let mut offset = 0;
@@ -165,16 +168,16 @@ impl ManagedChild {
                 .position(|a| a == "--")
                 .ok_or(invalid("missing bwrap command"))?;
             argv.truncate(separator);
-            argv.push("--ro-bind".into());
-            argv.push(worker.canonicalize()?.into_os_string());
+            if !argv
+                .windows(3)
+                .any(|w| w[0] == "--ro-bind" && w[2] == "/opt/bin/agenthub-probe")
+            {
+                argv.push("--ro-bind".into());
+                argv.push(worker.canonicalize()?.into_os_string());
+                argv.push("/opt/bin/agenthub-probe".into());
+            }
             argv.extend(
-                [
-                    "/opt/bin/agenthub-probe",
-                    "--",
-                    "/opt/bin/agenthub-probe",
-                    "sandbox-probe",
-                ]
-                .map(std::ffi::OsString::from),
+                ["--", "/opt/bin/agenthub-probe", "sandbox-probe"].map(std::ffi::OsString::from),
             );
             argv.extend(args.iter().map(std::ffi::OsString::from));
         }

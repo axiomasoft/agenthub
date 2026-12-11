@@ -304,6 +304,11 @@ fn context(tenant_id: TenantId) -> JobContext {
         enable_smeta_validator: false,
         max_repair_turns: 0,
         methodology_config: None,
+        effective_packs: vec![],
+        extra_skills: vec![],
+        validators: vec![],
+        validator_config: None,
+        repair_prompt_template: None,
     }
 }
 
@@ -2082,6 +2087,7 @@ async fn declarative_config_sync_is_idempotent_and_allows_loopback_opt_in() -> T
         allowed_models: vec!["grok-4.7".into()],
         denied_models: vec![],
         max_reasoning_effort: Some(ReasoningEffort::High),
+        max_concurrency: None,
     });
     h.start().await?;
 

@@ -5,17 +5,18 @@ use crate::{
     CredentialsMount, ManagedChild, SpawnOptions, StdinMode, invalid,
 };
 use agenthub_core::{
-    config::SandboxConfig,
+    config::{CapabilityPackConfig, SandboxConfig},
     models::{ProviderKind, SandboxPolicy},
     preset_compiler::{BOOTSTRAP_PROMPT, CompiledPreset},
 };
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     io::{self, Write},
-    net::UdpSocket,
+    net::{SocketAddr, TcpStream, UdpSocket},
+    os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -30,12 +31,24 @@ pub struct RoutePreflightStatus {
     pub reason: Option<String>,
 }
 #[derive(Debug, Clone, Serialize)]
+pub struct PackPreflightStatus {
+    pub id: String,
+    pub enabled: bool,
+    pub required: bool,
+    pub ok: bool,
+    pub missing_binaries: Vec<String>,
+    pub errors: Vec<String>,
+    pub warnings: Vec<String>,
+}
+#[derive(Debug, Clone, Serialize)]
 pub struct PreflightReport {
     pub checked_at: DateTime<Utc>,
     pub bwrap_ok: bool,
     pub ingest_sandbox_ok: bool,
     pub cgroup_v2_ok: bool,
     pub routes: Vec<RoutePreflightStatus>,
+    #[serde(default)]
+    pub packs: Vec<PackPreflightStatus>,
 }
 pub struct StartupPreflight {
     pub config: SandboxConfig,
@@ -215,6 +228,7 @@ impl StartupPreflight {
             ingest_sandbox_ok: false,
             cgroup_v2_ok: false,
             routes: vec![],
+            packs: vec![],
         };
         // Basic namespace creation is independently observable even when the
         // host's seccomp policy blocks network namespace initialization.
@@ -327,6 +341,7 @@ impl StartupPreflight {
                 snapshot_dir: snapshot.path().into(),
                 out_dir: d.out_dir.clone(),
                 cli_bundle: route.bundle.clone(),
+                packs: vec![],
                 args,
                 uid,
             },
@@ -337,6 +352,8 @@ impl StartupPreflight {
                 out_dir: d.out_dir.clone(),
                 scratch_size_bytes: self.config.scratch_tmpfs_bytes,
                 cli_bundle: route.bundle.clone(),
+                packs: vec![],
+                probe_binary: Some(self.probe_binary.clone()),
                 args,
                 uid,
             },
@@ -424,8 +441,8 @@ impl StartupPreflight {
             let listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
             let port = listener.local_addr()?.port().to_string();
             let check = ToolProbe::Execute {
-                program: "/usr/bin/python3".into(),
-                args: vec!["-I".into(), "-c".into(), INNER_COMPUTE.into(), port],
+                program: "/opt/bin/agenthub-probe".into(),
+                args: vec!["sandbox-probe".into(), "inner-compute".into(), port],
             };
             if executor.probe(self, g, &profile, &check).await? != ToolResult::Executed {
                 return Err(invalid("inner scratch/network probe failed"));
@@ -474,7 +491,8 @@ fn args_mut(p: &mut BwrapProfile) -> &mut Vec<String> {
         BwrapProfile::DocRead { args, .. }
         | BwrapProfile::WorkspaceCompute { args, .. }
         | BwrapProfile::Login { args, .. }
-        | BwrapProfile::Ingest { args, .. } => args,
+        | BwrapProfile::Ingest { args, .. }
+        | BwrapProfile::Validator { args, .. } => args,
     }
 }
 fn with_args(p: &BwrapProfile, args: &[&str]) -> BwrapProfile {
@@ -490,17 +508,70 @@ async fn bounded(reader: impl AsyncRead + Unpin) -> io::Result<Vec<u8>> {
     }
     Ok(v)
 }
-const INNER_COMPUTE: &str = r#"import errno,socket,sys,tempfile
-with tempfile.TemporaryFile(dir='/scratch') as f: f.write(b'probe')
-for kind,host,port in [(socket.SOCK_STREAM,'127.0.0.1',int(sys.argv[1])),(socket.SOCK_DGRAM,'192.0.2.1',9)]:
-    try:
-        with socket.socket(socket.AF_INET,kind) as s:
-            s.settimeout(1)
-            s.connect((host,port))
-    except OSError as e:
-        if e.errno not in (errno.EACCES,errno.EPERM,errno.ENETUNREACH,errno.EHOSTUNREACH) and not (kind==socket.SOCK_STREAM and e.errno==errno.ECONNREFUSED): raise
-    else: sys.exit(1)
-"#;
+fn is_network_blocked_error(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::NetworkUnreachable
+            | io::ErrorKind::HostUnreachable
+            | io::ErrorKind::AddrNotAvailable
+            | io::ErrorKind::PermissionDenied
+    ) || matches!(
+        err.raw_os_error(),
+        Some(
+            nix::libc::EAFNOSUPPORT
+                | nix::libc::EPERM
+                | nix::libc::EACCES
+                | nix::libc::ENETUNREACH
+                | nix::libc::EHOSTUNREACH
+                | nix::libc::ECONNREFUSED
+        )
+    )
+}
+
+fn run_inner_compute_probe(port_str: &str) -> io::Result<()> {
+    let port: u16 = port_str
+        .parse()
+        .map_err(|_| invalid("invalid inner-compute probe port"))?;
+    let probe_path = Path::new("/scratch/.probe");
+    {
+        let mut f = fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(probe_path)?;
+        f.write_all(b"probe")?;
+        f.sync_all()?;
+    }
+    fs::remove_file(probe_path)?;
+
+    let tcp_addr = SocketAddr::from(([127, 0, 0, 1], port));
+    match TcpStream::connect_timeout(&tcp_addr, Duration::from_secs(2)) {
+        Ok(_) => return Err(invalid("tcp loopback unexpectedly succeeded")),
+        Err(e) if is_network_blocked_error(&e) => {}
+        Err(e) => return Err(e),
+    }
+
+    let udp_blocked = match UdpSocket::bind(("0.0.0.0", 0)) {
+        Ok(sock) => match sock.connect(("192.0.2.1", 9)) {
+            Ok(()) => match sock.send(b"probe") {
+                Ok(_) => false,
+                Err(e) if is_network_blocked_error(&e) => true,
+                Err(e) => return Err(e),
+            },
+            Err(e) if is_network_blocked_error(&e) => true,
+            Err(e) => return Err(e),
+        },
+        Err(e) if is_network_blocked_error(&e) => true,
+        Err(e) => return Err(e),
+    };
+    if !udp_blocked {
+        return Err(invalid("udp egress unexpectedly succeeded"));
+    }
+
+    println!(r#"{{"scratch":true,"tcp_blocked":true,"udp_blocked":true}}"#);
+    Ok(())
+}
 
 /// Entry point of the fixed, read-only probe binary running INSIDE bwrap.
 pub fn worker(args: &[String]) -> io::Result<()> {
@@ -512,6 +583,7 @@ pub fn worker(args: &[String]) -> io::Result<()> {
                 _ => Err(invalid("ingest network isolation failed")),
             }
         }
+        [kind, port] if kind == "inner-compute" => run_inner_compute_probe(port),
         [kind, canary, quota] if kind == "doc" || kind == "compute" => {
             fs::read("/workspace/canary")?;
             match File::create_new("/workspace/probe.tmp") {
@@ -637,6 +709,155 @@ impl InnerExecutor for CliProbeExecutor {
     }
 }
 
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    meta.is_file() && (meta.permissions().mode() & 0o111 != 0)
+}
+
+fn resolve_system_binary(name: &str) -> bool {
+    let path_var = std::env::var_os("PATH")
+        .unwrap_or_else(|| std::ffi::OsString::from("/usr/local/bin:/usr/bin:/bin"));
+    std::env::split_paths(&path_var).any(|dir| is_executable_file(&dir.join(name)))
+}
+
+fn is_writable_by_service(path: &Path) -> bool {
+    nix::unistd::access(path, nix::unistd::AccessFlags::W_OK).is_ok()
+}
+
+pub fn check_packs(packs: &BTreeMap<String, CapabilityPackConfig>) -> Vec<PackPreflightStatus> {
+    let current_uid = rustix::process::getuid().as_raw();
+    let mut bin_owners: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut statuses = Vec::with_capacity(packs.len());
+
+    for (id, pack) in packs {
+        if !pack.enabled {
+            let errors = if pack.required {
+                vec!["required pack is disabled".into()]
+            } else {
+                vec![]
+            };
+            statuses.push(PackPreflightStatus {
+                id: id.clone(),
+                enabled: false,
+                required: pack.required,
+                ok: !pack.required,
+                missing_binaries: vec![],
+                errors,
+                warnings: vec![],
+            });
+            continue;
+        }
+
+        let mut errors = Vec::new();
+        let mut missing_binaries = Vec::new();
+        let warnings = Vec::new();
+
+        match fs::canonicalize(&pack.mount_dir)
+            .and_then(|canon| Ok((canon.clone(), fs::metadata(&canon)?)))
+        {
+            Ok((canon_mount, meta)) => {
+                if !meta.is_dir() {
+                    errors.push(format!(
+                        "mount_dir is not a directory: {}",
+                        canon_mount.display()
+                    ));
+                } else {
+                    let owner = meta.uid();
+                    if owner != 0 && owner != current_uid {
+                        errors.push(format!(
+                            "mount_dir owned by uid {owner} (expected root or {current_uid})"
+                        ));
+                    }
+                    if is_writable_by_service(&canon_mount)
+                        || (meta.permissions().mode() & 0o022 != 0)
+                    {
+                        errors.push(format!(
+                            "mount_dir must not be writable: {}",
+                            canon_mount.display()
+                        ));
+                    }
+                    for bin in &pack.requires_binaries {
+                        let bin_path = Path::new(bin);
+                        if bin_path.is_absolute() {
+                            if !is_executable_file(bin_path) {
+                                missing_binaries.push(bin.clone());
+                            }
+                        } else if bin.contains('/') {
+                            match fs::canonicalize(canon_mount.join(bin_path)) {
+                                Ok(resolved) if resolved.starts_with(&canon_mount) => {
+                                    if !is_executable_file(&resolved) {
+                                        missing_binaries.push(bin.clone());
+                                    } else if is_writable_by_service(&resolved) {
+                                        errors.push(format!("pack binary is writable: {bin}"));
+                                    }
+                                }
+                                _ => missing_binaries.push(bin.clone()),
+                            }
+                        } else if !resolve_system_binary(bin) {
+                            missing_binaries.push(bin.clone());
+                        }
+                    }
+                    let bin_dir = canon_mount.join("bin");
+                    if let Ok(entries) = fs::read_dir(&bin_dir) {
+                        for entry in entries.flatten() {
+                            if let Some(name) = entry.file_name().to_str() {
+                                bin_owners
+                                    .entry(name.to_owned())
+                                    .or_default()
+                                    .push(id.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                errors.push(format!(
+                    "mount_dir unavailable ({}): {e}",
+                    pack.mount_dir.display()
+                ));
+            }
+        }
+
+        if let Some(skills_dir) = &pack.skills_dir
+            && !skills_dir.is_dir()
+        {
+            errors.push(format!(
+                "skills_dir is not a directory: {}",
+                skills_dir.display()
+            ));
+        }
+
+        let ok = errors.is_empty() && missing_binaries.is_empty();
+        statuses.push(PackPreflightStatus {
+            id: id.clone(),
+            enabled: true,
+            required: pack.required,
+            ok,
+            missing_binaries,
+            errors,
+            warnings,
+        });
+    }
+
+    for (bin_name, owners) in bin_owners {
+        if owners.len() > 1 {
+            let msg = format!(
+                "binary '{bin_name}' appears in multiple packs: {}",
+                owners.join(", ")
+            );
+            for status in &mut statuses {
+                if owners.contains(&status.id) {
+                    status.warnings.push(msg.clone());
+                }
+            }
+        }
+    }
+
+    statuses
+}
+
 /// Used by systemd ExecStartPre. Emit the same machine-readable evidence the
 /// server can expose through readiness, with a failing exit on required probes.
 pub async fn host_only_command(config_path: &Path) -> io::Result<()> {
@@ -649,9 +870,11 @@ pub async fn host_only_command(config_path: &Path) -> io::Result<()> {
         probe_binary: std::env::current_exe()?,
         timeout: Duration::from_secs(cfg.timeouts.probe_rpc_timeout_secs),
     };
-    let report = preflight.host_only().await;
+    let mut report = preflight.host_only().await;
+    report.packs = check_packs(&cfg.capability_packs);
     println!("{}", serde_json::to_string(&report)?);
-    if report.bwrap_ok && report.ingest_sandbox_ok && (!strict || report.cgroup_v2_ok) {
+    let packs_ok = report.packs.iter().all(|p| !p.required || p.ok);
+    if report.bwrap_ok && report.ingest_sandbox_ok && packs_ok && (!strict || report.cgroup_v2_ok) {
         Ok(())
     } else {
         Err(io::Error::other("host preflight failed"))

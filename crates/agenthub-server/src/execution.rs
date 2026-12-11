@@ -136,6 +136,11 @@ impl RequestManifest {
             enable_smeta_validator: false,
             max_repair_turns: 0,
             methodology_config: None,
+            effective_packs: vec![],
+            extra_skills: vec![],
+            validators: vec![],
+            validator_config: None,
+            repair_prompt_template: None,
         }
     }
 }
@@ -329,6 +334,10 @@ pub fn default_preset() -> AgentPreset {
         enable_smeta_validator: false,
         max_repair_turns: 0,
         methodology_config: None,
+        capability_packs: vec![],
+        validators: vec![],
+        validator_config: None,
+        repair_prompt_template: None,
     }
 }
 
@@ -1188,8 +1197,8 @@ fn diagnostic(path: &str, message: &str) -> ValidationDiagnostic {
         rule: "json_schema".into(),
         json_pointer: path.into(),
         source_ref: None,
-        expected: "valid structured output".into(),
-        actual: "invalid output".into(),
+        expected: Some("valid structured output".into()),
+        actual: Some("invalid output".into()),
         message: message.into(),
     }
 }

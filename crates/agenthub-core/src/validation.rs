@@ -1,11 +1,59 @@
+use std::sync::Arc;
+
 use jsonschema::Draft;
 use serde_json::Value;
 
 use crate::errors::DomainError;
 pub use crate::errors::ValidationDiagnostic;
 
+pub const MAX_DIAGNOSTICS: usize = 200;
+
 pub trait ResponseValidator: Send + Sync {
     fn validate(&self, raw_json: &str) -> Result<(), Vec<ValidationDiagnostic>>;
+
+    fn is_schema_validator(&self) -> bool {
+        false
+    }
+}
+
+#[derive(Default, Clone)]
+pub struct CompositeValidator(pub Vec<Arc<dyn ResponseValidator>>);
+
+impl ResponseValidator for CompositeValidator {
+    fn validate(&self, raw_json: &str) -> Result<(), Vec<ValidationDiagnostic>> {
+        let mut combined = Vec::new();
+        for validator in &self.0 {
+            if let Err(diags) = validator.validate(raw_json) {
+                combined.extend(diags);
+                if validator.is_schema_validator() && !combined.is_empty() {
+                    return Err(truncate_diagnostics(combined));
+                }
+            }
+        }
+        if combined.is_empty() {
+            Ok(())
+        } else {
+            Err(truncate_diagnostics(combined))
+        }
+    }
+}
+
+pub fn truncate_diagnostics(
+    mut diagnostics: Vec<ValidationDiagnostic>,
+) -> Vec<ValidationDiagnostic> {
+    let total = diagnostics.len();
+    if total > MAX_DIAGNOSTICS {
+        diagnostics.truncate(MAX_DIAGNOSTICS.saturating_sub(1));
+        diagnostics.push(ValidationDiagnostic {
+            rule: "truncated".into(),
+            json_pointer: String::new(),
+            source_ref: None,
+            expected: None,
+            actual: None,
+            message: format!("diagnostics truncated to {MAX_DIAGNOSTICS} entries (total {total})"),
+        });
+    }
+    diagnostics
 }
 
 /// Generic composable validation seam wrapping JSON Schema and optional domain checks.
@@ -44,8 +92,8 @@ impl SchemaValidationSeam for CompiledJsonSchemaValidator {
                 message: error.to_string(),
                 json_pointer: error.instance_path.to_string(),
                 source_ref: None,
-                expected: "schema-compliant JSON".into(),
-                actual: error.to_string(),
+                expected: Some("schema-compliant JSON".into()),
+                actual: Some(error.to_string()),
             })
             .collect();
         if diagnostics.is_empty() {
@@ -64,11 +112,15 @@ impl ResponseValidator for CompiledJsonSchemaValidator {
                 message: error.to_string(),
                 json_pointer: String::new(),
                 source_ref: None,
-                expected: "valid JSON".into(),
-                actual: error.to_string(),
+                expected: Some("valid JSON".into()),
+                actual: Some(error.to_string()),
             }]
         })?;
         self.validate_value(&value)
+    }
+
+    fn is_schema_validator(&self) -> bool {
+        true
     }
 }
 
@@ -150,6 +202,57 @@ mod tests {
         let validator = CompiledJsonSchemaValidator::compile(&schema)?;
         assert!(validator.validate(r#"{"amount":"12.1234567"}"#).is_ok());
         assert!(validator.validate(r#"{"amount":"12.12345678"}"#).is_err());
+        Ok(())
+    }
+
+    struct StubValidator {
+        count: usize,
+        called: std::sync::atomic::AtomicBool,
+    }
+
+    impl ResponseValidator for StubValidator {
+        fn validate(&self, _raw_json: &str) -> Result<(), Vec<ValidationDiagnostic>> {
+            self.called.store(true, std::sync::atomic::Ordering::SeqCst);
+            if self.count == 0 {
+                return Ok(());
+            }
+            Err((0..self.count)
+                .map(|i| ValidationDiagnostic {
+                    rule: format!("stub_{i}"),
+                    json_pointer: format!("/items/{i}"),
+                    source_ref: None,
+                    expected: None,
+                    actual: None,
+                    message: "err".into(),
+                })
+                .collect())
+        }
+    }
+
+    #[test]
+    fn composite_validator_short_circuits_on_schema_and_truncates_diagnostics()
+    -> Result<(), DomainError> {
+        let schema = json!({"type": "object", "required": ["x"]});
+        let compiled = Arc::new(CompiledJsonSchemaValidator::compile(&schema)?);
+        let ext = Arc::new(StubValidator {
+            count: 1,
+            called: std::sync::atomic::AtomicBool::new(false),
+        });
+        let comp = CompositeValidator(vec![compiled, ext.clone()]);
+        assert!(comp.validate(r#"{"y":1}"#).is_err());
+        assert!(!ext.called.load(std::sync::atomic::Ordering::SeqCst));
+
+        assert!(comp.validate(r#"{"x":1}"#).is_err());
+        assert!(ext.called.load(std::sync::atomic::Ordering::SeqCst));
+
+        let big = Arc::new(StubValidator {
+            count: MAX_DIAGNOSTICS + 1,
+            called: std::sync::atomic::AtomicBool::new(false),
+        });
+        let comp_big = CompositeValidator(vec![big]);
+        let diags = comp_big.validate(r#"{}"#).expect_err("expected truncation");
+        assert_eq!(diags.len(), MAX_DIAGNOSTICS);
+        assert_eq!(diags.last().map(|d| d.rule.as_str()), Some("truncated"));
         Ok(())
     }
 }
