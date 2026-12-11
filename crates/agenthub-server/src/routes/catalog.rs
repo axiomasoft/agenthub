@@ -28,31 +28,7 @@ pub async fn get(
             pricing["max_cost_usd"] = json!(cap.min(client.0.max_cost_usd_per_job).to_string());
         }
     }
-    let compiled = crate::packs::compiled_packs();
-    let capability_packs: Vec<Value> = app
-        .cfg
-        .capability_packs
-        .iter()
-        .map(|(id, pack)| {
-            let compiled_ok = compiled.iter().any(|c| c == id) || pack.skills_dir.is_some();
-            let version = pack
-                .manifest
-                .as_ref()
-                .and_then(|p| std::fs::read_to_string(p).ok())
-                .and_then(|raw| toml::from_str::<toml::Value>(&raw).ok())
-                .and_then(|v| {
-                    v.get("version")
-                        .and_then(|ver| ver.as_str())
-                        .map(str::to_owned)
-                })
-                .unwrap_or_else(|| "1.1.0".to_owned());
-            json!({
-                "id": id,
-                "version": version,
-                "enabled": pack.enabled && compiled_ok,
-            })
-        })
-        .collect();
+    let capability_packs = catalog_capability_packs(&app.cfg);
     let validators: Vec<&String> = app.cfg.validators.keys().collect();
     let mut server_features = vec![
         "capability_packs",
@@ -72,4 +48,91 @@ pub async fn get(
         "validators": validators,
         "server_features": server_features,
     })))
+}
+
+pub(crate) fn catalog_capability_packs(cfg: &agenthub_core::config::AgentHubConfig) -> Vec<Value> {
+    cfg.capability_packs
+        .iter()
+        .map(|(id, pack)| {
+            let compiled_ok = crate::packs::is_pack_compiled(id);
+            let version = crate::packs::pack_version(pack);
+            json!({
+                "id": id,
+                "version": version,
+                "enabled": pack.enabled && compiled_ok,
+            })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agenthub_core::config::{AgentHubConfig, CapabilityPackConfig};
+
+    fn test_config() -> std::result::Result<AgentHubConfig, Box<dyn std::error::Error + Send + Sync>>
+    {
+        let cfg: AgentHubConfig =
+            toml::from_str(include_str!("../../../../config/agenthub.example.toml"))?;
+        Ok(cfg)
+    }
+
+    #[test]
+    fn external_pack_without_skills_dir_is_enabled_when_configured()
+    -> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let mut cfg = test_config()?;
+        cfg.capability_packs.insert(
+            "validator-pack".into(),
+            CapabilityPackConfig {
+                enabled: true,
+                mount_dir: "/opt/packs/validator-pack".into(),
+                skills_dir: None,
+                manifest: None,
+                requires_binaries: vec![],
+                sandbox_policies: vec![],
+                required: false,
+            },
+        );
+        cfg.capability_packs.insert(
+            "disabled-pack".into(),
+            CapabilityPackConfig {
+                enabled: false,
+                mount_dir: "/opt/packs/disabled-pack".into(),
+                skills_dir: None,
+                manifest: None,
+                requires_binaries: vec![],
+                sandbox_policies: vec![],
+                required: false,
+            },
+        );
+        cfg.capability_packs.insert(
+            "document-analysis".into(),
+            CapabilityPackConfig {
+                enabled: true,
+                mount_dir: "/opt/packs/document-analysis".into(),
+                skills_dir: Some("/etc/agenthub/packs/document-analysis/skills".into()),
+                manifest: None,
+                requires_binaries: vec![],
+                sandbox_policies: vec![],
+                required: false,
+            },
+        );
+
+        let packs = catalog_capability_packs(&cfg);
+        let find = |id: &str| packs.iter().find(|p| p["id"] == id);
+        assert_eq!(
+            find("validator-pack").map(|p| &p["enabled"]),
+            Some(&json!(true))
+        );
+        assert_eq!(
+            find("disabled-pack").map(|p| &p["enabled"]),
+            Some(&json!(false))
+        );
+        let expected_doc_enabled = cfg!(feature = "pack-document-analysis");
+        assert_eq!(
+            find("document-analysis").map(|p| &p["enabled"]),
+            Some(&json!(expected_doc_enabled))
+        );
+        Ok(())
+    }
 }

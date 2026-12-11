@@ -228,11 +228,14 @@ fn validate_v11_task(
 ) -> Result<()> {
     use sha2::{Digest, Sha256};
 
+    let default_preset = execution::default_preset();
+    let effective_preset = preset.unwrap_or(&default_preset);
     if let Some(packs) = &task.capability_packs {
-        let compiled = crate::packs::compiled_packs();
         for pack_id in packs {
-            if let Some(pr) = preset
-                && !pr.capability_packs.iter().any(|p| p == pack_id)
+            if !effective_preset
+                .capability_packs
+                .iter()
+                .any(|p| p == pack_id)
             {
                 return Err(ApiError::new(
                     StatusCode::UNPROCESSABLE_ENTITY,
@@ -240,14 +243,17 @@ fn validate_v11_task(
                     format!("Capability pack '{pack_id}' is not allowed by preset"),
                 ));
             }
-            let enabled = app
-                .cfg
-                .capability_packs
-                .get(pack_id)
-                .is_some_and(|p| p.enabled);
-            let compiled_ok =
-                pack_id != "document-analysis" || compiled.iter().any(|c| c == pack_id);
-            if !enabled || !compiled_ok {
+            if !crate::packs::is_pack_available(&app.cfg, pack_id) {
+                return Err(ApiError::new(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "capability_pack_unavailable",
+                    format!("Capability pack '{pack_id}' is unavailable"),
+                ));
+            }
+        }
+    } else {
+        for pack_id in &effective_preset.capability_packs {
+            if !crate::packs::is_pack_available(&app.cfg, pack_id) {
                 return Err(ApiError::new(
                     StatusCode::UNPROCESSABLE_ENTITY,
                     "capability_pack_unavailable",
@@ -1147,6 +1153,108 @@ mod tests {
             execution::dialogue_body_hash(&pass_through_dialogue, None, &inline),
             pre_change_dialogue_hash
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn validate_v11_task_enforces_preset_capability_packs_and_availability() -> TestResult {
+        use agenthub_core::config::{AgentHubConfig, CapabilityPackConfig};
+
+        let mut cfg: AgentHubConfig =
+            toml::from_str(include_str!("../../../../config/agenthub.example.toml"))?;
+        cfg.capability_packs.insert(
+            "ext-validator".into(),
+            CapabilityPackConfig {
+                enabled: true,
+                mount_dir: "/opt/packs/ext-validator".into(),
+                skills_dir: None,
+                manifest: None,
+                requires_binaries: vec![],
+                sandbox_policies: vec![],
+                required: false,
+            },
+        );
+        cfg.capability_packs.insert(
+            "disabled-pack".into(),
+            CapabilityPackConfig {
+                enabled: false,
+                mount_dir: "/opt/packs/disabled-pack".into(),
+                skills_dir: None,
+                manifest: None,
+                requires_binaries: vec![],
+                sandbox_policies: vec![],
+                required: false,
+            },
+        );
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://localhost/nonexistent")?;
+        pool.close().await;
+        let app = crate::app_for_config(cfg, pool)?;
+
+        // preset = None uses default_preset() (capability_packs = []), so any requested pack is denied.
+        let req_with_pack_no_preset = Task {
+            capability_packs: Some(vec!["ext-validator".into()]),
+            ..Default::default()
+        };
+        let err = match validate_v11_task(&app, None, &req_with_pack_no_preset) {
+            Err(err) => err,
+            Ok(()) => return Err("must reject pack when preset is None".into()),
+        };
+        assert_eq!(err.status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(err.code, "capability_pack_not_allowed");
+
+        // preset = None with omitted or empty capability_packs is allowed.
+        validate_v11_task(&app, None, &Task::default()).map_err(|e| e.message)?;
+        let empty_packs_no_preset = Task {
+            capability_packs: Some(vec![]),
+            ..Default::default()
+        };
+        validate_v11_task(&app, None, &empty_packs_no_preset).map_err(|e| e.message)?;
+
+        // External pack without skills_dir is allowed and available when listed in preset.
+        let mut preset = execution::default_preset();
+        preset.capability_packs = vec!["ext-validator".into(), "disabled-pack".into()];
+        let allowed_ext = Task {
+            capability_packs: Some(vec!["ext-validator".into()]),
+            ..Default::default()
+        };
+        validate_v11_task(&app, Some(&preset), &allowed_ext).map_err(|e| e.message)?;
+
+        // Pack not in preset is rejected with capability_pack_not_allowed even if enabled in config.
+        let mut narrow_preset = execution::default_preset();
+        narrow_preset.capability_packs = vec!["disabled-pack".into()];
+        let err = match validate_v11_task(&app, Some(&narrow_preset), &allowed_ext) {
+            Err(err) => err,
+            Ok(()) => return Err("must reject pack outside preset".into()),
+        };
+        assert_eq!(err.status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(err.code, "capability_pack_not_allowed");
+
+        // Disabled pack in preset fails with capability_pack_unavailable (both explicit and omitted).
+        let req_disabled = Task {
+            capability_packs: Some(vec!["disabled-pack".into()]),
+            ..Default::default()
+        };
+        let err = match validate_v11_task(&app, Some(&preset), &req_disabled) {
+            Err(err) => err,
+            Ok(()) => return Err("must reject disabled pack".into()),
+        };
+        assert_eq!(err.status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(err.code, "capability_pack_unavailable");
+
+        let err = match validate_v11_task(&app, Some(&preset), &Task::default()) {
+            Err(err) => err,
+            Ok(()) => {
+                return Err(
+                    "must reject preset with disabled pack when capability_packs omitted".into(),
+                );
+            }
+        };
+        assert_eq!(err.status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(err.code, "capability_pack_unavailable");
+
+        // Narrowing to [] succeeds even when preset includes a disabled pack.
+        validate_v11_task(&app, Some(&preset), &empty_packs_no_preset).map_err(|e| e.message)?;
         Ok(())
     }
 }

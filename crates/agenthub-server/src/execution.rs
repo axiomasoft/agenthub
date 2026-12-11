@@ -349,6 +349,27 @@ pub fn default_preset() -> AgentPreset {
     }
 }
 
+pub(crate) fn resolve_effective_packs(
+    requested: Option<&[String]>,
+    preset: &AgentPreset,
+    enabled_packs: &[String],
+) -> Vec<String> {
+    let mut resolved = Vec::new();
+    let candidates: &[String] = match requested {
+        Some(packs) => packs,
+        None => &preset.capability_packs,
+    };
+    for pack in candidates {
+        if preset.capability_packs.iter().any(|p| p == pack)
+            && enabled_packs.iter().any(|p| p == pack)
+            && !resolved.iter().any(|p| p == pack)
+        {
+            resolved.push(pack.clone());
+        }
+    }
+    resolved
+}
+
 const FALLBACK_POLL_INTERVAL: Duration = Duration::from_secs(5);
 const CONTENTION_BASE_BACKOFF: Duration = Duration::from_millis(250);
 const CONTENTION_MAX_BACKOFF: Duration = Duration::from_secs(1);
@@ -902,17 +923,11 @@ async fn execute(
     job.sandbox_policy = preset.sandbox_policy;
     job.validators = preset.validators.clone();
     let enabled_packs = crate::packs::enabled_ingest_packs(&app.cfg);
-    job.effective_packs = match &manifest.capability_packs {
-        Some(requested) => requested
-            .iter()
-            .filter(|p| enabled_packs.contains(*p))
-            .cloned()
-            .collect(),
-        None => enabled_packs
-            .into_iter()
-            .filter(|p| preset.capability_packs.contains(p))
-            .collect(),
-    };
+    job.effective_packs = resolve_effective_packs(
+        manifest.capability_packs.as_deref(),
+        &preset,
+        &enabled_packs,
+    );
     job.extra_skills = manifest.extra_skills.clone();
     job.validator_config = manifest
         .validator_config
@@ -1258,7 +1273,7 @@ fn build_composite_validator(
                 let pack_mount = PackMount {
                     pack_id: cfg.pack_id.clone(),
                     host_dir: pack_cfg.mount_dir.clone(),
-                    version: pack_version(pack_cfg),
+                    version: crate::packs::pack_version(pack_cfg),
                 };
                 chain.push(Arc::new(ExternalCommandValidator::new(
                     cfg.clone(),
@@ -1274,19 +1289,6 @@ fn build_composite_validator(
         }
     }
     Ok((!chain.is_empty()).then_some(CompositeValidator(chain)))
-}
-
-fn pack_version(pack: &agenthub_core::config::CapabilityPackConfig) -> String {
-    pack.manifest
-        .as_ref()
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .and_then(|raw| toml::from_str::<toml::Value>(&raw).ok())
-        .and_then(|v| {
-            v.get("version")
-                .and_then(|ver| ver.as_str())
-                .map(str::to_owned)
-        })
-        .unwrap_or_else(|| "1.1.0".to_owned())
 }
 
 pub struct SandboxResources {
@@ -1486,7 +1488,7 @@ async fn cli_routes(
         let mut pack_versions = BTreeMap::new();
         for pack_id in &job.effective_packs {
             if let Some(pack_cfg) = app.cfg.capability_packs.get(pack_id) {
-                pack_versions.insert(pack_id.clone(), pack_version(pack_cfg));
+                pack_versions.insert(pack_id.clone(), crate::packs::pack_version(pack_cfg));
             }
         }
         let pack_ctx = CompilePackContext {
@@ -2225,5 +2227,41 @@ mod tests {
             serde_json::from_slice(&std::fs::read(default_upload.join("ingest_spec.json"))?)?;
         assert!(!default_spec.pass_through);
         Ok(())
+    }
+
+    #[test]
+    fn resolve_effective_packs_enforces_preset_intersection_including_default_preset() {
+        let enabled = vec!["document-analysis".to_owned(), "external-tools".to_owned()];
+
+        let def_preset = default_preset();
+        assert!(resolve_effective_packs(None, &def_preset, &enabled).is_empty());
+        assert!(
+            resolve_effective_packs(
+                Some(&["document-analysis".to_owned()]),
+                &def_preset,
+                &enabled
+            )
+            .is_empty()
+        );
+
+        let mut custom = default_preset();
+        custom.capability_packs = vec!["document-analysis".to_owned(), "disabled-pack".to_owned()];
+        assert_eq!(
+            resolve_effective_packs(None, &custom, &enabled),
+            vec!["document-analysis".to_owned()]
+        );
+        assert!(resolve_effective_packs(Some(&[]), &custom, &enabled).is_empty());
+        assert_eq!(
+            resolve_effective_packs(
+                Some(&[
+                    "document-analysis".to_owned(),
+                    "external-tools".to_owned(),
+                    "document-analysis".to_owned()
+                ]),
+                &custom,
+                &enabled
+            ),
+            vec!["document-analysis".to_owned()]
+        );
     }
 }
