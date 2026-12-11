@@ -287,44 +287,52 @@ pub async fn run_worker(spec_path: &Path, out: &Path) -> Result<Manifest> {
         };
         match format {
             DetectedFormat::Xlsx | DetectedFormat::Xlsb | DetectedFormat::Xls => {
-                let result = normalize_verified_workbook(&bytes, format, &spec.limits)?;
-                artifacts.json(
-                    ArtifactKind::WorkbookSummary,
-                    "workbook_summary.json",
-                    &result.workbook_summary,
-                    None,
-                )?;
-                artifacts.json(
-                    ArtifactKind::FormulaAudit,
-                    "formula_audit.json",
-                    &result.formula_audit,
-                    None,
-                )?;
-                artifacts.json(
-                    ArtifactKind::SourceIndex,
-                    "source_index.json",
-                    &result.source_index,
-                    None,
-                )?;
-                for (i, section) in result.sections.iter().enumerate() {
-                    artifacts.json(
-                        ArtifactKind::EstimateSection,
-                        &format!("section_{:02}.json", i + 1),
-                        section,
-                        Some(section.rows.len()),
-                    )?;
+                match normalize_verified_workbook(&bytes, format, &spec.limits) {
+                    Ok(result) => {
+                        artifacts.json(
+                            ArtifactKind::WorkbookSummary,
+                            "workbook_summary.json",
+                            &result.workbook_summary,
+                            None,
+                        )?;
+                        artifacts.json(
+                            ArtifactKind::FormulaAudit,
+                            "formula_audit.json",
+                            &result.formula_audit,
+                            None,
+                        )?;
+                        artifacts.json(
+                            ArtifactKind::SourceIndex,
+                            "source_index.json",
+                            &result.source_index,
+                            None,
+                        )?;
+                        for (i, section) in result.sections.iter().enumerate() {
+                            artifacts.json(
+                                ArtifactKind::EstimateSection,
+                                &format!("section_{:02}.json", i + 1),
+                                section,
+                                Some(section.rows.len()),
+                            )?;
+                        }
+                    }
+                    Err(IngestError::Invalid(_)) => {}
+                    Err(other) => return Err(other),
                 }
             }
-            DetectedFormat::XmlGge => {
-                let result = normalize_gge(&bytes, &spec.limits)?;
-                artifacts.json(ArtifactKind::GgeTree, "gge_tree.json", &result.tree, None)?;
-                artifacts.json(
-                    ArtifactKind::SourceIndex,
-                    "source_index.json",
-                    &result.source_index,
-                    None,
-                )?;
-            }
+            DetectedFormat::XmlGge => match normalize_gge(&bytes, &spec.limits) {
+                Ok(result) => {
+                    artifacts.json(ArtifactKind::GgeTree, "gge_tree.json", &result.tree, None)?;
+                    artifacts.json(
+                        ArtifactKind::SourceIndex,
+                        "source_index.json",
+                        &result.source_index,
+                        None,
+                    )?;
+                }
+                Err(IngestError::Invalid(_)) => {}
+                Err(other) => return Err(other),
+            },
             DetectedFormat::Pdf if file_pass_through => {}
             DetectedFormat::Pdf => {
                 let pages = split_pdf(
@@ -739,9 +747,9 @@ async fn run_worker_process(
             .stderr
             .take()
             .ok_or_else(|| io::Error::other("missing worker stderr"))?;
-        let (_, _, status) =
-            tokio::try_join!(drain_log(stdout), drain_log(stderr), child.child.wait())?;
-        Ok::<_, io::Error>(status)
+        let (_, stderr_bytes, status) =
+            tokio::try_join!(drain_log(stdout), read_log_tail(stderr), child.child.wait())?;
+        Ok::<_, io::Error>((status, stderr_bytes))
     };
     let result = tokio::select! {
         biased;
@@ -750,13 +758,30 @@ async fn run_worker_process(
             result.unwrap_or_else(|_| Err(io::Error::from(io::ErrorKind::TimedOut))),
     };
     child.terminate(&manager, Duration::from_millis(50)).await?;
-    let status = result?;
+    let (status, stderr_bytes) = result?;
     if !status.success() {
-        return Err(IngestError::invalid(format!(
-            "ingest worker failed ({status})"
-        )));
+        let stderr_text = String::from_utf8_lossy(&stderr_bytes);
+        let snippet = stderr_text.trim();
+        return Err(IngestError::invalid(if snippet.is_empty() {
+            format!("ingest worker failed ({status})")
+        } else {
+            format!("ingest worker failed ({status}): {snippet}")
+        }));
     }
     Ok(())
+}
+
+async fn read_log_tail(input: impl tokio::io::AsyncRead + Unpin) -> io::Result<Vec<u8>> {
+    const MAX: u64 = 64 << 10;
+    let mut buf = Vec::new();
+    let read = tokio::io::copy(&mut input.take(MAX + 1), &mut buf).await?;
+    if read > MAX {
+        return Err(io::Error::other("ingest worker log limit exceeded"));
+    }
+    if buf.len() > 512 {
+        buf.drain(..buf.len() - 512);
+    }
+    Ok(buf)
 }
 
 async fn drain_log(input: impl tokio::io::AsyncRead + Unpin) -> io::Result<()> {

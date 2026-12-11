@@ -175,15 +175,28 @@ impl StartupPreflight {
                     .await?;
                 return Ok(Vec::new());
             }
-            let (out, _, status) =
+            let (out, err, status) =
                 tokio::try_join!(bounded(stdout), bounded(stderr), child.child.wait())?;
             if !status.success() {
-                return Err(io::Error::other("sandbox probe exited unsuccessfully"));
+                let snippet = String::from_utf8_lossy(&err);
+                let snippet = snippet.trim();
+                if matches!(mode, Invocation::Cli) && snippet.contains("Not signed in") {
+                    return Ok(out);
+                }
+                return Err(io::Error::other(if snippet.is_empty() {
+                    format!("sandbox probe exited unsuccessfully ({status})")
+                } else {
+                    format!("sandbox probe exited unsuccessfully ({status}): {snippet}")
+                }));
             }
             Ok(out)
         };
         let result = tokio::time::timeout(self.timeout, probe).await;
-        child.terminate(groups, Duration::from_millis(50)).await?;
+        if result.is_ok() {
+            let _ = child.terminate(groups, Duration::from_millis(50)).await;
+        } else {
+            child.terminate(groups, Duration::from_millis(50)).await?;
+        }
         result.map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
     }
     async fn ingest(&self, g: &CgroupManager, dirs: &AttemptDirs) -> io::Result<()> {

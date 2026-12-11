@@ -66,16 +66,33 @@ pub struct AcquireLeaseParams<'a> {
     pub failover: Option<&'a FailoverContext>,
 }
 
-async fn ensure_slot_free(tx: &mut Tx<'_>, account: AccountId) -> Result<(), DbError> {
+async fn ensure_slot_free(
+    tx: &mut Tx<'_>,
+    account: AccountId,
+    max_concurrency: u32,
+    exclusive: bool,
+) -> Result<(), DbError> {
     // An uncommitted release still occupies the profile. Check before taking
     // quota locks, which its finalizer may be waiting to acquire.
-    let occupied: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT FROM account_leases WHERE account_id=$1
-        AND slot=0 AND state IN ('ACTIVE','RECLAIMING'))",
-    )
-    .bind(account.0)
-    .fetch_one(&mut **tx)
-    .await?;
+    let occupied: bool = if exclusive {
+        sqlx::query_scalar(
+            "SELECT EXISTS(SELECT FROM account_leases WHERE account_id=$1
+            AND state IN ('ACTIVE','RECLAIMING'))",
+        )
+        .bind(account.0)
+        .fetch_one(&mut **tx)
+        .await?
+    } else {
+        sqlx::query_scalar(
+            "SELECT
+                EXISTS(SELECT FROM account_leases WHERE account_id=$1 AND lease_purpose != 'work' AND state IN ('ACTIVE','RECLAIMING'))
+                OR (SELECT count(*) FROM account_leases WHERE account_id=$1 AND lease_purpose = 'work' AND state IN ('ACTIVE','RECLAIMING')) >= $2",
+        )
+        .bind(account.0)
+        .bind(max_concurrency.max(1) as i64)
+        .fetch_one(&mut **tx)
+        .await?
+    };
     if occupied {
         return Err(DbError::LeaseConflict);
     }
@@ -92,23 +109,61 @@ async fn insert_lease(
     if p.ttl_secs <= 0 {
         return Err(DbError::Invalid("ttl_secs"));
     }
-    let generation: i64 = sqlx::query_scalar(
+    let (generation, max_concurrency): (i64, i32) = sqlx::query_as(
         "UPDATE cli_accounts SET lease_generation=lease_generation+1,
         last_dispatched_at=CASE WHEN $2='work' THEN clock_timestamp() ELSE last_dispatched_at END,
-        updated_at=clock_timestamp() WHERE id=$1 RETURNING lease_generation",
+        updated_at=clock_timestamp() WHERE id=$1 RETURNING lease_generation, max_concurrency",
     )
     .bind(p.account_id.0)
     .bind(purpose)
     .fetch_one(&mut **tx)
     .await?;
+    let slot: i32 = if purpose == "work" {
+        let exclusive_active: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT FROM account_leases WHERE account_id=$1
+            AND lease_purpose != 'work' AND state IN ('ACTIVE','RECLAIMING'))",
+        )
+        .bind(p.account_id.0)
+        .fetch_one(&mut **tx)
+        .await?;
+        if exclusive_active {
+            return Err(DbError::LeaseConflict);
+        }
+        sqlx::query_scalar(
+            "SELECT s FROM generate_series(0, $2 - 1) AS s
+            WHERE NOT EXISTS (
+                SELECT 1 FROM account_leases
+                WHERE account_id = $1 AND slot = s AND state IN ('ACTIVE','RECLAIMING')
+            )
+            ORDER BY s LIMIT 1",
+        )
+        .bind(p.account_id.0)
+        .bind(max_concurrency.max(1))
+        .fetch_optional(&mut **tx)
+        .await?
+        .ok_or(DbError::LeaseConflict)?
+    } else {
+        let any_active: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT FROM account_leases WHERE account_id=$1
+            AND state IN ('ACTIVE','RECLAIMING'))",
+        )
+        .bind(p.account_id.0)
+        .fetch_one(&mut **tx)
+        .await?;
+        if any_active {
+            return Err(DbError::LeaseConflict);
+        }
+        0
+    };
     let lease_id = LeaseId::new_v4();
     let sql = "INSERT INTO account_leases(id,account_id,slot,lease_purpose,job_id,
         auth_session_id,owner_instance,node_id,cgroup_path,generation,state,expires_at)
-        VALUES($1,$2,0,$3,$4,$5,$6,$7,$8,$9,'ACTIVE',clock_timestamp()+make_interval(secs=>$10::int))
+        VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'ACTIVE',clock_timestamp()+make_interval(secs=>$11::int))
         ON CONFLICT(account_id,slot) WHERE state IN ('ACTIVE','RECLAIMING') DO NOTHING RETURNING expires_at";
     let expires_at = sqlx::query_scalar(sql)
         .bind(lease_id.0)
         .bind(p.account_id.0)
+        .bind(slot)
         .bind(purpose)
         .bind(job.map(|id| id.0))
         .bind(session.map(|id| id.0))
@@ -127,7 +182,7 @@ async fn insert_lease(
             generation,
         },
         account_id: p.account_id,
-        slot: 0,
+        slot,
         expires_at,
     })
 }
@@ -177,7 +232,7 @@ pub async fn acquire_job_and_account_lease(
     }
     jobs::ensure_no_inflight(&mut tx, id).await?;
     let account = accounts::lock(&mut tx, profile.account_id).await?;
-    ensure_slot_free(&mut tx, account.account_id).await?;
+    ensure_slot_free(&mut tx, account.account_id, account.max_concurrency, false).await?;
     if account.provider == ProviderKind::OpenAiCompatible {
         return Err(DbError::Invalid("CLI account required"));
     }
@@ -292,7 +347,7 @@ pub async fn acquire_account_lease(
 ) -> Result<ProfileLease, DbError> {
     let mut tx = begin(pool).await?;
     let account = accounts::lock(&mut tx, p.account_id).await?;
-    ensure_slot_free(&mut tx, account.account_id).await?;
+    ensure_slot_free(&mut tx, account.account_id, account.max_concurrency, true).await?;
     if account.node_id != p.node_id
         || account.status == AccountStatus::Disabled
         || account.provider == ProviderKind::OpenAiCompatible
@@ -1144,7 +1199,7 @@ pub async fn start_auth_session(
     {
         return Err(DbError::LeaseLost);
     }
-    ensure_slot_free(&mut tx, owner.account_id).await?;
+    ensure_slot_free(&mut tx, owner.account_id, account.max_concurrency, true).await?;
     let inserted = sqlx::query(
         "INSERT INTO auth_sessions(id,account_id,node_id,initiated_by,flow_type,expires_at)
         VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING",

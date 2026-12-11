@@ -425,6 +425,7 @@ fn add_network_and_cli_common(
                 | "NO_BROWSER"
                 | "CLAUDE_CONFIG_DIR"
                 | "GEMINI_SYSTEM_MD"
+                | "XDG_CONFIG_HOME"
                 | "TRACEPARENT"
         ) {
             return Err(crate::invalid(

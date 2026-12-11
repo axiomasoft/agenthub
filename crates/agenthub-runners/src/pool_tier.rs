@@ -563,10 +563,14 @@ impl LlmProvider for PoolTierProvider {
                 self.notify_lease_released();
                 return result;
             }
-            let baseline = profile_entries(&route.account.profile_dir).and_then(|baseline| {
-                clean_profile(&route.account.profile_dir, &baseline)?;
-                Ok(baseline)
-            });
+            let baseline = if route.account.max_concurrency > 1 {
+                Ok(std::collections::HashSet::new())
+            } else {
+                profile_entries(&route.account.profile_dir).and_then(|baseline| {
+                    clean_profile(&route.account.profile_dir, &baseline)?;
+                    Ok(baseline)
+                })
+            };
             let first = self.repair.ledger.records().len();
             let baseline = match baseline {
                 Ok(baseline) => baseline,
@@ -600,7 +604,9 @@ impl LlmProvider for PoolTierProvider {
                     .await
                     .map_err(|e| self.repair.abort.record(e.into()))?;
             }
-            if clean_profile(&route.account.profile_dir, &baseline).is_err() {
+            if route.account.max_concurrency <= 1
+                && clean_profile(&route.account.profile_dir, &baseline).is_err()
+            {
                 return Err(self.repair.abort.record(DomainError::StorageFault(
                     "credential directory cleanup failed".into(),
                 )));

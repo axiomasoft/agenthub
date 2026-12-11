@@ -53,14 +53,28 @@ impl CliSandbox {
             }
         };
         let mut extra_env: Vec<(String, String)> = preset.cli_env.clone().into_iter().collect();
+        if preset.provider == ProviderKind::Agy
+            && !extra_env.iter().any(|(k, _)| k == "XDG_CONFIG_HOME")
+        {
+            extra_env.push(("XDG_CONFIG_HOME".into(), AGY_XDG_CONFIG_HOME.into()));
+        }
         if let Some(tp) = &req.job_ctx.traceparent {
             let child_tp = TraceContext::parse(tp)
                 .map(|ctx| ctx.child_span("cli", 0).to_header_value())
                 .unwrap_or_else(|| tp.clone());
             extra_env.push(("TRACEPARENT".into(), child_tp));
         }
+        let host_dir = if req.account.max_concurrency > 1 {
+            prepare_isolated_credentials_dir(&req.account.profile_dir, &self.ephemeral_home)
+                .map_err(|e| fault(&format!("failed to prepare isolated profile dir: {e}")))?
+        } else {
+            req.account.profile_dir.clone()
+        };
+        if preset.provider == ProviderKind::Agy {
+            let _ = std::fs::create_dir_all(host_dir.join("xdg-config"));
+        }
         let credentials = CredentialsMount {
-            host_dir: req.account.profile_dir.clone(),
+            host_dir,
             container_target: target.into(),
             extra_env,
         };
@@ -110,6 +124,54 @@ impl CliSandbox {
             .await
             .map_err(|e| CliInvokeError::CleanupPending(e.to_string()))
     }
+}
+
+pub(crate) const AGY_XDG_CONFIG_HOME: &str = "/home/runner/.gemini/xdg-config";
+
+fn prepare_isolated_credentials_dir(
+    source_profile_dir: &std::path::Path,
+    ephemeral_home: &std::path::Path,
+) -> std::io::Result<PathBuf> {
+    let parent = ephemeral_home.parent().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "ephemeral_home has no parent directory",
+        )
+    })?;
+    let dest = parent.join("credentials");
+    if dest.exists() {
+        std::fs::remove_dir_all(&dest)?;
+    }
+    copy_dir_recursive_no_locks(source_profile_dir, &dest)?;
+    Ok(dest)
+}
+
+fn copy_dir_recursive_no_locks(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::create_dir_all(dst)?;
+    std::fs::set_permissions(dst, std::fs::Permissions::from_mode(0o700))?;
+    if !src.exists() {
+        return Ok(());
+    }
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str.ends_with(".lock") || name_str.ends_with("-journal") || name_str.ends_with("-wal") || name_str.ends_with("-shm") {
+            continue;
+        }
+        let src_path = entry.path();
+        let dst_path = dst.join(&name);
+        let meta = std::fs::symlink_metadata(&src_path)?;
+        if meta.file_type().is_dir() {
+            copy_dir_recursive_no_locks(&src_path, &dst_path)?;
+        } else if meta.file_type().is_file() {
+            std::fs::copy(&src_path, &dst_path)?;
+            let mode = meta.permissions().mode() & 0o700;
+            std::fs::set_permissions(&dst_path, std::fs::Permissions::from_mode(mode.max(0o600)))?;
+        }
+    }
+    Ok(())
 }
 
 pub(crate) async fn bounded(mut pipe: impl AsyncRead + Unpin, limit: u64) -> WireResult<Vec<u8>> {
@@ -365,5 +427,30 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn isolated_credentials_dir_is_disjoint_from_ephemeral_home_and_copies_without_locks() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let source = root.path().join("profile");
+        let attempt = root.path().join("attempt-1");
+        let ephemeral_home = attempt.join("home");
+        std::fs::create_dir_all(&source).expect("mkdir source");
+        std::fs::create_dir_all(&ephemeral_home).expect("mkdir home");
+        std::fs::write(source.join("auth.json"), r#"{"ok":true}"#).expect("write auth");
+        std::fs::write(source.join("auth.json.lock"), "locked").expect("write lock");
+
+        let isolated = prepare_isolated_credentials_dir(&source, &ephemeral_home)
+            .expect("prepare isolated dir");
+        assert!(!isolated.starts_with(&ephemeral_home));
+        assert!(!ephemeral_home.starts_with(&isolated));
+        assert!(isolated.join("auth.json").is_file());
+        assert!(!isolated.join("auth.json.lock").exists());
+    }
+
+    #[test]
+    fn agy_xdg_config_home_points_inside_mounted_profile_dir() {
+        assert_eq!(AGY_XDG_CONFIG_HOME, "/home/runner/.gemini/xdg-config");
+        assert!(AGY_XDG_CONFIG_HOME.starts_with("/home/runner/.gemini/"));
     }
 }

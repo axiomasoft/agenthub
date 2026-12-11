@@ -538,6 +538,13 @@ impl LoginRun<'_> {
                     ("NO_BROWSER", "true"),
                 ],
             ),
+            ProviderKind::Agy => {
+                let _ = std::fs::create_dir_all(self.profile.join("xdg-config"));
+                (
+                    "/home/runner/.gemini",
+                    vec![("XDG_CONFIG_HOME", "/home/runner/.gemini/xdg-config")],
+                )
+            }
             _ => ("/home/runner/.gemini", vec![]),
         };
         CredentialsMount {

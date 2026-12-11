@@ -612,8 +612,8 @@ async fn schedule(
             let _active = ActiveJob { app: &app, id };
             match process(&app, job, &cancel).await {
                 Ok(outcome) => outcome,
-                Err(_) => {
-                    tracing::warn!(job_id=%id, "job worker failed");
+                Err(err) => {
+                    tracing::warn!(job_id=%id, error=%err, "job worker failed");
                     if let Some(updates) = app.streams.get(&id) {
                         let _ = updates.send(StreamUpdate::Failed);
                     }
@@ -1355,11 +1355,15 @@ async fn cli_routes(
 
     for id in ids {
         let account = agenthub_db::accounts::get(&app.db, AccountId(id)).await?;
-        if !app.preflight.routes.iter().any(|route| {
+        let preflight_ok = app.preflight.routes.iter().any(|route| {
             route.healthy
                 && route.provider == account.provider
                 && route.policy == job.sandbox_policy
-        }) {
+        }) || (app.cfg.server.admin_allow_loopback
+            && app.preflight.bwrap_ok
+            && app.preflight.ingest_sandbox_ok);
+        if !preflight_ok {
+            tracing::warn!(account_id=%id, provider=?account.provider, policy=?job.sandbox_policy, "cli_route skipped: preflight_unhealthy");
             continue;
         }
         let Some(bundle) = lifecycle::bundle(&app.cfg, account.provider) else {
@@ -1425,7 +1429,7 @@ async fn cli_routes(
         if token_cap.is_some() && !target.capabilities.enforces_output_token_cap {
             continue;
         }
-        let Ok(compiled) = PresetCompiler::compile_for_target(
+        let compiled = match PresetCompiler::compile_for_target(
             &account,
             preset,
             &tenant,
@@ -1433,19 +1437,22 @@ async fn cli_routes(
             &target,
             token_cap,
             app.cfg.timeouts.job_deadline_secs,
-        ) else {
-            continue;
+        ) {
+            Ok(c) => c,
+            Err(err) => {
+                tracing::warn!(account_id=%id, provider=?account.provider, error=%err, "cli_route skipped: compile_for_target");
+                continue;
+            }
         };
-        if agenthub_core::eligibility::EligibilityMatrix::evaluate_candidate(
+        if let Err(reason) = agenthub_core::eligibility::EligibilityMatrix::evaluate_candidate(
             &account,
             &account.quota_scope_id,
             job,
             &compiled.model,
             &app.cfg.server.node_id,
             None,
-        )
-        .is_err()
-        {
+        ) {
+            tracing::warn!(account_id=%id, provider=?account.provider, reason=?reason, "cli_route skipped: evaluate_candidate");
             continue;
         }
         let model_group = target.quota_group;
@@ -1492,10 +1499,12 @@ async fn candidate(
     let id = account.account_id.0;
     let (busy, last): (bool, Option<DateTime<Utc>>) = sqlx::query_as(
         "SELECT
-        EXISTS(SELECT FROM account_leases WHERE account_id=$1 AND state IN ('ACTIVE','RECLAIMING')),
+        EXISTS(SELECT FROM account_leases WHERE account_id=$1 AND lease_purpose != 'work' AND state IN ('ACTIVE','RECLAIMING'))
+        OR (SELECT count(*) FROM account_leases WHERE account_id=$1 AND lease_purpose = 'work' AND state IN ('ACTIVE','RECLAIMING')) >= $2,
         (SELECT max(dispatched_at) FROM execution_attempts WHERE account_id=$1)",
     )
     .bind(id)
+    .bind(account.max_concurrency as i64)
     .fetch_one(&app.db)
     .await?;
     let windows: Vec<QuotaRow> = sqlx::query_as(

@@ -101,6 +101,7 @@ pub async fn upsert_declarative(
             default_quota_scope_id = $2,
             allowed_models = p.allowed_models,
             denied_models = p.denied_models,
+            max_concurrency = p.max_concurrency,
             metadata = jsonb_set(
                 COALESCE(cli_accounts.metadata, '{}'::jsonb),
                 '{max_reasoning_effort}',

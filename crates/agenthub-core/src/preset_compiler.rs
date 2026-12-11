@@ -346,14 +346,11 @@ impl PresetCompiler {
                     agy_agent(preset, &allowed_tools, &system_prompt)?,
                 );
                 files.insert("AGENTS.md".into(), project_instructions.clone());
-                let mut args = argv([
-                    "-p",
-                    BOOTSTRAP_PROMPT,
-                    "--agent",
-                    &preset.slug,
-                    "--model",
-                    model,
-                ]);
+                let mut args = argv(["-p", BOOTSTRAP_PROMPT]);
+                if preset.slug != "agenthub-default" {
+                    args.extend(argv(["--agent", &preset.slug]));
+                }
+                args.extend(argv(["--model", model]));
                 if let Some(effort) = effort_arg {
                     args.extend(argv(["--effort", effort]));
                 }

@@ -19,13 +19,15 @@ COPY migrations migrations
 COPY config config
 COPY assets assets
 
+ARG CARGO_BUILD_JOBS=2
+ENV CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}
 RUN cargo build --release --locked --bin agenthub-server
 
 FROM debian:bookworm-slim AS runtime
 # Опционально установите nodejs (ARG ENABLE_NODE_CLI=1), если в /opt/cli-bundles используются Node-based CLI (например gemini-cli).
 ARG ENABLE_NODE_CLI=0
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      bubblewrap ca-certificates tzdata \
+      bubblewrap ca-certificates jq poppler-utils python3 tzdata \
     && if [ "$ENABLE_NODE_CLI" = "1" ]; then apt-get install -y --no-install-recommends nodejs; fi \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --system --create-home --uid 1000 --shell /usr/sbin/nologin agenthub \

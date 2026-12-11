@@ -294,6 +294,8 @@ pub struct DeclarativeAccountConfig {
     pub denied_models: Vec<String>,
     #[serde(default)]
     pub max_reasoning_effort: Option<ReasoningEffort>,
+    #[serde(default, deserialize_with = "deserialize_account_max_concurrency")]
+    pub max_concurrency: Option<u32>,
 }
 
 fn default_true() -> bool {
@@ -316,6 +318,21 @@ where
     if value == 0 {
         return Err(serde::de::Error::custom(
             "max_concurrent_workers must be >= 1",
+        ));
+    }
+    Ok(value)
+}
+
+fn deserialize_account_max_concurrency<'de, D>(deserializer: D) -> Result<Option<u32>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<u32>::deserialize(deserializer)?;
+    if let Some(v) = value
+        && !(1..=8).contains(&v)
+    {
+        return Err(serde::de::Error::custom(
+            "account max_concurrency must be between 1 and 8",
         ));
     }
     Ok(value)

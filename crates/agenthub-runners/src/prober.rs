@@ -244,12 +244,21 @@ pub async fn probe_cancellable_with_warm(
         let _ = lease::release_maintenance_lease(db, &lease.fence).await;
         return Err(DbError::Io(std::io::Error::other(e)));
     }
+    let extra_env = if account.provider == ProviderKind::Agy {
+        let _ = std::fs::create_dir_all(account.profile_dir.join("xdg-config"));
+        vec![(
+            "XDG_CONFIG_HOME".into(),
+            crate::process::AGY_XDG_CONFIG_HOME.into(),
+        )]
+    } else {
+        vec![]
+    };
     let profile = BwrapProfile::Login {
         ephemeral_home: sandbox.ephemeral_home.clone(),
         credentials: CredentialsMount {
             host_dir: account.profile_dir,
             container_target: target.into(),
-            extra_env: vec![],
+            extra_env,
         },
         cli_bundle: sandbox.bundle.clone(),
         args: args.into_iter().map(String::from).collect(),

@@ -642,6 +642,7 @@ pub(super) async fn enqueue_dialogue_inputs(
         )
         .map_err(|_| ApiError::invalid("Invalid JSON Schema"))?;
     }
+    let explicit_pdf_vision = task.requires_raw_pdf_vision;
     for attachment in req.attachments {
         let file = agenthub_db::uploaded_files::get(&app.db, tenant, attachment.file_id)
             .await?
@@ -682,6 +683,14 @@ pub(super) async fn enqueue_dialogue_inputs(
                 break;
             }
         }
+    }
+    if !explicit_pdf_vision
+        && task
+            .files
+            .iter()
+            .any(|f| f.role.as_deref() == Some("reference"))
+    {
+        task.requires_raw_pdf_vision = false;
     }
     let has_files = !task.files.is_empty();
     let requested = &req.target;

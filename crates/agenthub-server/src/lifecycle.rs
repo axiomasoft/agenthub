@@ -195,7 +195,7 @@ pub async fn sync_declarative_config(
             allowed_models: acct_cfg.allowed_models.clone(),
             denied_models: acct_cfg.denied_models.clone(),
             max_reasoning_effort: acct_cfg.max_reasoning_effort,
-            max_concurrency: 1,
+            max_concurrency: acct_cfg.max_concurrency.unwrap_or(1),
             lease_generation: 0,
             auth_generation: 0,
             cooldown_until: None,
