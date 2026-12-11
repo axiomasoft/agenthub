@@ -96,16 +96,15 @@ impl PresetLoader {
                 ));
             }
         }
-        if let Some(template) = &preset.repair_prompt_template {
-            if template.len() > 4 * 1024
+        if let Some(template) = &preset.repair_prompt_template
+            && (template.len() > 4 * 1024
                 || template
                     .chars()
-                    .any(|c| c == '\0' || (c.is_control() && !matches!(c, '\n' | '\t')))
-            {
-                return Err(DomainError::InvalidRequest(
-                    "invalid preset repair_prompt_template".into(),
-                ));
-            }
+                    .any(|c| c == '\0' || (c.is_control() && !matches!(c, '\n' | '\t'))))
+        {
+            return Err(DomainError::InvalidRequest(
+                "invalid preset repair_prompt_template".into(),
+            ));
         }
         if let Some(schema) = &preset.default_json_schema {
             validate_json_schema(schema)?;
@@ -164,10 +163,10 @@ max_reasoning_effort = "xhigh"
 sandbox_policy = "doc_read"
 allowed_tools = ["view_file"]
 system_prompt = "Extract."
-[preferred_models]
-codex = "gpt-6.1-sol"
 capability_packs = ["document-analysis"]
 validators = [{ kind = "json_schema" }]
+[preferred_models]
+codex = "gpt-6.1-sol"
 "#;
         let v2 = v1.replace("version = 1", "version = 2");
         fs::write(dir.join("v2.toml"), &v2)?;

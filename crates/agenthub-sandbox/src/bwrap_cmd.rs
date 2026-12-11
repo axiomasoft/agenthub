@@ -719,18 +719,24 @@ pub fn resolve_cli_mounts(cli_bin: &Path) -> std::io::Result<CliBundleMount> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
+    use std::{fs, io};
     use tempfile::tempdir;
 
-    fn test_login_profile(extra_env: Vec<(String, String)>) -> (tempfile::TempDir, BwrapProfile) {
-        let tmp = tempdir().expect("tempdir");
+    fn invalid(msg: &str) -> io::Error {
+        io::Error::new(io::ErrorKind::InvalidInput, msg)
+    }
+
+    fn test_login_profile(
+        extra_env: Vec<(String, String)>,
+    ) -> io::Result<(tempfile::TempDir, BwrapProfile)> {
+        let tmp = tempdir()?;
         let eph = tmp.path().join("home");
         let creds = tmp.path().join("creds");
         let bundle = tmp.path().join("bundle");
-        fs::create_dir_all(&eph).expect("mkdir home");
-        fs::create_dir_all(&creds).expect("mkdir creds");
-        fs::create_dir_all(&bundle).expect("mkdir bundle");
-        fs::write(bundle.join("cli"), b"#!/bin/sh\n").expect("write cli");
+        fs::create_dir_all(&eph)?;
+        fs::create_dir_all(&creds)?;
+        fs::create_dir_all(&bundle)?;
+        fs::write(bundle.join("cli"), b"#!/bin/sh\n")?;
         let profile = BwrapProfile::Login {
             ephemeral_home: eph,
             credentials: CredentialsMount {
@@ -745,12 +751,12 @@ mod tests {
             args: vec![],
             uid: 1000,
         };
-        (tmp, profile)
+        Ok((tmp, profile))
     }
 
     #[test]
-    fn pack_mounts_are_sorted_disjoint_and_single_path_at_end() {
-        let tmp = tempdir().expect("tempdir");
+    fn pack_mounts_are_sorted_disjoint_and_single_path_at_end() -> io::Result<()> {
+        let tmp = tempdir()?;
         let eph = tmp.path().join("home");
         let creds = tmp.path().join("creds");
         let bundle = tmp.path().join("bundle");
@@ -759,9 +765,9 @@ mod tests {
         let pack_b = tmp.path().join("pack_b");
         let pack_a = tmp.path().join("pack_a");
         for d in [&eph, &creds, &bundle, &snap, &out, &pack_b, &pack_a] {
-            fs::create_dir_all(d).expect("mkdir");
+            fs::create_dir_all(d)?;
         }
-        fs::write(bundle.join("cli"), b"#!/bin/sh\n").expect("write cli");
+        fs::write(bundle.join("cli"), b"#!/bin/sh\n")?;
 
         let profile = BwrapProfile::WorkspaceCompute {
             ephemeral_home: eph,
@@ -793,7 +799,7 @@ mod tests {
             args: vec![],
             uid: 1000,
         };
-        let argv = build_bwrap_args(&profile).expect("valid packs");
+        let argv = build_bwrap_args(&profile)?;
         let path_count = argv
             .windows(2)
             .filter(|w| w[0] == "--setenv" && w[1] == "PATH")
@@ -802,7 +808,7 @@ mod tests {
         let path_val = argv
             .windows(3)
             .find(|w| w[0] == "--setenv" && w[1] == "PATH")
-            .expect("PATH setenv")[2]
+            .ok_or_else(|| invalid("missing PATH setenv"))?[2]
             .to_string_lossy()
             .into_owned();
         assert!(
@@ -814,30 +820,31 @@ mod tests {
         let ro_alpha = argv
             .windows(3)
             .position(|w| w[0] == "--ro-bind" && w[2] == "/opt/packs/alpha-pack")
-            .expect("alpha-pack mounted");
+            .ok_or_else(|| invalid("alpha-pack not mounted"))?;
         let ro_zeta = argv
             .windows(3)
             .position(|w| w[0] == "--ro-bind" && w[2] == "/opt/packs/zeta-pack")
-            .expect("zeta-pack mounted");
+            .ok_or_else(|| invalid("zeta-pack not mounted"))?;
         assert!(ro_alpha < ro_zeta);
 
         // Overlapping pack mount with snapshot_dir must be rejected.
         let mut overlapping = profile;
         if let BwrapProfile::WorkspaceCompute { packs, .. } = &mut overlapping {
             packs[0].host_dir = snap.join("nested");
-            fs::create_dir_all(&packs[0].host_dir).expect("mkdir nested");
+            fs::create_dir_all(&packs[0].host_dir)?;
         }
         assert!(build_bwrap_args(&overlapping).is_err());
+        Ok(())
     }
 
     #[test]
-    fn validator_profile_isolates_network_and_confines_exec() {
-        let tmp = tempdir().expect("tempdir");
+    fn validator_profile_isolates_network_and_confines_exec() -> io::Result<()> {
+        let tmp = tempdir()?;
         let pack_dir = tmp.path().join("pack");
         let snap = tmp.path().join("snap");
-        fs::create_dir_all(pack_dir.join("bin")).expect("mkdir pack");
-        fs::create_dir_all(&snap).expect("mkdir snap");
-        fs::write(pack_dir.join("bin/val"), b"#!/bin/sh\n").expect("write val");
+        fs::create_dir_all(pack_dir.join("bin"))?;
+        fs::create_dir_all(&snap)?;
+        fs::write(pack_dir.join("bin/val"), b"#!/bin/sh\n")?;
 
         let profile = BwrapProfile::Validator {
             pack: PackMount {
@@ -853,7 +860,7 @@ mod tests {
                 timeout_secs: 15,
             },
         };
-        let argv = build_bwrap_args_with_seccomp(&profile, Some(7)).expect("valid validator");
+        let argv = build_bwrap_args_with_seccomp(&profile, Some(7))?;
         for flag in [
             "--unshare-all",
             "--new-session",
@@ -880,15 +887,16 @@ mod tests {
             },
         };
         assert!(build_bwrap_args(&bad_rel).is_err());
+        Ok(())
     }
 
     #[test]
-    fn xdg_config_home_must_start_with_home_runner() {
+    fn xdg_config_home_must_start_with_home_runner() -> io::Result<()> {
         let (_tmp, ok_profile) = test_login_profile(vec![(
             "XDG_CONFIG_HOME".into(),
             "/home/runner/.gemini/xdg-config".into(),
-        )]);
-        let argv = build_bwrap_args(&ok_profile).expect("valid XDG_CONFIG_HOME accepted");
+        )])?;
+        let argv = build_bwrap_args(&ok_profile)?;
         assert!(argv.windows(3).any(|w| w[0] == "--setenv"
             && w[1] == "XDG_CONFIG_HOME"
             && w[2] == "/home/runner/.gemini/xdg-config"));
@@ -900,9 +908,12 @@ mod tests {
             "relative/dir",
         ] {
             let (_tmp, bad_profile) =
-                test_login_profile(vec![("XDG_CONFIG_HOME".into(), bad.into())]);
-            let err = build_bwrap_args(&bad_profile).expect_err("invalid XDG_CONFIG_HOME rejected");
+                test_login_profile(vec![("XDG_CONFIG_HOME".into(), bad.into())])?;
+            let err = build_bwrap_args(&bad_profile)
+                .err()
+                .ok_or_else(|| invalid("invalid XDG_CONFIG_HOME should be rejected"))?;
             assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
         }
+        Ok(())
     }
 }

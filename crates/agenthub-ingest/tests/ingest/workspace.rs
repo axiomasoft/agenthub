@@ -188,7 +188,8 @@ async fn disappeared_container_profile_returns_profile_unavailable() -> TestResu
         &NormalizerRegistry::default(),
     )
     .await
-    .expect_err("missing profile must fail");
+    .err()
+    .ok_or("missing profile must fail")?;
     assert!(matches!(err, IngestError::ProfileUnavailable(_)));
 
     spec.zip_profiles.push(ZipContainerProfile {

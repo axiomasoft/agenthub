@@ -261,6 +261,7 @@ fn s05_ingest_worker_rejects_traversal_and_high_ratio_zip_before_parsing() -> Te
     )
 }
 
+#[cfg(feature = "pack-document-analysis")]
 #[test]
 fn s06_ingest_worker_rejects_dtd_xxe_and_excessive_xml_depth() -> TestResult {
     for body in [r#"<!DOCTYPE Object><Object/>"#.into(),
@@ -697,7 +698,8 @@ fn s10_workbook_normalization_and_schema_validation() -> TestResult {
             &json!({"items": [{"qty": "79228162514264337593543950336", "unit_price": "1.00"}]})
                 .to_string(),
         )
-        .expect_err("overlong number rejected");
+        .err()
+        .ok_or("overlong number rejected")?;
     assert!(diags.iter().any(|d| d.json_pointer == "/items/0/qty"));
     Ok(())
 }

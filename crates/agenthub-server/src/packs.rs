@@ -32,7 +32,7 @@ pub fn normalizer_registry(enabled_packs: &[String]) -> Result<NormalizerRegistr
         {
             agenthub_pack_document_analysis::register_normalizers(&mut reg)?;
         }
-        return Ok(reg);
+        Ok(reg)
     }
     #[cfg(not(feature = "pack-document-analysis"))]
     {

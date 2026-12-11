@@ -74,6 +74,13 @@ impl TryFrom<&Value> for PerRequestOverrides {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct CompileTargetOptions<'a> {
+    pub target: &'a crate::models::CatalogTarget,
+    pub token_cap: Option<u32>,
+    pub timeout: u64,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CompilePackContext {
     pub effective_packs: Vec<String>,
@@ -162,19 +169,16 @@ impl PresetCompiler {
         token_cap: Option<u32>,
         timeout: u64,
     ) -> Result<CompiledPreset, DomainError> {
-        if account.account_id != target.account_id || account.provider != target.provider {
-            return Err(DomainError::PolicyDenied(
-                "catalog target does not match account".into(),
-            ));
-        }
-        Self::compile_effective(
+        Self::compile_for_target_with_packs(
             account,
             preset,
             tenant,
             overrides,
-            timeout,
-            Some(target),
-            token_cap,
+            CompileTargetOptions {
+                target,
+                token_cap,
+                timeout,
+            },
             &CompilePackContext::from_preset(preset),
         )
     }
@@ -184,12 +188,12 @@ impl PresetCompiler {
         preset: &AgentPreset,
         tenant: &TenantContext,
         overrides: &Value,
-        target: &crate::models::CatalogTarget,
-        token_cap: Option<u32>,
-        timeout: u64,
+        target_opts: CompileTargetOptions<'_>,
         pack_ctx: &CompilePackContext,
     ) -> Result<CompiledPreset, DomainError> {
-        if account.account_id != target.account_id || account.provider != target.provider {
+        if account.account_id != target_opts.target.account_id
+            || account.provider != target_opts.target.provider
+        {
             return Err(DomainError::PolicyDenied(
                 "catalog target does not match account".into(),
             ));
@@ -199,9 +203,9 @@ impl PresetCompiler {
             preset,
             tenant,
             overrides,
-            timeout,
-            Some(target),
-            token_cap,
+            target_opts.timeout,
+            Some(target_opts.target),
+            target_opts.token_cap,
             pack_ctx,
         )
     }

@@ -322,7 +322,7 @@ fn opaque_profile_allows_nested_archive_only_under_skip_prefix() -> TestResult {
         allow_nested_archives_in_skipped: true,
         handling: ZipHandling::PassThrough,
     };
-    let profiles = ZipProfileSet::with_host(&[acme_profile.clone()], &limits)?;
+    let profiles = ZipProfileSet::with_host(std::slice::from_ref(&acme_profile), &limits)?;
     let nested_xlsx = archive(
         &[("xl/workbook.xml", b"<workbook/>")],
         CompressionMethod::Stored,

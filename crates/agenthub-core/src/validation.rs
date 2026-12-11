@@ -280,7 +280,9 @@ mod tests {
             called: std::sync::atomic::AtomicBool::new(false),
         });
         let comp_big = CompositeValidator(vec![big]);
-        let diags = comp_big.validate(r#"{}"#).expect_err("expected truncation");
+        let Err(diags) = comp_big.validate(r#"{}"#) else {
+            return Err(DomainError::Internal("expected truncation".into()));
+        };
         assert_eq!(diags.len(), MAX_DIAGNOSTICS);
         assert_eq!(diags.last().map(|d| d.rule.as_str()), Some("truncated"));
         Ok(())

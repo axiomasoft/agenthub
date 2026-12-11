@@ -123,56 +123,52 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
-    fn resolves_core_and_pack_skills_and_rejects_conflicts_and_symlinks() {
-        let tmp = tempdir().expect("tempdir");
+    fn resolves_core_and_pack_skills_and_rejects_conflicts_and_symlinks() -> io::Result<()> {
+        let tmp = tempdir()?;
         let core = tmp.path().join("core");
         let pack = tmp.path().join("pack");
-        fs::create_dir_all(core.join("core-skill")).expect("mkdir");
-        fs::write(core.join("core-skill/SKILL.md"), b"# Core").expect("write");
-        fs::create_dir_all(pack.join("workspace-document-tools")).expect("mkdir");
-        fs::write(pack.join("workspace-document-tools/SKILL.md"), b"# Pack").expect("write");
+        fs::create_dir_all(core.join("core-skill"))?;
+        fs::write(core.join("core-skill/SKILL.md"), b"# Core")?;
+        fs::create_dir_all(pack.join("workspace-document-tools"))?;
+        fs::write(pack.join("workspace-document-tools/SKILL.md"), b"# Pack")?;
 
         let resolver = SkillResolver::from_roots(vec![
             (SkillOrigin::Core, core.clone()),
             (SkillOrigin::Pack("document-analysis".into()), pack.clone()),
-        ])
-        .expect("resolver");
+        ])?;
 
         assert!(resolver.contains("core-skill"));
         assert!(resolver.contains("workspace-document-tools"));
         assert!(resolver.contains("document-audit-rules"));
-        assert_eq!(resolver.read("core-skill", 1024).expect("read"), b"# Core");
-        assert_eq!(
-            resolver.read("document-audit-rules", 1024).expect("alias"),
-            b"# Pack"
-        );
+        assert_eq!(resolver.read("core-skill", 1024)?, b"# Core");
+        assert_eq!(resolver.read("document-audit-rules", 1024)?, b"# Pack");
 
         // Symlink escape inside SKILL.md is rejected by workspace::read_artifact.
         let secret = tmp.path().join("secret.txt");
-        fs::write(&secret, b"secret").expect("secret");
-        fs::create_dir_all(core.join("sym-skill")).expect("mkdir");
-        symlink(&secret, core.join("sym-skill/SKILL.md")).expect("symlink");
-        let sym_resolver = SkillResolver::from_roots(vec![(SkillOrigin::Core, core.clone())])
-            .expect("from_roots skips non-regular or resolves");
+        fs::write(&secret, b"secret")?;
+        fs::create_dir_all(core.join("sym-skill"))?;
+        symlink(&secret, core.join("sym-skill/SKILL.md"))?;
+        let sym_resolver = SkillResolver::from_roots(vec![(SkillOrigin::Core, core.clone())])?;
         // Manually check read fails if symlink replaces SKILL.md after indexing.
-        fs::create_dir_all(core.join("late-sym")).expect("mkdir");
-        fs::write(core.join("late-sym/SKILL.md"), b"ok").expect("write");
-        let r2 = SkillResolver::from_roots(vec![(SkillOrigin::Core, core.clone())]).expect("r2");
-        fs::remove_file(core.join("late-sym/SKILL.md")).expect("rm");
-        symlink(&secret, core.join("late-sym/SKILL.md")).expect("symlink");
+        fs::create_dir_all(core.join("late-sym"))?;
+        fs::write(core.join("late-sym/SKILL.md"), b"ok")?;
+        let r2 = SkillResolver::from_roots(vec![(SkillOrigin::Core, core.clone())])?;
+        fs::remove_file(core.join("late-sym/SKILL.md"))?;
+        symlink(&secret, core.join("late-sym/SKILL.md"))?;
         assert!(r2.read("late-sym", 1024).is_err());
         let _ = sym_resolver;
 
         // Duplicate skill name across core and pack is rejected.
-        fs::create_dir_all(pack.join("core-skill")).expect("mkdir");
-        fs::write(pack.join("core-skill/SKILL.md"), b"# Dup").expect("write");
+        fs::create_dir_all(pack.join("core-skill"))?;
+        fs::write(pack.join("core-skill/SKILL.md"), b"# Dup")?;
         let err = SkillResolver::from_roots(vec![
             (SkillOrigin::Core, core),
             (SkillOrigin::Pack("document-analysis".into()), pack),
         ])
         .err()
-        .expect("conflict");
+        .ok_or_else(|| invalid("expected conflict"))?;
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         assert!(err.to_string().contains("skill_name_conflict"));
+        Ok(())
     }
 }

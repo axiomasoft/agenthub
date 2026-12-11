@@ -66,7 +66,7 @@ impl CliSandbox {
         }
         let host_dir = if req.account.max_concurrency > 1 {
             prepare_isolated_credentials_dir(&req.account.profile_dir, &self.ephemeral_home)
-                .map_err(|e| fault(&format!("failed to prepare isolated profile dir: {e}")))?
+                .map_err(|e| fault(format!("failed to prepare isolated profile dir: {e}")))?
         } else {
             req.account.profile_dir.clone()
         };
@@ -440,22 +440,23 @@ mod tests {
     }
 
     #[test]
-    fn isolated_credentials_dir_is_disjoint_from_ephemeral_home_and_copies_without_locks() {
-        let root = tempfile::tempdir().expect("tempdir");
+    fn isolated_credentials_dir_is_disjoint_from_ephemeral_home_and_copies_without_locks()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
         let source = root.path().join("profile");
         let attempt = root.path().join("attempt-1");
         let ephemeral_home = attempt.join("home");
-        std::fs::create_dir_all(&source).expect("mkdir source");
-        std::fs::create_dir_all(&ephemeral_home).expect("mkdir home");
-        std::fs::write(source.join("auth.json"), r#"{"ok":true}"#).expect("write auth");
-        std::fs::write(source.join("auth.json.lock"), "locked").expect("write lock");
+        std::fs::create_dir_all(&source)?;
+        std::fs::create_dir_all(&ephemeral_home)?;
+        std::fs::write(source.join("auth.json"), r#"{"ok":true}"#)?;
+        std::fs::write(source.join("auth.json.lock"), "locked")?;
 
-        let isolated = prepare_isolated_credentials_dir(&source, &ephemeral_home)
-            .expect("prepare isolated dir");
+        let isolated = prepare_isolated_credentials_dir(&source, &ephemeral_home)?;
         assert!(!isolated.starts_with(&ephemeral_home));
         assert!(!ephemeral_home.starts_with(&isolated));
         assert!(isolated.join("auth.json").is_file());
         assert!(!isolated.join("auth.json.lock").exists());
+        Ok(())
     }
 
     #[test]

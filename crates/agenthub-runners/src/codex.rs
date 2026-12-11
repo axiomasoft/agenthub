@@ -40,13 +40,13 @@ pub fn parse(
     let bytes = agenthub_sandbox::workspace::read_artifact(out, Path::new("result.json"), limit)
         .map_err(unknown)?;
     let mut content = String::from_utf8(bytes).map_err(unknown)?;
-    if req.compiled_preset.json_schema.is_some() || req.job_ctx.schema_path.is_some() {
-        if serde_json::from_str::<Value>(&content).is_err() {
-            if let Some(extracted) = extract_last_json_object(&content) {
-                content = extracted.to_owned();
-            } else {
-                json(content.as_bytes())?;
-            }
+    if (req.compiled_preset.json_schema.is_some() || req.job_ctx.schema_path.is_some())
+        && serde_json::from_str::<Value>(&content).is_err()
+    {
+        if let Some(extracted) = extract_last_json_object(&content) {
+            content = extracted.to_owned();
+        } else {
+            json(content.as_bytes())?;
         }
     }
     Ok(result(req, content, reported_model.as_deref(), tokens))

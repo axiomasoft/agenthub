@@ -805,7 +805,7 @@ fn warm_session_hashes_isolate_packs_extra_skills_validators_and_prompts() -> Te
     let agent_md = base
         .files_to_stage
         .get(std::path::Path::new(".agents/agents/preset/agent.md"))
-        .expect("agy agent.md");
+        .ok_or("missing agy agent.md")?;
     assert!(agent_md.contains("skills/z-skill"));
     Ok(())
 }

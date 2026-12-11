@@ -65,32 +65,36 @@ mod tests {
     use serde_json::Value;
 
     #[test]
-    fn recovers_last_json_object_from_concatenated_multi_turn_output() {
+    fn recovers_last_json_object_from_concatenated_multi_turn_output()
+    -> Result<(), Box<dyn std::error::Error>> {
         let raw = "{\"items\":[]}\n\n{\"items\":[{\"ordinal\":1,\"rows\":[{\"name\":\"A\"}]}]}";
-        let extracted = extract_last_json_object(raw).expect("should extract last object");
-        let parsed: Value = serde_json::from_str(extracted).expect("valid json");
+        let extracted = extract_last_json_object(raw).ok_or("should extract last object")?;
+        let parsed: Value = serde_json::from_str(extracted)?;
         assert_eq!(parsed["items"][0]["ordinal"], 1);
+        Ok(())
     }
 
     #[test]
-    fn handles_nested_objects_and_braces_in_strings() {
+    fn handles_nested_objects_and_braces_in_strings() -> Result<(), Box<dyn std::error::Error>> {
         let raw = r#"{"outer":{"inner":"value } with { braces and \"escaped\" }"}}"#;
-        let extracted = extract_last_json_object(raw).expect("should extract nested object");
+        let extracted = extract_last_json_object(raw).ok_or("should extract nested object")?;
         assert_eq!(extracted, raw);
-        let parsed: Value = serde_json::from_str(extracted).expect("valid json");
+        let parsed: Value = serde_json::from_str(extracted)?;
         assert_eq!(
             parsed["outer"]["inner"],
             "value } with { braces and \"escaped\" }"
         );
+        Ok(())
     }
 
     #[test]
-    fn ignores_leading_and_trailing_garbage() {
+    fn ignores_leading_and_trailing_garbage() -> Result<(), Box<dyn std::error::Error>> {
         let raw =
             "Thinking { not json\n{\"first\":1}\nintermediate\n{\"second\":{\"ok\":true}}\ndone!";
-        let extracted = extract_last_json_object(raw).expect("should extract second object");
-        let parsed: Value = serde_json::from_str(extracted).expect("valid json");
+        let extracted = extract_last_json_object(raw).ok_or("should extract second object")?;
+        let parsed: Value = serde_json::from_str(extracted)?;
         assert_eq!(parsed["second"]["ok"], true);
+        Ok(())
     }
 
     #[test]

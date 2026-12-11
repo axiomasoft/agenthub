@@ -10,13 +10,14 @@ use uuid::Uuid;
 #[test]
 fn ingest_worker_keeps_document_contents_out_of_stderr() -> Result<(), Box<dyn std::error::Error>> {
     let canary = "PrivateDocumentText";
-    for (document, code) in [
-        (format!("PK\x03\x04{canary}"), "ingest_invalid_input"),
-        (
+    let mut cases = vec![(format!("PK\x03\x04{canary}"), "ingest_invalid_input")];
+    if cfg!(feature = "pack-document-analysis") {
+        cases.push((
             format!("<Object><{canary}></Object>"),
             "ingest_invalid_input",
-        ),
-    ] {
+        ));
+    }
+    for (document, code) in cases {
         let tmp = tempfile::tempdir()?;
         let file_id = Uuid::new_v4();
         let spec = tmp.path().join("ingest_spec.json");

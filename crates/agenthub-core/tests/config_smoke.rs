@@ -173,10 +173,7 @@ fn docker_config_deserializes_with_declarative_client() -> Result<(), toml::de::
     assert_eq!(config.webhooks.worker_poll_interval_secs, 15);
     assert!(config.webhooks.allow_private_destinations);
     assert!(config.webhooks.allow_http_for_private);
-    assert_eq!(
-        config.webhooks.allowed_internal_hosts,
-        vec!["app", "internal-app", "nginx"]
-    );
+    assert!(config.webhooks.allowed_internal_hosts.is_empty());
     assert!(config.webhooks.custom_ca_bundle_path.is_none());
     assert_eq!(config.api_clients.len(), 1);
     assert_eq!(config.api_clients[0].key_id, "local-dev");

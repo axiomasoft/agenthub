@@ -355,7 +355,8 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
-    fn inventory_rejects_reserved_skills_and_validator_config_case_insensitive_at_any_depth() {
+    fn inventory_rejects_reserved_skills_and_validator_config_case_insensitive_at_any_depth()
+    -> io::Result<()> {
         for rel in [
             ".skills/x/SKILL.md",
             "raw/.SKILLS/c",
@@ -363,17 +364,24 @@ mod tests {
             "validator_config.json",
             "raw/sub/Validator_Config.json",
         ] {
-            let tmp = tempdir().expect("tempdir");
+            let tmp = tempdir()?;
             let path = tmp.path().join(rel);
-            fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
-            fs::write(&path, b"evil").expect("write");
-            let root = File::from(
-                at::open(tmp.path(), OPEN | OFlags::DIRECTORY, Mode::empty()).expect("open"),
-            );
+            let parent = path
+                .parent()
+                .ok_or_else(|| invalid("missing parent directory"))?;
+            fs::create_dir_all(parent)?;
+            fs::write(&path, b"evil")?;
+            let root = File::from(at::open(
+                tmp.path(),
+                OPEN | OFlags::DIRECTORY,
+                Mode::empty(),
+            )?);
             let mut files = HashSet::new();
-            let err =
-                inventory(&root, Path::new(""), &mut files).expect_err("must reject reserved name");
+            let err = inventory(&root, Path::new(""), &mut files)
+                .err()
+                .ok_or_else(|| invalid("must reject reserved name"))?;
             assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "rel={rel}");
         }
+        Ok(())
     }
 }

@@ -107,8 +107,10 @@ fn xml_normalizer_decodes_windows_1251_and_enforces_limits() -> TestResult {
     assert_eq!(doc.tree.name, "сметы");
     assert_eq!(doc.tree.children[0].text, "Кирпич 12.500");
 
-    let mut strict = IngestLimits::default();
-    strict.max_xml_depth = 1;
+    let strict = IngestLimits {
+        max_xml_depth: 1,
+        ..IngestLimits::default()
+    };
     let err = normalize_xml(b"<a><b/></a>", &strict)
         .err()
         .ok_or("expected depth limit error")?;
@@ -243,10 +245,11 @@ async fn ocr_uses_multipart_checks_counts_and_sanitizes_html() -> TestResult {
                 break;
             }
             req.extend_from_slice(&buf[..n]);
-            if req.windows(4).any(|w| w == b"\r\n\r\n") && req.windows(2).any(|w| w == b"--") {
-                if String::from_utf8_lossy(&req).contains("%PDF-1.4") {
-                    break;
-                }
+            if req.windows(4).any(|w| w == b"\r\n\r\n")
+                && req.windows(2).any(|w| w == b"--")
+                && String::from_utf8_lossy(&req).contains("%PDF-1.4")
+            {
+                break;
             }
         }
         let body = serde_json::json!({

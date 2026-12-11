@@ -176,6 +176,9 @@ async fn lifecycle_seed_preset_loader_validates_shipped_presets_and_rejects_bad_
     bad_cfg.storage.seed_presets_dir = seeds_dir.clone();
     bad_cfg.storage.schemas_dir = schemas_dir;
     bad_cfg.storage.skills_root_dir = skills_dir.clone();
+    if let Some(pack) = bad_cfg.capability_packs.get_mut("document-analysis") {
+        pack.skills_dir = None;
+    }
 
     // Missing declared skill SKILL.md must fail closed at startup seed validation.
     assert!(load_validated_seed_presets(&bad_cfg).await.is_err());

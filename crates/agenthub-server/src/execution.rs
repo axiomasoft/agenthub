@@ -15,7 +15,7 @@ use agenthub_core::{
         ValidatorSpec,
     },
     pamws::AccountCandidate,
-    preset_compiler::{CompilePackContext, PresetCompiler, TenantContext},
+    preset_compiler::{CompilePackContext, CompileTargetOptions, PresetCompiler, TenantContext},
     validation::{CompiledJsonSchemaValidator, CompositeValidator, ResponseValidator},
 };
 use agenthub_db::{
@@ -1502,9 +1502,11 @@ async fn cli_routes(
             preset,
             &tenant,
             &overrides,
-            &target,
-            token_cap,
-            app.cfg.timeouts.job_deadline_secs,
+            CompileTargetOptions {
+                target: &target,
+                token_cap,
+                timeout: app.cfg.timeouts.job_deadline_secs,
+            },
             &pack_ctx,
         ) {
             Ok(c) => c,
