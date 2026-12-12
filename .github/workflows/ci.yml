@@ -1,58 +1,223 @@
+# Routine CI for the AgentHub workspace. Tier 1 is the fast quality gate (workflow
+# lint, rustfmt, scripts, cargo-deny, cargo-machete, clippy). Tier 2 runs the test and
+# build jobs in parallel once the gate is green. "CI gate" closes the graph and is the
+# one required check. There is no schedule: deep checks are started by hand.
 name: CI
 
+# Always create the required check. The changes job scopes pull requests by path.
 on:
   push:
     branches: [main]
   pull_request:
+    branches: [main]
   workflow_dispatch:
 
+permissions: {}
+
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_NET_RETRY: "10"
+  CARGO_INCREMENTAL: "0"
+  RUST_BACKTRACE: short
 
 jobs:
-  lint:
-    name: Format & Clippy
-    runs-on: ubuntu-latest
+  changes:
+    name: changes
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      rust: ${{ github.event_name != 'pull_request' || steps.filter.outputs.rust == 'true' }}
+      docker: ${{ github.event_name != 'pull_request' || steps.filter.outputs.docker == 'true' }}
+      ocr: ${{ github.event_name != 'pull_request' || steps.filter.outputs.ocr == 'true' }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: github.event_name == 'pull_request'
         with:
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
+          persist-credentials: false
+      # Pushes and manual runs test everything; only pull requests are scoped by path.
+      - id: filter
+        if: github.event_name == 'pull_request'
+        uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+        with:
+          filters: |
+            rust:
+              - "crates/**"
+              - "Cargo.toml"
+              - "Cargo.lock"
+              - "rust-toolchain.toml"
+              - "deny.toml"
+              - "migrations/**"
+              - "config/**"
+              - "packs/**"
+              - "assets/**"
+              - "scripts/**"
+              - "deploy/**"
+              - "docker-compose.yml"
+              # Test harnesses and CLI fixtures are read with include_str!.
+              - "plan/examples/**"
+              - ".github/**"
+            docker:
+              - "crates/**"
+              - "Cargo.toml"
+              - "Cargo.lock"
+              - "rust-toolchain.toml"
+              - "migrations/**"
+              - "config/**"
+              - "packs/**"
+              - "assets/**"
+              - "deploy/**"
+              - "docker-compose.yml"
+              - ".dockerignore"
+              - ".github/**"
+            ocr:
+              - "deploy/docling-ocr/**"
+              - ".github/**"
+
+  workflow-lint:
+    name: lint (workflows and scripts)
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
+        with:
+          tool: actionlint@1.7.12,shellcheck
+      - name: actionlint
+        run: actionlint -color
+      - name: shellcheck
+        run: shellcheck scripts/*.sh deploy/*.sh
+      - name: zizmor
+        uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
+        with:
+          inputs: .github
+          online-audits: "false"
+          advanced-security: "false"
+          annotations: "true"
+          version: "1.33.1"
+          persona: regular
+      - name: Domain leak check
+        run: ./scripts/check-domain-leaks.sh
+      - name: Admin UI script parses
+        run: node --check assets/admin/app.js
+
+  rust-fmt:
+    name: lint (rustfmt)
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: $/.github/actions/setup-rust
+        with:
+          components: rustfmt
       - run: cargo fmt --all --check
-      - run: ./scripts/check-domain-leaks.sh
-      - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
-      - run: cargo clippy -p agenthub-server --no-default-features --all-targets -- -D warnings
-      - name: Verify dependency graph isolation
+
+  deny:
+    name: lint (dependencies)
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: $/.github/actions/setup-rust
+      - uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
+        with:
+          tool: cargo-deny@0.22.3,cargo-machete@0.10.1
+      # Advisories, yanked crates, licenses, bans and sources from deny.toml.
+      - run: cargo deny check
+      - run: cargo machete
+      # The pack and core builds must not pull optional parsers or runtime crates.
+      - name: Dependency graph isolation
         run: |
-          dep_absent() { ! cargo tree --locked -p "$1" $2 -e normal --prefix none --format '{p}' | awk '{print $1}' | grep -qxE "$3"; }
+          set -euo pipefail
+          dep_absent() {
+            local package=$1 flags=$2 pattern=$3
+            local -a args=()
+            read -ra args <<< "$flags"
+            if cargo tree --locked -p "$package" "${args[@]}" -e normal --prefix none --format '{p}' \
+              | awk '{print $1}' | grep -qxE "$pattern"; then
+              echo "::error::$package $flags depends on $pattern"
+              return 1
+            fi
+          }
           dep_absent agenthub-server "--no-default-features" 'calamine|agenthub-pack-document-analysis'
           dep_absent agenthub-ingest "" 'calamine|embacle'
           dep_absent agenthub-doc-kit "" 'agenthub-(core|db|sandbox|auth|ingest|runners|server|pack-document-analysis)'
           dep_absent agenthub-pack-document-analysis "" 'embacle|agenthub-(db|runners|server)'
           dep_absent agenthub-pack-document-analysis "--depth 1" 'agenthub-sandbox'
 
-  unit-tests:
-    name: Unit & Contract Tests
-    runs-on: ubuntu-latest
+  clippy:
+    name: lint (clippy)
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
-      - name: Install bubblewrap
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends bubblewrap
-      - uses: dtolnay/rust-toolchain@1.99.1
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo test -p agenthub-server --no-default-features --locked
-      - run: cargo test --workspace --all-features --locked --exclude agenthub-db
-      - run: cargo test -p agenthub-db --lib --locked
-      - run: cargo test -p agenthub-server --test schema_examples --locked
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: $/.github/actions/setup-rust
+        with:
+          components: clippy
+          cache-key: clippy
+      - run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+      # The core server image is built without the document-analysis pack.
+      - run: cargo clippy --locked -p agenthub-server --no-default-features --all-targets -- -D warnings
+
+  unit-tests:
+    name: test (unit and contract)
+    needs: [changes, rust-fmt, deny, clippy]
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: $/.github/actions/setup-rust
+        with:
+          # poppler-utils backs the doc-kit PDF reference tests.
+          packages: bubblewrap poppler-utils
+          check-bwrap: "true"
+          cache-key: test
+      - run: cargo test --locked -p agenthub-server --no-default-features
+      - run: cargo test --locked --workspace --all-features --exclude agenthub-db
+      - run: cargo test --locked -p agenthub-db --lib
+      - run: cargo test --locked -p agenthub-server --test schema_examples
 
   integration-tests:
-    name: PostgreSQL 17 & E2E Tests
-    runs-on: ubuntu-latest
+    name: test (PostgreSQL 17 and E2E)
+    needs: [changes, rust-fmt, deny, clippy]
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
     services:
       postgres:
         image: postgres:17-alpine
@@ -70,47 +235,71 @@ jobs:
     env:
       TEST_DATABASE_URL: postgres://agenthub:agenthub_test_password@127.0.0.1:5432/agenthub_test
     steps:
-      - uses: actions/checkout@v4
-      - name: Install bubblewrap
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends bubblewrap
-      - uses: dtolnay/rust-toolchain@1.99.1
-      - uses: Swatinem/rust-cache@v2
-      - name: Run PostgreSQL integration & runner tests
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: $/.github/actions/setup-rust
+        with:
+          packages: bubblewrap
+          check-bwrap: "true"
+          cache-key: integration
+      - name: PostgreSQL integration and runner tests
         run: |
-          cargo test -p agenthub-db --test postgres_integration --locked
-          cargo test -p agenthub-auth --test auth_security_tests --locked
-          cargo test -p agenthub-runners --test routing_scenarios --locked
-          cargo test -p agenthub-server --test ingest_worker --locked -- --include-ignored
-      - name: Run agenthub-server Phase 6 API E2E matrix
+          cargo test --locked -p agenthub-db --test postgres_integration
+          cargo test --locked -p agenthub-auth --test auth_security_tests
+          cargo test --locked -p agenthub-runners --test routing_scenarios
+          cargo test --locked -p agenthub-server --test ingest_worker -- --include-ignored
+      # nginx/redirect need host TLS fixtures, systemd and strict_v2 need a delegated
+      # cgroup tree, docker_compose is covered by the docker-smoke job.
+      - name: Phase 6 API E2E matrix (includes the Compose drain and OCR tests)
         run: |
-          cargo test -p agenthub-server --test phase6 --locked -- --include-ignored --test-threads=1 \
+          cargo test --locked -p agenthub-server --test phase6 -- --include-ignored --test-threads=1 \
             --skip nginx \
             --skip redirect \
             --skip systemd \
             --skip strict_v2 \
             --skip docker_compose
 
-  docker-smoke:
-    name: Docker Build & Live API Smoke
-    runs-on: ubuntu-latest
+  ocr-tests:
+    name: test (docling-ocr sidecar)
+    needs: [changes, workflow-lint]
+    if: needs.changes.outputs.ocr == 'true'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
-      - name: Build & start Docker Compose stack
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The tests stub fastapi, pypdf and docling, so the system interpreter is enough.
+      - name: Worker pool unit tests
+        working-directory: deploy/docling-ocr
+        run: python3 -m unittest -v test_app
+
+  docker-smoke:
+    name: build (Docker image and live API smoke)
+    needs: [changes, workflow-lint]
+    if: needs.changes.outputs.docker == 'true'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build and start the Compose stack
         run: |
           mkdir -p cli-bundles
-          docker compose up -d --build
-      - name: Wait for healthy & verify API endpoints
+          docker compose up -d --build --wait --wait-timeout 180
+      - name: Verify API endpoints
         run: |
           set -euo pipefail
-          for i in $(seq 1 40); do
-            if curl -fsS http://127.0.0.1:8080/healthz >/dev/null; then
-              break
-            fi
-            sleep 2
-          done
-          curl -fsS http://127.0.0.1:8080/healthz | grep -q '"status":"ok"'
-          curl -fsS http://127.0.0.1:8080/readyz | grep -q '"ready":true'
-          curl -fsS http://127.0.0.1:8080/readyz | grep -q '"ingest_sandbox_ok":true'
+          curl -fsS --retry 20 --retry-delay 2 --retry-all-errors http://127.0.0.1:8080/healthz | grep -q '"status":"ok"'
+          readyz=$(curl -fsS http://127.0.0.1:8080/readyz)
+          grep -q '"ready":true' <<< "$readyz"
+          grep -q '"ingest_sandbox_ok":true' <<< "$readyz"
           curl -fsS -H "Authorization: Bearer sk-agenthub-local-dev.agenthub-dev-client-secret" \
             http://127.0.0.1:8080/v1/models | grep -q 'pool/auto'
           docker compose exec -T agenthub-server agenthub-server accounts list --config /etc/agenthub/agenthub.toml
@@ -119,6 +308,37 @@ jobs:
       - name: Dump logs on failure
         if: failure()
         run: docker compose logs --tail=200
-      - name: Tear down Compose stack
+      - name: Tear down the Compose stack
         if: always()
         run: docker compose down -v
+
+  ci-gate:
+    name: CI gate
+    if: always()
+    needs:
+      - changes
+      - workflow-lint
+      - rust-fmt
+      - deny
+      - clippy
+      - unit-tests
+      - integration-tests
+      - ocr-tests
+      - docker-smoke
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Verify the result of every in-scope job
+        env:
+          JOBS: ${{ toJSON(needs) }}
+        run: |
+          jq -e '
+            . as $jobs | .changes.outputs as $scope |
+            def passed($names; $enabled):
+              all($names[]; $jobs[.].result == (if $enabled then "success" else "skipped" end));
+            passed(["changes", "workflow-lint"]; true) and
+            passed(["rust-fmt", "deny", "clippy", "unit-tests", "integration-tests"]; $scope.rust == "true") and
+            passed(["ocr-tests"]; $scope.ocr == "true") and
+            passed(["docker-smoke"]; $scope.docker == "true")
+          ' <<< "$JOBS"

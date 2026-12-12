@@ -1,0 +1,71 @@
+name: Set up the AgentHub Rust workspace
+description: >-
+  Installs the toolchain pinned in rust-toolchain.toml, optional Debian packages the
+  sandbox and document tests need, and restores the Cargo cache. rustup reads
+  rust-toolchain.toml from the working directory, so the pinned channel is the default.
+
+inputs:
+  components:
+    description: Extra rustup components, space separated (for example "clippy").
+    default: ""
+  packages:
+    description: Debian packages to install with apt, space separated.
+    default: ""
+  cache-key:
+    description: Cargo cache key; jobs that compile the same crate set share it. Empty skips the cache.
+    default: ""
+  check-bwrap:
+    description: Fail early when bubblewrap cannot create the namespaces the sandbox tests need.
+    default: "false"
+
+runs:
+  using: composite
+  steps:
+    - name: Install the pinned Rust toolchain
+      shell: bash
+      env:
+        COMPONENTS: ${{ inputs.components }}
+      run: |
+        set -euo pipefail
+        channel=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
+        [[ -n "$channel" ]] || { echo "::error::no channel in rust-toolchain.toml"; exit 1; }
+        args=(--profile minimal)
+        for component in $COMPONENTS; do args+=(--component "$component"); done
+        rustup toolchain install "$channel" "${args[@]}"
+        rustup default "$channel"
+        rustc --version --verbose
+
+    - name: Install system packages
+      if: inputs.packages != ''
+      shell: bash
+      env:
+        PACKAGES: ${{ inputs.packages }}
+      run: |
+        set -euo pipefail
+        read -ra packages <<< "$PACKAGES"
+        sudo apt-get update -qq
+        sudo apt-get install -y -qq --no-install-recommends "${packages[@]}"
+
+    # The sandbox tests need unprivileged user, mount, pid and network namespaces.
+    # Checking once here turns a runner policy change into one clear error instead of
+    # dozens of failing tests.
+    - name: Check bubblewrap namespaces
+      if: inputs.check-bwrap == 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        if [[ -r /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]]; then
+          echo "apparmor_restrict_unprivileged_userns=$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns)"
+        fi
+        bwrap --unshare-all --die-with-parent --ro-bind / / --proc /proc --dev /dev /bin/true \
+          || { echo "::error::bubblewrap cannot create namespaces on this runner"; exit 1; }
+
+    - name: Restore the Cargo cache
+      if: inputs.cache-key != ''
+      uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      with:
+        shared-key: ${{ inputs.cache-key }}
+        # Reserve cache writes for main so branches do not evict each other.
+        save-if: ${{ github.ref == 'refs/heads/main' }}
+        # Keep compiled dependencies even when a later test step fails.
+        cache-on-failure: "true"
