@@ -457,7 +457,9 @@ fn bounded_zip64_workbook_supports_both_legacy_and_zip64_counts() -> TestResult 
     let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
     writer.start_file("xl/workbook.xml", SimpleFileOptions::default())?;
     std::io::Write::write_all(&mut writer, b"<workbook/>")?;
-    writer.set_zip64_comment(Some("zip64"));
+    // zip 9 replaced the ZIP64 comment setter with the raw extensible data sector;
+    // it still forces a ZIP64 end record followed by these 5 bytes.
+    writer.set_raw_zip64_extensible_data_sector(Box::from(&b"zip64"[..]));
     let mut bytes = writer.finish()?.into_inner();
     let limits = IngestLimits {
         max_zip_entries: 1,

@@ -14,8 +14,7 @@ fn calamine_workbook_api_compiles() {
     check_formula_api::<Xls<WorkbookSource>>();
     check_formula_api::<Xlsb<WorkbookSource>>();
 
-    let _ = Xlsx::<WorkbookSource>::load_merged_regions;
-    let _ = Xlsx::<WorkbookSource>::merged_regions_by_sheet;
-    let _ = Xlsx::<WorkbookSource>::worksheet_merge_cells;
-    let _ = Xls::<WorkbookSource>::worksheet_merge_cells;
+    let _ = Xlsx::<WorkbookSource>::merge_cells_by_sheet_name;
+    let _ = Xls::<WorkbookSource>::merge_cells_by_sheet_name;
+    let _ = Xlsb::<WorkbookSource>::merge_cells_by_sheet_name;
 }

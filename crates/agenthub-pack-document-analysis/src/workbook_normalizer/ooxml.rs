@@ -11,7 +11,7 @@ use super::{Coord, Formulas, RawNumbers, SheetBounds, WorkbookZip, coordinate, f
 use crate::{
     IngestError, IngestLimits, Result,
     limits::bound,
-    xml_normalizer::{attributes, scan_xml},
+    xml_normalizer::{attributes, general_ref, scan_xml},
 };
 use agenthub_ingest::magic::{is_xl_embeddings_entry, safe_zip_name};
 
@@ -24,7 +24,7 @@ pub(super) fn relationships(
     let mut relationships = BTreeMap::new();
     scan_xml(BufReader::new(archive.by_name(part)?), limits, |event| {
         if let Event::Start(start) | Event::Empty(start) = event
-            && start.local_name().as_ref() == b"Relationship"
+            && start.local_name().as_ref() == "Relationship"
         {
             let id = raw_attribute(&start, "Id")?
                 .ok_or_else(|| IngestError::invalid("missing relationship Id"))?;
@@ -61,18 +61,19 @@ pub(super) fn scan_package_xml(
 ) -> Result<()> {
     for index in 0..archive.len() {
         let entry = archive.by_index(index)?;
-        if entry.is_dir() || (skip_embeddings && is_xl_embeddings_entry(entry.name(), false)) {
+        let entry_name = entry.name()?.into_owned();
+        if entry.is_dir() || (skip_embeddings && is_xl_embeddings_entry(&entry_name, false)) {
             continue;
         }
-        let name = entry.name().to_ascii_lowercase();
+        let name = entry_name.to_ascii_lowercase();
         let relationships = name.ends_with(".rels");
         if relationships
-            || (!handled(entry.name()) && (name.ends_with(".xml") || name.ends_with(".vml")))
+            || (!handled(&entry_name) && (name.ends_with(".xml") || name.ends_with(".vml")))
         {
             scan_xml(BufReader::new(entry), limits, |event| {
                 if relationships
                     && let Event::Start(start) | Event::Empty(start) = event
-                    && start.local_name().as_ref() == b"Relationship"
+                    && start.local_name().as_ref() == "Relationship"
                 {
                     let attrs = attributes(&start)?;
                     if attrs
@@ -101,9 +102,9 @@ pub(super) fn preflight_xlsx(
     let mut package_paths = BTreeMap::new();
     for index in 0..zip.len() {
         let entry = zip.by_index(index)?;
-        let path = entry.name();
-        if !is_xl_embeddings_entry(path, entry.is_dir()) {
-            package_paths.insert(path.to_ascii_lowercase(), path.to_owned());
+        let path = entry.name()?;
+        if !is_xl_embeddings_entry(&path, entry.is_dir()) {
+            package_paths.insert(path.to_ascii_lowercase(), path.into_owned());
         }
     }
     let rels_path = package_paths
@@ -116,7 +117,7 @@ pub(super) fn preflight_xlsx(
         limits,
         |event| {
             if let Event::Start(start) | Event::Empty(start) = event
-                && start.local_name().as_ref() == b"sheet"
+                && start.local_name().as_ref() == "sheet"
             {
                 let mut attrs = attributes(&start)?;
                 let name = required(&mut attrs, "name")?;
@@ -205,21 +206,21 @@ fn count_shared_strings(input: impl std::io::BufRead, limits: &IngestLimits) -> 
     let mut phonetic = false;
     scan_xml(input, limits, |event| {
         match event {
-            Event::Empty(start) if start.local_name().as_ref() == b"si" => {
+            Event::Empty(start) if start.local_name().as_ref() == "si" => {
                 return Err(IngestError::invalid("empty shared string record"));
             }
-            Event::Empty(start) if start.local_name().as_ref() == b"rPh" => {}
+            Event::Empty(start) if start.local_name().as_ref() == "rPh" => {}
             Event::Start(start) | Event::Empty(start) => match start.local_name().as_ref() {
-                b"si" if has_content.replace(false).is_some() => {
+                "si" if has_content.replace(false).is_some() => {
                     return Err(IngestError::invalid("nested shared string record"));
                 }
-                b"r" | b"t" if !phonetic && has_content.is_some() => has_content = Some(true),
-                b"rPh" => phonetic = true,
+                "r" | "t" if !phonetic && has_content.is_some() => has_content = Some(true),
+                "rPh" => phonetic = true,
                 _ => {}
             },
             Event::End(end) => match end.local_name().as_ref() {
-                b"rPh" => phonetic = false,
-                b"si" => {
+                "rPh" => phonetic = false,
+                "si" => {
                     if has_content.take() != Some(true) {
                         return Err(IngestError::invalid("empty shared string record"));
                     }
@@ -241,11 +242,7 @@ fn raw_attribute(start: &BytesStart<'_>, key: &str) -> Result<Option<String>> {
     let attr = start
         .try_get_attribute(key)
         .map_err(|_| IngestError::invalid("invalid OOXML attribute"))?;
-    attr.map(|attr| {
-        String::from_utf8(attr.value.into_owned())
-            .map_err(|_| IngestError::invalid("invalid OOXML attribute encoding"))
-    })
-    .transpose()
+    Ok(attr.map(|attr| attr.value.into_owned()))
 }
 
 fn required(attrs: &mut BTreeMap<String, String>, name: &str) -> Result<String> {
@@ -322,34 +319,28 @@ impl WorksheetScan {
                 self.end(start.local_name().as_ref())?;
             }
             Event::End(end) => self.end(end.local_name().as_ref())?,
-            Event::Text(text) if self.reading_value => self.numeric_value.push_str(
-                &text
-                    .unescape()
-                    .map_err(|_| IngestError::invalid("invalid worksheet text"))?,
-            ),
+            Event::Text(text) if self.reading_value => {
+                self.numeric_value.push_str(&text.xml10_content());
+            }
+            Event::GeneralRef(reference) if self.reading_value => {
+                self.numeric_value.push(general_ref(&reference)?);
+            }
             Event::Text(text) => {
                 if let Some((_, formula)) = &mut self.formula {
-                    formula.push_str(
-                        &text
-                            .unescape()
-                            .map_err(|_| IngestError::invalid("invalid worksheet formula text"))?,
-                    );
+                    formula.push_str(&text.xml10_content());
+                }
+            }
+            Event::GeneralRef(reference) => {
+                if let Some((_, formula)) = &mut self.formula {
+                    formula.push(general_ref(&reference)?);
                 }
             }
             Event::CData(text) if self.reading_value => {
-                self.numeric_value.push_str(
-                    &text
-                        .decode()
-                        .map_err(|_| IngestError::invalid("invalid worksheet CDATA"))?,
-                );
+                self.numeric_value.push_str(&text.xml10_content());
             }
             Event::CData(text) => {
                 if let Some((_, formula)) = &mut self.formula {
-                    formula.push_str(
-                        &text
-                            .decode()
-                            .map_err(|_| IngestError::invalid("invalid worksheet CDATA"))?,
-                    );
+                    formula.push_str(&text.xml10_content());
                 }
             }
             _ => {}
@@ -359,7 +350,7 @@ impl WorksheetScan {
 
     fn start(&mut self, start: &BytesStart<'_>, limits: &IngestLimits) -> Result<()> {
         match start.local_name().as_ref() {
-            b"dimension" | b"mergeCell" => {
+            "dimension" | "mergeCell" => {
                 let reference = raw_attribute(start, "ref")?
                     .ok_or_else(|| IngestError::invalid("missing worksheet range"))?;
                 let (first, last) = sheet_range(&reference, limits)?;
@@ -369,11 +360,11 @@ impl WorksheetScan {
                     limits.max_cells_per_workbook,
                     "max_cells_per_workbook",
                 )?;
-                if start.local_name().as_ref() == b"dimension" {
+                if start.local_name().as_ref() == "dimension" {
                     self.declared_area = self.declared_area.max(area);
                 }
             }
-            b"row" => {
+            "row" => {
                 if let Some(row) = raw_attribute(start, "r")? {
                     self.row = row_number(&row)?;
                 }
@@ -386,7 +377,7 @@ impl WorksheetScan {
                 )?;
                 coordinate((self.row, 0), limits)?;
             }
-            b"c" => {
+            "c" => {
                 if self.cell.is_some() {
                     return Err(IngestError::invalid("nested worksheet cell"));
                 }
@@ -421,7 +412,7 @@ impl WorksheetScan {
                 self.value_seen = false;
                 self.formula_seen = false;
             }
-            b"v" => {
+            "v" => {
                 if self.value_seen {
                     return Err(IngestError::invalid("duplicate worksheet cell value"));
                 }
@@ -430,7 +421,7 @@ impl WorksheetScan {
                     .cell
                     .is_some_and(|(_, kind)| !matches!(kind, CellKind::Other))
             }
-            b"f" if self.cell.is_some() => {
+            "f" if self.cell.is_some() => {
                 if self.formula_seen || self.reading_value {
                     return Err(IngestError::invalid("unexpected worksheet formula"));
                 }
@@ -463,15 +454,15 @@ impl WorksheetScan {
         Ok(())
     }
 
-    fn end(&mut self, tag: &[u8]) -> Result<()> {
+    fn end(&mut self, tag: &str) -> Result<()> {
         match tag {
-            b"row" => {
+            "row" => {
                 self.row += 1;
                 self.column = 0;
             }
-            b"v" => self.reading_value = false,
-            b"f" if self.formula.is_some() => self.end_formula()?,
-            b"c" => {
+            "v" => self.reading_value = false,
+            "f" if self.formula.is_some() => self.end_formula()?,
+            "c" => {
                 let value = self.numeric_value.trim();
                 match self.cell.take() {
                     Some((coord, CellKind::Numeric)) if !value.is_empty() => {

@@ -182,11 +182,12 @@ pub(super) fn preflight_xlsb(
         .filter(|path| path.starts_with("xl/worksheets/"))
         .cloned()
         .collect();
-    sheets.extend(
-        zip.file_names()
-            .filter(|name| name.starts_with("xl/worksheets/") && name.ends_with(".bin"))
-            .map(str::to_owned),
-    );
+    for name in zip.file_names() {
+        let name = name?;
+        if name.starts_with("xl/worksheets/") && name.ends_with(".bin") {
+            sheets.insert(name.into_owned());
+        }
+    }
     bound(sheets.len() as u64, limits.max_sheets, "max_sheets")?;
     let mut budget = WorkbookCells::default();
     let mut merges = BTreeMap::new();

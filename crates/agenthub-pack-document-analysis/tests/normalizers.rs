@@ -48,7 +48,11 @@ fn xlsx_with_parts(sheet: &str, parts: &[(&str, &[u8])]) -> TestResult<Vec<u8>> 
         ),
         (
             "xl/_rels/workbook.xml.rels",
-            br#"<Relationships><Relationship Id="rId1" Target="worksheets/sheet1.xml"/></Relationships>"#,
+            br#"<Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#,
+        ),
+        (
+            "_rels/.rels",
+            br#"<Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#,
         ),
         ("xl/worksheets/sheet1.xml", sheet.as_bytes()),
     ];
@@ -123,6 +127,53 @@ fn xml_normalizer_decodes_windows_1251_and_enforces_limits() -> TestResult {
     .err()
     .ok_or("expected DOCTYPE rejection")?;
     assert!(dtd_err.to_string().contains("DOCTYPE"));
+    Ok(())
+}
+
+#[test]
+fn xml_normalizer_resolves_only_predefined_and_character_references() -> TestResult {
+    let limits = IngestLimits::default();
+    let doc = normalize_xml(
+        b"<r a=\"x &amp; y\">A &amp; B &lt;&#x41;&#66;&gt;<![CDATA[&raw]]>\r\nend</r>",
+        &limits,
+    )?;
+    assert_eq!(
+        doc.tree.text,
+        "A & B <AB>&raw
+end"
+    );
+    assert_eq!(
+        doc.tree.attributes.get("a").map(String::as_str),
+        Some("x & y")
+    );
+
+    for (input, reason) in [
+        (&b"<r>&nbsp;</r>"[..], "unsupported XML entity reference"),
+        (&b"<r>&#0;</r>"[..], "invalid XML character reference"),
+        (&b"<r>&#xFFFE;</r>"[..], "unsupported XML entity reference"),
+        (&b"&amp;<r/>"[..], "outside XML root"),
+    ] {
+        let err = normalize_xml(input, &limits)
+            .err()
+            .ok_or("expected XML reference rejection")?;
+        assert!(err.to_string().contains(reason), "{input:?}: {err}");
+    }
+    Ok(())
+}
+
+#[test]
+fn workbook_preflight_resolves_formula_references_and_rejects_unknown_entities() -> TestResult {
+    let escaped =
+        WORKSHEET_WITH_FORMULA_AND_OVERRIDE.replace("<f>B2*C2</f>", "<f>IF(B2&gt;1,B2*C2,0)</f>");
+    let artifacts = normalize_workbook(&xlsx_with_parts(&escaped, &[])?, &IngestLimits::default())?;
+    assert_eq!(artifacts.sheets[0].rows[1][3].value, "2400.00");
+
+    let unknown = WORKSHEET_WITH_FORMULA_AND_OVERRIDE.replace("<f>B2*C2</f>", "<f>B2&bogus;C2</f>");
+    let err = match normalize_workbook(&xlsx_with_parts(&unknown, &[])?, &IngestLimits::default()) {
+        Ok(_) => return Err("unknown entity inside XLSX worksheet must fail".into()),
+        Err(err) => err,
+    };
+    assert!(err.to_string().contains("entity"), "{err}");
     Ok(())
 }
 

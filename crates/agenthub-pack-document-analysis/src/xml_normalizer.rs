@@ -7,8 +7,8 @@ use agenthub_ingest::{
 };
 use encoding_rs::WINDOWS_1251;
 use quick_xml::{
-    Reader,
-    events::{BytesStart, Event},
+    Reader, XmlVersion,
+    events::{BytesRef, BytesStart, Event},
 };
 use rust_decimal::Decimal;
 use serde::Serialize;
@@ -44,8 +44,8 @@ pub(crate) fn attributes(element: &BytesStart<'_>) -> Result<BTreeMap<String, St
         .map(|attr| {
             let attr = attr.map_err(|_| IngestError::invalid("invalid XML attribute"))?;
             Ok((
-                xml_name(attr.key.as_ref())?,
-                attr.unescape_value()
+                attr.key.as_ref().to_owned(),
+                attr.normalized_value(XmlVersion::Implicit1_0)
                     .map_err(|e| IngestError::invalid(e.to_string()))?
                     .into_owned(),
             ))
@@ -53,10 +53,23 @@ pub(crate) fn attributes(element: &BytesStart<'_>) -> Result<BTreeMap<String, St
         .collect()
 }
 
-fn xml_name(name: &[u8]) -> Result<String> {
-    std::str::from_utf8(name)
-        .map(str::to_owned)
-        .map_err(|_| IngestError::invalid("expected UTF-8 XML name"))
+/// Resolves a `&name;` or `&#N;` reference. Since quick-xml 0.38 they arrive
+/// as separate `GeneralRef` events instead of being unescaped inside `Text`.
+/// DOCTYPE is rejected, so only the five predefined entities can resolve.
+pub(crate) fn general_ref(reference: &BytesRef<'_>) -> Result<char> {
+    let resolved = match &**reference {
+        "amp" => Some('&'),
+        "lt" => Some('<'),
+        "gt" => Some('>'),
+        "quot" => Some('"'),
+        "apos" => Some('\''),
+        _ => reference
+            .resolve_char_ref()
+            .map_err(|_| IngestError::invalid("invalid XML character reference"))?,
+    };
+    resolved
+        .filter(|&ch| is_valid_xml_char(ch))
+        .ok_or_else(|| IngestError::invalid("unsupported XML entity reference"))
 }
 
 /// Keep the policy in front of consumers, including calamine's eager readers.
@@ -83,7 +96,7 @@ pub(crate) fn scan_xml(
                 ));
             }
             Event::PI(pi) => {
-                validate_pi(pi.as_ref())?;
+                validate_pi(pi)?;
                 text_bytes = text_bytes.saturating_add(pi.len() as u64);
             }
             Event::Start(start) | Event::Empty(start) => {
@@ -104,7 +117,7 @@ pub(crate) fn scan_xml(
                     )?;
                     let attr = attr.map_err(|_| IngestError::invalid("invalid XML attribute"))?;
                     let value = attr
-                        .unescape_value()
+                        .normalized_value(XmlVersion::Implicit1_0)
                         .map_err(|e| IngestError::invalid(e.to_string()))?;
                     reject_external_reference(attr.key.as_ref(), &value)?;
                     text_bytes = text_bytes.saturating_add(value.len() as u64);
@@ -119,13 +132,17 @@ pub(crate) fn scan_xml(
                     .ok_or_else(|| IngestError::invalid("unexpected XML closing tag"))?;
             }
             Event::Text(text) => {
-                let text = text
-                    .unescape()
-                    .map_err(|e| IngestError::invalid(e.to_string()))?;
                 if depth == 0 && !text.trim().is_empty() {
                     return Err(IngestError::invalid("text outside XML root element"));
                 }
                 text_bytes = text_bytes.saturating_add(text.len() as u64);
+            }
+            Event::GeneralRef(reference) => {
+                let ch = general_ref(reference)?;
+                if depth == 0 {
+                    return Err(IngestError::invalid("text outside XML root element"));
+                }
+                text_bytes = text_bytes.saturating_add(ch.len_utf8() as u64);
             }
             Event::CData(text) => {
                 if depth == 0 {
@@ -160,14 +177,14 @@ pub struct XmlDocument {
     pub tree: XmlNode,
 }
 
-fn reject_external_reference(key: &[u8], value: &str) -> Result<()> {
-    let name = key.rsplit(|&b| b == b':').next().unwrap_or(key);
-    let namespace = key == b"xmlns" || key.starts_with(b"xmlns:");
+fn reject_external_reference(key: &str, value: &str) -> Result<()> {
+    let name = key.rsplit(':').next().unwrap_or(key);
+    let namespace = key == "xmlns" || key.starts_with("xmlns:");
     let value = value.trim();
     if (namespace && value.eq_ignore_ascii_case("http://www.w3.org/2001/xinclude"))
         || (!namespace
-            && (matches!(name, b"schemaLocation" | b"noNamespaceSchemaLocation")
-                || (matches!(name, b"href" | b"src" | b"url" | b"system" | b"base")
+            && (matches!(name, "schemaLocation" | "noNamespaceSchemaLocation")
+                || (matches!(name, "href" | "src" | "url" | "system" | "base")
                     && !value.starts_with('#'))))
     {
         return Err(IngestError::invalid("external XML reference"));
@@ -177,7 +194,7 @@ fn reject_external_reference(key: &[u8], value: &str) -> Result<()> {
 
 fn node(start: &BytesStart<'_>) -> Result<XmlNode> {
     Ok(XmlNode {
-        name: xml_name(start.name().as_ref())?,
+        name: start.name().as_ref().to_owned(),
         xml_path: None,
         attributes: attributes(start)?,
         text: String::new(),
@@ -250,9 +267,7 @@ fn decode_pi_pseudo_attr(raw: &str) -> Result<String> {
     Ok(out)
 }
 
-fn validate_pi(pi: &[u8]) -> Result<()> {
-    let text = std::str::from_utf8(pi)
-        .map_err(|_| IngestError::invalid("non-UTF-8 XML processing instruction"))?;
+fn validate_pi(text: &str) -> Result<()> {
     let (target, rest) = match text.find(char::is_whitespace) {
         Some(idx) => (&text[..idx], text[idx..].trim()),
         None => (text, ""),
@@ -463,20 +478,19 @@ pub fn normalize_xml(bytes: &[u8], limits: &IngestLimits) -> Result<XmlDocument>
             Event::End(_) => stack.pop(),
             Event::Text(text) => {
                 if let Some(node) = stack.last_mut() {
-                    node.text.push_str(
-                        &text
-                            .unescape()
-                            .map_err(|e| IngestError::invalid(e.to_string()))?,
-                    );
+                    node.text.push_str(&text.xml10_content());
+                }
+                None
+            }
+            Event::GeneralRef(reference) => {
+                if let Some(node) = stack.last_mut() {
+                    node.text.push(general_ref(&reference)?);
                 }
                 None
             }
             Event::CData(text) => {
-                let text = text
-                    .decode()
-                    .map_err(|error| IngestError::invalid(error.to_string()))?;
                 if let Some(node) = stack.last_mut() {
-                    node.text.push_str(&text);
+                    node.text.push_str(&text.xml10_content());
                 }
                 None
             }
