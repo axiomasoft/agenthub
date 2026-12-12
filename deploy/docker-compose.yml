@@ -88,6 +88,9 @@ services:
       dockerfile: Dockerfile
     restart: unless-stopped
     read_only: true
+    environment:
+      HOME: /tmp
+      XDG_CACHE_HOME: /tmp/.cache
     tmpfs:
       - /tmp:size=512M
     deploy:

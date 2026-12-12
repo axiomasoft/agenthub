@@ -317,6 +317,7 @@ async fn s15_compose_stop_drains_an_active_http_job() -> TestResult {
     let override_path = temp.path().join("compose.override.json");
     let mut config = agenthub_server::load_config(&root.join("config/agenthub.example.toml"))?;
     config.cli_bundles.clear();
+    config.storage.seed_presets_dir = "/opt/cli-bundles".into();
     config.http_fallbacks.truncate(1);
     config.http_fallbacks[0].base_url = "http://mock-upstream:8090/v1".into();
     config.http_fallbacks[0].timeout_secs = 90;
@@ -331,6 +332,7 @@ async fn s15_compose_stop_drains_an_active_http_job() -> TestResult {
                 "ports": ["127.0.0.1::8080"],
                 "volumes": [format!("{}:/etc/agenthub/agenthub.toml:ro", config_path.display())],
                 "environment": {
+                    "AGENTHUB_SERVER_BIND_ADDR": "0.0.0.0:8080",
                     "AGENTHUB_CLIENT_KEY_PEPPER":super::support::CLIENT_PEPPER,
                     "AGENTHUB_FALLBACK_DEEPSEEK_KEY":"compose-e2e-key",
                     "AGENTHUB_DOCLING_OCR_ENABLED":"false"
@@ -372,7 +374,10 @@ async fn s15_compose_stop_drains_an_active_http_job() -> TestResult {
         let addr = format!("http://{}",api_addr.trim());
         let pool = sqlx::PgPool::connect(&format!("postgres://agenthub:fixture-value@{}/agenthub",pg_addr.trim())).await?;
         let http = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(10)).build()?;
-        wait_for_http(&http,&format!("{addr}/healthz")).await?;
+        if let Err(err) = wait_for_http(&http,&format!("{addr}/healthz")).await {
+            let logs = run(command().args(["logs", "--tail", "40", "agenthub-server"])).await.unwrap_or_default();
+            return Err(format!("{err}; logs:\n{logs}").into());
+        }
         let client = super::support::add_client(&pool,agenthub_core::TenantId::new_v4(),true,&["chat:write"]).await?;
         let response = tokio::spawn({
             let http = http.clone();

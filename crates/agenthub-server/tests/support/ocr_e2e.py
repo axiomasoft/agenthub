@@ -87,7 +87,7 @@ with server(110):
     status, body = post(pdf(10000, 10000, False))
     assert status == 422 and "pixels" in body["detail"], body
 
-with server(0) as process:
+with server(0.05) as process:
     status, body = post(pdf())
     assert status == 504 and "killed" in body["detail"], body
     children = Path(f"/proc/{process.pid}/task/{process.pid}/children").read_text().split()
