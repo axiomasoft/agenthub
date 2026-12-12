@@ -9,7 +9,7 @@ cargo build --locked --release -p agenthub-server -p agenthub-doc-kit
 
 install -D -o root -g root -m 0755 target/release/agenthub-doc-kit "${PACK_DIR}/bin/agenthub-doc-kit"
 install -d -o root -g root -m 0755 "${ETC_PACK_DIR}"
-cp -r packs/document-analysis/pack.toml packs/document-analysis/skills "${ETC_PACK_DIR}/"
+cp -R packs/document-analysis/pack.toml packs/document-analysis/skills "${ETC_PACK_DIR}/"
 chown -R root:root "${PACK_DIR}" "${ETC_PACK_DIR}"
 chmod -R a+rX,go-w "${PACK_DIR}" "${ETC_PACK_DIR}"
 
