@@ -51,11 +51,9 @@ embacle = { version = "=0.48.1", default-features = false, features = ["http-api
 
 # Асинхронный рантайм, веб-сервер, стриминг и работа с процессами / PTY
 tokio        = { version = "1.43", features = ["full"] }
-tokio-stream = "0.1"
 tokio-util   = { version = "0.7", features = ["rt"] }
 axum         = { version = "0.8", features = ["multipart", "ws", "macros"] }
 tower        = "0.5"
-tower-http   = { version = "0.6", features = ["cors", "trace", "limit", "request-id"] }
 portable-pty = "0.9"
 nix          = { version = "0.29", features = ["process", "signal", "fs"] }
 async-trait  = "0.1"

@@ -26,7 +26,6 @@ hex.workspace = true
 subtle.workspace = true
 uuid.workspace = true
 chrono.workspace = true
-thiserror.workspace = true
 tracing.workspace = true
 zeroize = "1"
 sqlx.workspace = true

@@ -23,9 +23,7 @@ agenthub-pack-document-analysis = { workspace = true, optional = true }
 embacle.workspace = true
 axum.workspace = true
 tower.workspace = true
-tower-http.workspace = true
 tokio.workspace = true
-tokio-stream.workspace = true
 tokio-util.workspace = true
 futures.workspace = true
 reqwest.workspace = true
@@ -43,7 +41,6 @@ chrono.workspace = true
 rust_decimal.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
-thiserror.workspace = true
 
 sqlx.workspace = true
 async-trait.workspace = true
