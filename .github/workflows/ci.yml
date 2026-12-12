@@ -92,9 +92,10 @@ jobs:
           persist-credentials: false
       - uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
         with:
-          tool: actionlint@1.7.12,shellcheck
+          tool: shellcheck
+      # install-action has no actionlint recipe, so use the pinned upstream image (as aifina does).
       - name: actionlint
-        run: actionlint -color
+        run: docker run --rm -v "$PWD:/repo" -w /repo rhysd/actionlint:1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667 -color
       - name: shellcheck
         run: shellcheck scripts/*.sh deploy/*.sh
       - name: zizmor
