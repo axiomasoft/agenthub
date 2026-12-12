@@ -30,6 +30,27 @@ async fn begin(pool: &PgPool) -> Result<Tx<'_>, DbError> {
     Ok(tx)
 }
 
+/// Commits `tx` when `result` is `Ok` and otherwise awaits its rollback.
+///
+/// Dropping a sqlx `Transaction` only queues ROLLBACK for the connection's next
+/// use, so its row locks outlive the error. Lease acquisition walks candidates
+/// with `FOR UPDATE SKIP LOCKED`, and such a stale lock reads as a phantom
+/// `LeaseConflict`: a spurious `PoolBusy` or an avoidable paid HTTP fallback.
+async fn settle<T>(tx: Tx<'_>, result: Result<T, DbError>) -> Result<T, DbError> {
+    match result {
+        Ok(value) => {
+            tx.commit().await?;
+            Ok(value)
+        }
+        Err(error) => {
+            // The caller needs the domain error. If ROLLBACK itself fails, sqlx keeps
+            // the transaction open and Drop queues the rollback as before.
+            let _ = tx.rollback().await;
+            Err(error)
+        }
+    }
+}
+
 fn dedicated_listener_options(app_pool: &PgPool) -> sqlx::postgres::PgConnectOptions {
     (*app_pool.connect_options()).clone()
 }
