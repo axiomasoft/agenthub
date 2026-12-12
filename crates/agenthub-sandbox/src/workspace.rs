@@ -349,6 +349,67 @@ fn thaw(path: &Path) {
     }
 }
 
+/// Observe only immutable attachment files during a single CLI turn. A missing
+/// watcher or lost event stream means "unknown", never "no files read".
+pub struct AttachmentReads {
+    fd: rustix::fd::OwnedFd,
+    ids: BTreeMap<i32, Uuid>,
+}
+
+impl AttachmentReads {
+    pub fn start(snapshot: &Path) -> Option<Self> {
+        use rustix::fs::inotify::{self, CreateFlags, WatchFlags};
+        let manifest: Manifest = serde_json::from_slice(
+            &read_artifact(snapshot, Path::new("manifest.json"), 4 << 20).ok()?,
+        )
+        .ok()?;
+        let fd = inotify::init(CreateFlags::CLOEXEC | CreateFlags::NONBLOCK).ok()?;
+        let mut ids = BTreeMap::new();
+        let paths = manifest
+            .files
+            .into_iter()
+            .map(|f| (f.file_id, f.raw_path))
+            .chain(
+                manifest
+                    .normalized_artifacts
+                    .into_iter()
+                    .map(|a| (a.source_file_id, a.path)),
+            );
+        for (id, path) in paths {
+            let rel = relative(path.strip_prefix("/workspace").ok()?).ok()?;
+            let wd = inotify::add_watch(
+                &fd,
+                snapshot.join(rel),
+                WatchFlags::ACCESS
+                    | WatchFlags::DONT_FOLLOW
+                    | WatchFlags::DELETE_SELF
+                    | WatchFlags::MOVE_SELF,
+            )
+            .ok()?;
+            if ids.insert(wd, id).is_some() {
+                return None;
+            }
+        }
+        Some(Self { fd, ids })
+    }
+
+    pub fn finish(self) -> Option<Vec<Uuid>> {
+        use rustix::fs::inotify::{ReadFlags, Reader};
+        let mut buffer = [std::mem::MaybeUninit::uninit(); 4096];
+        let mut reader = Reader::new(self.fd, &mut buffer);
+        let mut reads = std::collections::BTreeSet::new();
+        loop {
+            match reader.next() {
+                Ok(event) if event.events() == ReadFlags::ACCESS => {
+                    reads.insert(*self.ids.get(&event.wd())?);
+                }
+                Err(rustix::io::Errno::WOULDBLOCK) => return Some(reads.into_iter().collect()),
+                _ => return None,
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -382,6 +443,49 @@ mod tests {
                 .ok_or_else(|| invalid("must reject reserved name"))?;
             assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "rel={rel}");
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod attachment_tests {
+    use super::*;
+
+    #[test]
+    fn only_observes_attachment_bytes_in_this_turn() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        assert!(AttachmentReads::start(root).is_none());
+        let id = Uuid::new_v4();
+        let reference = Uuid::new_v4();
+        let manifest = serde_json::json!({
+            "job_id": Uuid::new_v4(),
+            "files": [
+                {"file_id":id,"raw_path":"/workspace/original","size_bytes":1,"sha256":"x"},
+                {"file_id":reference,"raw_path":"/workspace/reference","size_bytes":1,"sha256":"y"}
+            ],
+            "normalized_artifacts":[{"source_file_id":id,"path":"/workspace/text","sha256":"z"}]
+        });
+        fs::write(root.join("manifest.json"), manifest.to_string())?;
+        for file in ["original", "reference", "text"] {
+            fs::write(root.join(file), "x")?;
+            fs::read(root.join(file))?;
+        }
+        let observe = || AttachmentReads::start(root).ok_or_else(|| invalid("watch failed"));
+        let watch = observe()?;
+        File::open(root.join("original"))?;
+        fs::read(root.join("manifest.json"))?;
+        assert_eq!(watch.finish(), Some(vec![]));
+        let watch = observe()?;
+        fs::read(root.join("reference"))?;
+        assert_eq!(watch.finish(), Some(vec![reference]));
+        let watch = observe()?;
+        fs::read(root.join("text"))?;
+        fs::read(root.join("original"))?;
+        assert_eq!(watch.finish(), Some(vec![id]));
+        let watch = observe()?;
+        fs::remove_file(root.join("original"))?;
+        assert_eq!(watch.finish(), None);
         Ok(())
     }
 }

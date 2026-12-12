@@ -12,6 +12,8 @@ pub const MAX_WINDOW_SECONDS: i32 = 2_678_400;
 
 #[derive(Clone, Debug, Default)]
 pub struct Usage {
+    pub tool_calls_count: Option<i64>,
+    pub read_attachment_ids: Option<Vec<Uuid>>,
     pub input_tokens: i64,
     pub cached_read_tokens: i64,
     pub output_tokens: i64,

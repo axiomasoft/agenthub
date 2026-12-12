@@ -47,6 +47,8 @@ struct Current {
     fence: Option<LeaseFence>,
     group: String,
     reported_model: Option<String>,
+    tool_calls_count: Option<i64>,
+    read_attachment_ids: Option<Vec<uuid::Uuid>>,
 }
 struct State {
     between_routes: bool,
@@ -180,6 +182,8 @@ impl JobDatabase {
                 fence: Some(lease.fence()),
                 group: group.into(),
                 reported_model: None,
+                tool_calls_count: None,
+                read_attachment_ids: None,
             });
             return Ok(lease);
         }
@@ -206,6 +210,8 @@ impl JobDatabase {
             fence: Some(lease.fence()),
             group: group.into(),
             reported_model: None,
+            tool_calls_count: None,
+            read_attachment_ids: None,
         });
         Ok(lease)
     }
@@ -237,6 +243,8 @@ impl JobDatabase {
             fence: None,
             group: model.into(),
             reported_model: None,
+            tool_calls_count: None,
+            read_attachment_ids: None,
         });
         Ok(())
     }
@@ -281,8 +289,20 @@ impl JobDatabase {
             fence: None,
             group: target.quota_group.clone(),
             reported_model: None,
+            tool_calls_count: None,
+            read_attachment_ids: None,
         });
         Ok(())
+    }
+
+    pub(crate) async fn report_cli(&self, output: &crate::types::CliInvokeOutput) {
+        if let Some(current) = self.state.lock().await.current.as_mut() {
+            current.reported_model.clone_from(&output.reported_model);
+            current.tool_calls_count = output.tool_calls_count;
+            current
+                .read_attachment_ids
+                .clone_from(&output.read_attachment_ids);
+        }
     }
 
     pub(crate) async fn report_model(&self, model: Option<String>) {
@@ -327,6 +347,8 @@ impl JobDatabase {
                 if matches!(next, Next::Repair) {
                     current.id = AttemptId::new_v4();
                     current.reported_model = None;
+                    current.tool_calls_count = None;
+                    current.read_attachment_ids = None;
                     current.turn += 1;
                     s.number += 1;
                 } else {
@@ -342,6 +364,8 @@ impl JobDatabase {
         let c = s.current.as_ref().ok_or(DomainError::LeaseLost)?;
         let t = rec.usage.clone().unwrap_or_default();
         let usage = Usage {
+            tool_calls_count: c.tool_calls_count,
+            read_attachment_ids: c.read_attachment_ids.clone(),
             input_tokens: t.prompt_tokens.into(),
             output_tokens: i64::from(t.completion_tokens)
                 + if c.metered_api {
@@ -445,6 +469,8 @@ impl JobDatabase {
                 let current = s.current.as_mut().ok_or(DomainError::LeaseLost)?;
                 current.id = next_id;
                 current.reported_model = None;
+                current.tool_calls_count = None;
+                current.read_attachment_ids = None;
                 current.turn += 1;
                 s.number += 1;
                 Ok(())

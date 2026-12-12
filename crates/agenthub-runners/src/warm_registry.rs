@@ -248,6 +248,7 @@ impl Drop for LeaseHeartbeatHandle {
 }
 
 struct Worker {
+    snapshot_dir: std::path::PathBuf,
     child: ManagedChild,
     wire: Wire,
     sandbox: CliSandbox,
@@ -452,6 +453,7 @@ impl WarmWorkerRegistry {
                     .flatten()
             });
             *guard = Some(Worker {
+                snapshot_dir: req.job_ctx.snapshot_dir.clone(),
                 child,
                 wire,
                 sandbox: worker_sandbox,
@@ -551,6 +553,13 @@ impl WarmWorkerRegistry {
             }
             let turn_prompt = resolve_turn_prompt(req);
             let _active_turn = ActiveTurnGuard::enter(&slot);
+            // The workspace identity calculation reads every attachment. Start
+            // only after it, and never attribute another job's mount to this one.
+            let reads = if worker.snapshot_dir == req.job_ctx.snapshot_dir {
+                agenthub_sandbox::workspace::AttachmentReads::start(&worker.snapshot_dir)
+            } else {
+                None
+            };
             let call = async {
                 if let Some(thread) = &worker.thread {
                     let mut turn_req = req.clone();
@@ -604,12 +613,17 @@ impl WarmWorkerRegistry {
                 };
                 tokio::select! {r=read=>r, _=req.cancel_token.cancelled()=>Err(CliInvokeError::Cancelled)}
             };
-            tokio::select! {
+            let mut output = tokio::select! {
                 biased;
                 _=slot.retired.cancelled()=>Err(CliInvokeError::Cancelled),
                 _=lost.cancelled()=>Err(CliInvokeError::LeaseLost),
                 r=timeout(remaining(req).min(worker.deadline.saturating_duration_since(started)),call)=>r.unwrap_or(Err(CliInvokeError::Timeout{stage:TimeoutStage::JobDeadline})),
+            };
+            if let Ok(value) = &mut output {
+                value.read_attachment_ids =
+                    reads.and_then(agenthub_sandbox::workspace::AttachmentReads::finish);
             }
+            output
         };
         worker.last_used = Instant::now();
         if result.is_err() {
@@ -927,6 +941,42 @@ exec bash "$dir/bundle/cli" "$@"
         std::sync::Arc::make_mut(&mut req.job_ctx).job_id = JobId::new_v4();
         let key4 = WarmWorkerKey::for_request(&req, &sandbox);
         assert_ne!(key3, key4);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn warm_read_evidence_excludes_workspace_hashing_and_previous_turns() -> TestResult {
+        let script = r#"
+while IFS= read -r line; do
+  [ -z "$line" ] && continue
+  if [ -z "${seen:-}" ]; then
+    cat "$WORKSPACE_MOUNT/raw/doc.txt" >/dev/null
+    seen=1
+    count=1
+  else
+    count=0
+  fi
+  printf '{"event":"result","status":"SUCCESS","response":"ok","usage":{"input_tokens":10,"output_tokens":5,"tool_calls_count":%s}}\n' "$count"
+done
+"#;
+        let (_root, sandbox, req) = test_harness(script, None)?;
+        let dir = &req.job_ctx.snapshot_dir;
+        fs::create_dir(dir.join("raw"))?;
+        fs::write(dir.join("raw/doc.txt"), "test")?;
+        let id = uuid::Uuid::new_v4();
+        fs::write(dir.join("manifest.json"), serde_json::json!({
+            "job_id": req.job_ctx.job_id.0,
+            "files":[{"file_id":id, "raw_path":"/workspace/raw/doc.txt", "size_bytes":4,"sha256":"abc"}],
+            "normalized_artifacts":[]
+        }).to_string())?;
+        let registry = WarmWorkerRegistry::new(Duration::from_secs(30));
+        let first = registry.invoke(&req, &sandbox).await?;
+        assert_eq!(first.tool_calls_count, Some(1));
+        assert_eq!(first.read_attachment_ids, Some(vec![id]));
+        let second = registry.invoke(&req, &sandbox).await?;
+        assert_eq!(second.tool_calls_count, Some(0));
+        assert_eq!(second.read_attachment_ids, Some(vec![]));
+        registry.shutdown_all().await?;
         Ok(())
     }
 
@@ -1371,6 +1421,7 @@ for line in sys.stdin:
 
         let out2 = registry.invoke(&req2, &sandbox2).await?;
         assert_eq!(out2.content, "TURN_2_ANSWER|invoice-100");
+        assert_eq!(out2.read_attachment_ids, None);
 
         let pids = fs::read_to_string(root.path().join("pids"))?;
         assert_eq!(

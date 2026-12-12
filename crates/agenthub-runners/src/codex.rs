@@ -2,6 +2,22 @@
 use crate::{output_parse::extract_last_json_object, types::*};
 use std::path::Path;
 
+// Count completed CLI tool items. Attachment evidence is collected separately
+// so a command or a tool call on an unrelated file never proves a read.
+fn tool_item(item: &Value) -> bool {
+    matches!(
+        item["type"].as_str(),
+        Some(
+            "command_execution"
+                | "commandExecution"
+                | "mcp_tool_call"
+                | "mcpToolCall"
+                | "dynamicToolCall"
+                | "imageView"
+        )
+    )
+}
+
 pub fn parse(
     req: &CliInvokeRequest,
     stdout: &[u8],
@@ -9,6 +25,8 @@ pub fn parse(
     limit: u64,
 ) -> WireResult<CliInvokeOutput> {
     let mut completed = None;
+    let mut tool_calls = None;
+    let mut provider_count = None;
     let mut reported_model = None;
     for line in stdout
         .split(|b| *b == b'\n')
@@ -23,7 +41,11 @@ pub fn parse(
                     &event["error"],
                 ));
             }
+            Some("item.completed") => {
+                *tool_calls.get_or_insert(0_i64) += i64::from(tool_item(&event["item"]));
+            }
             Some("turn.completed") => {
+                provider_count = reported_tool_calls(&event["usage"]);
                 reported_model = event["model"].as_str().map(str::to_owned);
                 completed = Some(usage(
                     &event["usage"],
@@ -49,7 +71,9 @@ pub fn parse(
             json(content.as_bytes())?;
         }
     }
-    Ok(result(req, content, reported_model.as_deref(), tokens))
+    let mut output = result(req, content, reported_model.as_deref(), tokens);
+    output.tool_calls_count = provider_count.or(tool_calls);
+    Ok(output)
 }
 
 use crate::rpc::Wire;
@@ -162,7 +186,11 @@ pub(crate) async fn turn(
                         .and_then(|items| items.iter().rev().find(|x| x["type"] == "agentMessage"))
                         .and_then(|item| item["text"].as_str())
                         .ok_or_else(|| unknown("missing agentMessage"))?;
-                    return Ok(result(req, text.into(), t["model"].as_str(), tokens));
+                    let mut output = result(req, text.into(), t["model"].as_str(), tokens);
+                    output.tool_calls_count = t["items"].as_array().and_then(|items| {
+                        i64::try_from(items.iter().filter(|item| tool_item(item)).count()).ok()
+                    });
+                    return Ok(output);
                 }
                 _ => {
                     return Err(wire_error(
@@ -237,6 +265,25 @@ mod tests {
             cancel_token: CancellationToken::new(),
             quota_scope_id: "scope-codex".into(),
         })
+    }
+
+    #[test]
+    fn counts_only_cli_items_not_model_output() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let req = codex_request(dir.path().to_path_buf(), None)?;
+        fs::write(dir.path().join("result.json"), r#"{"tool_calls_count":99}"#)?;
+        let done = json!({"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":2}});
+        let answer = json!({"type":"item.completed","item":{"type":"agent_message"}});
+        let command = json!({"type":"item.completed","item":{"type":"command_execution"}});
+        for (events, expected) in [
+            (done.to_string(), None),
+            (format!("{answer}\n{done}"), Some(0)),
+            (format!("{command}\n{answer}\n{done}"), Some(1)),
+        ] {
+            let output = super::parse(&req, events.as_bytes(), dir.path(), 4096)?;
+            assert_eq!(output.tool_calls_count, expected);
+        }
+        Ok(())
     }
 
     #[test]

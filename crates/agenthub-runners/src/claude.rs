@@ -40,7 +40,7 @@ pub fn parse(req: &CliInvokeRequest, v: &Value) -> WireResult<CliInvokeOutput> {
             }
         }
     };
-    Ok(result(
+    let mut output = result(
         req,
         content,
         v["model"].as_str(),
@@ -51,5 +51,7 @@ pub fn parse(req: &CliInvokeRequest, v: &Value) -> WireResult<CliInvokeOutput> {
             "cache_read_input_tokens",
             "thinking_tokens",
         )?,
-    ))
+    );
+    output.tool_calls_count = reported_tool_calls(&v["usage"]);
+    Ok(output)
 }

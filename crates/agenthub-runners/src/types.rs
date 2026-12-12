@@ -25,6 +25,8 @@ pub struct CliInvokeRequest {
 
 #[derive(Clone, Debug)]
 pub struct CliInvokeOutput {
+    pub tool_calls_count: Option<i64>,
+    pub read_attachment_ids: Option<Vec<uuid::Uuid>>,
     pub content: String,
     pub requested_model: String,
     pub reported_model: Option<String>,
@@ -207,6 +209,8 @@ pub(crate) fn result(
     usage: TokenUsage,
 ) -> CliInvokeOutput {
     CliInvokeOutput {
+        tool_calls_count: None,
+        read_attachment_ids: None,
         content,
         requested_model: req.compiled_preset.model.clone(),
         reported_model: model.map(str::to_owned),
@@ -221,4 +225,25 @@ pub(crate) fn storage(e: agenthub_db::DbError) -> CliInvokeError {
         agenthub_db::DbError::LeaseLost => CliInvokeError::LeaseLost,
         other => CliInvokeError::StorageFault(other.to_string()),
     }
+}
+
+/// Read only provider metadata, never a model-generated answer.
+pub(crate) fn reported_tool_calls(usage: &Value) -> Option<i64> {
+    usage.get("tool_calls_count")?.as_i64().filter(|n| *n >= 0)
+}
+
+#[test]
+fn unavailable_or_invalid_usage_is_not_a_zero_tool_count() {
+    use serde_json::json;
+    assert_eq!(reported_tool_calls(&json!({})), None);
+    assert_eq!(reported_tool_calls(&json!({"tool_calls_count": -1})), None);
+    assert_eq!(reported_tool_calls(&json!({"tool_calls_count": "1"})), None);
+    assert_eq!(
+        reported_tool_calls(&json!({"tool_calls_count": 0})),
+        Some(0)
+    );
+    assert_eq!(
+        reported_tool_calls(&json!({"tool_calls_count": 2})),
+        Some(2)
+    );
 }

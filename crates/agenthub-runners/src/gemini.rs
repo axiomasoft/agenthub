@@ -23,7 +23,7 @@ pub fn parse(req: &CliInvokeRequest, v: &Value) -> WireResult<CliInvokeOutput> {
         .get_key_value(&req.compiled_preset.model)
         .or_else(|| models.iter().next())
         .ok_or_else(|| fault("empty Gemini model usage"))?;
-    Ok(result(
+    let mut output = result(
         req,
         content.into(),
         Some(model),
@@ -34,5 +34,11 @@ pub fn parse(req: &CliInvokeRequest, v: &Value) -> WireResult<CliInvokeOutput> {
             "cached",
             "thoughts",
         )?,
-    ))
+    );
+    output.tool_calls_count = reported_tool_calls(&v["stats"]).or_else(|| {
+        v["stats"]["tools"]["totalCalls"]
+            .as_i64()
+            .filter(|n| *n >= 0)
+    });
+    Ok(output)
 }

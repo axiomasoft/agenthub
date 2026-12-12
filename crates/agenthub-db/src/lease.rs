@@ -677,6 +677,7 @@ async fn finalize(
     let usage = p.usage;
     let sql = "UPDATE execution_attempts SET status=$4,input_tokens=$5,cached_read_tokens=$6,
         output_tokens=$7,reasoning_tokens=$8,reported_model=$15,cost_usd=$9,duration_ms=$10,result_artifact_path=$11,error_code=$12,
+        tool_calls_count=$17,read_attachment_ids=$18,
         api_cost_confirmed=route_tier='http_fallback' AND dispatched_at IS NOT NULL AND $16,
         finished_at=clock_timestamp() WHERE id=$1 AND job_id=$2 AND lease_id IS NOT DISTINCT FROM $3
         AND route_tier=$13 AND status='RUNNING' AND (NOT $14 OR NOT is_repair) RETURNING account_id,route_name,resolved_model";
@@ -701,6 +702,8 @@ async fn finalize(
         .bind(matches!(continuation, Continuation::Route))
         .bind(p.reported_model)
         .bind(p.cost_confirmed && p.result != AttemptResult::UnknownOutcome)
+        .bind(usage.tool_calls_count)
+        .bind(usage.read_attachment_ids.as_deref())
         .fetch_optional(&mut *tx)
         .await?;
     let Some(attempt) = attempt else {

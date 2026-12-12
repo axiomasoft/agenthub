@@ -236,6 +236,7 @@ pub(crate) async fn invoke_cold_with_fence(
             _ => (),
         }
     }
+    let reads = agenthub_sandbox::workspace::AttachmentReads::start(&req.job_ctx.snapshot_dir);
     let mut child = sandbox.spawn(req, args, StdinMode::Null)?;
     let mut identity_recorded = false;
     let call = async {
@@ -287,6 +288,8 @@ pub(crate) async fn invoke_cold_with_fence(
         if !status.success() {
             return Err(fault(format!("CLI exited {status}")));
         }
+        output.read_attachment_ids =
+            reads.and_then(agenthub_sandbox::workspace::AttachmentReads::finish);
         output.duration_ms = start.elapsed().as_millis() as u64;
         Ok(output)
     };

@@ -655,8 +655,11 @@ async fn fenced_publication_late_probe_and_outbox_redelivery() -> TestResult {
     let db = Database::open().await?;
     let (job, p, l) = ready(&db.pool).await?;
     endpoints(&db.pool, job.tenant_id).await?;
+    let attachment = Uuid::new_v4();
     let usage = Usage {
         input_tokens: 10,
+        tool_calls_count: Some(2),
+        read_attachment_ids: Some(vec![attachment]),
         estimated_5h_delta: 0.25,
         estimated_7d_delta: 0.125,
         ..Default::default()
@@ -689,6 +692,16 @@ async fn fenced_publication_late_probe_and_outbox_redelivery() -> TestResult {
         lease::finalize_attempt_and_publish(&db.pool, f, &params).await?,
         FinalizeOutcome::AlreadyPublished
     );
+    let receipt = jobs::load_terminal_receipt(&db.pool, job.tenant_id, job.job_id)
+        .await?
+        .ok_or("missing receipt")?;
+    for usage in [&receipt["usage"], &receipt["attempts"][0]["usage"]] {
+        assert_eq!(usage["tool_calls_count"], 2);
+        assert_eq!(
+            usage["read_attachment_ids"],
+            serde_json::json!([attachment])
+        );
+    }
     assert_eq!(counts(&db.pool).await?, (1, 1, 1, 2));
     for (seconds, delta) in [(quotas::FIVE_HOURS, 0.25), (quotas::SEVEN_DAYS, 0.125)] {
         let mut snap = quotas::ProbeSnapshot {
@@ -1959,7 +1972,7 @@ async fn round2_mixed_windows_20m_slot_hold_banned_models_and_six_api_seed() -> 
     let seeded_api: Vec<(String, String)> = sqlx::query_as(
         "SELECT provider, model_id FROM provider_models
          WHERE provider IN ('openai', 'gemini') AND enabled = true AND pricing IS NOT NULL
-         ORDER BY provider, model_id",
+         ORDER BY provider COLLATE \"C\", model_id COLLATE \"C\"",
     )
     .fetch_all(&db.pool)
     .await?;

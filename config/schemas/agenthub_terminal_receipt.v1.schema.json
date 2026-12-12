@@ -51,7 +51,9 @@
         "input_tokens": { "type": "integer", "minimum": 0 },
         "cached_read_tokens": { "type": "integer", "minimum": 0 },
         "output_tokens": { "type": "integer", "minimum": 0 },
-        "reasoning_tokens": { "type": "integer", "minimum": 0 }
+        "reasoning_tokens": { "type": "integer", "minimum": 0 },
+        "tool_calls_count": { "type": ["integer", "null"], "minimum": 0, "description": "CLI tool calls for this attempt (final attempt at receipt level). Null when unavailable." },
+        "read_attachment_ids": { "type": ["array", "null"], "uniqueItems": true, "items": { "type": "string", "format": "uuid" }, "description": "Observed raw or normalized file reads, by source upload ID. Null when unobserved." }
       }
     },
     "result_sha256": { "type": ["string", "null"], "pattern": "^[a-f0-9]{64}$" },

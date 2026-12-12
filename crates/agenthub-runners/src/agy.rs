@@ -39,7 +39,7 @@ pub fn parse(req: &CliInvokeRequest, value: &Value) -> WireResult<CliInvokeOutpu
             .ok_or_else(|| fault("missing response"))?
             .into()
     };
-    Ok(result(
+    let mut output = result(
         req,
         content,
         value["model"].as_str(),
@@ -50,5 +50,7 @@ pub fn parse(req: &CliInvokeRequest, value: &Value) -> WireResult<CliInvokeOutpu
             "cache_read_tokens",
             "thinking_tokens",
         )?,
-    ))
+    );
+    output.tool_calls_count = reported_tool_calls(&value["usage"]);
+    Ok(output)
 }

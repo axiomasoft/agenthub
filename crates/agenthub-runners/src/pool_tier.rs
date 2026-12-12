@@ -269,7 +269,7 @@ impl LlmProvider for PinnedCli {
             },
         };
         if let Ok(output) = &outcome {
-            db.report_model(output.reported_model.clone()).await;
+            db.report_cli(output).await;
         }
         outcome.map(ChatResponse::from).map_err(|error| {
             let e = match &error {
