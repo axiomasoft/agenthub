@@ -28,6 +28,14 @@ pub struct InspectReport {
 }
 
 pub fn inspect_file(path: &Path, exclude_sheets: &[String]) -> Result<InspectReport> {
+    inspect_range(path, exclude_sheets, None)
+}
+
+pub(crate) fn inspect_range(
+    path: &Path,
+    exclude_sheets: &[String],
+    pages: Option<(usize, usize)>,
+) -> Result<InspectReport> {
     let meta = std::fs::metadata(path)
         .map_err(|e| DocKitError::Internal(format!("failed to stat {}: {e}", path.display())))?;
     let sha256 = sha256_file(path)?;
@@ -67,7 +75,7 @@ pub fn inspect_file(path: &Path, exclude_sheets: &[String]) -> Result<InspectRep
             sample_lines = sample;
         }
         "pdf" => {
-            let summary = pdf::summarize_pdf(path)?;
+            let summary = pdf::summarize_range(path, pages)?;
             sample_lines = summary.sample_lines.clone();
             pdf_info = Some(summary);
         }

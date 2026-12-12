@@ -134,10 +134,14 @@ fn run(cli: Cli) -> Result<()> {
                 cli.max_rows,
             )?;
             if cli.json {
-                println!(
-                    "{}",
-                    serde_json::json!({ "schema_version": 1, "bundle": out })
-                );
+                let envelope =
+                    serde_json::json!({ "schema_version": 1, "bundle": out }).to_string();
+                if envelope.len() >= cli.max_bytes {
+                    return Err(agenthub_doc_kit::DocKitError::LimitExceeded(
+                        "JSON reference exceeds the byte limit".into(),
+                    ));
+                }
+                println!("{envelope}");
             } else {
                 print!("{out}");
             }

@@ -54,9 +54,18 @@ pub fn parse_page_range(raw: Option<&str>) -> Result<Option<(usize, usize)>> {
 }
 
 pub fn summarize_pdf(path: &Path) -> Result<PdfSummary> {
+    summarize_range(path, None)
+}
+
+pub(crate) fn summarize_range(path: &Path, range: Option<(usize, usize)>) -> Result<PdfSummary> {
     let page_count = detect_pdf_page_count(path).unwrap_or(0);
-    let raw_text = run_pdftotext(path, Some((1, page_count.clamp(1, 10))))?;
-    let pages: Vec<&str> = raw_text.split('\u{000c}').collect();
+    if let Some((start, end)) = range
+        && (start == 0 || start > end || (page_count > 0 && end > page_count))
+    {
+        return Err(DocKitError::Usage("page range outside document".into()));
+    }
+    let raw_text = run_pdftotext(path, range.or(Some((1, page_count.clamp(1, 10)))))?;
+    let pages: Vec<&str> = raw_text.split_terminator('\u{000c}').collect();
     let inspected_pages = pages.len().max(1);
     let mut total_chars = 0usize;
     let mut sample_lines = Vec::new();
@@ -98,12 +107,8 @@ pub fn extract_pdf(
     let mut tsv_out = String::new();
     let mut pages_json = Vec::new();
 
-    let raw_pages: Vec<&str> = raw.split('\u{000c}').collect();
+    let raw_pages: Vec<&str> = raw.split_terminator('\u{000c}').collect();
     for (idx, page_str) in raw_pages.iter().enumerate() {
-        // pdftotext appends a trailing form-feed after the last page.
-        if idx == raw_pages.len() - 1 && page_str.trim().is_empty() {
-            continue;
-        }
         let page_num = start_page + idx;
         let mut lines_json = Vec::new();
         if format == OutputFormat::Tsv {
