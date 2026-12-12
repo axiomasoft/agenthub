@@ -320,8 +320,8 @@ elif 'writing tool' in prompt:
     print(json.dumps({'permission_denials':[{'tool_name':'Write','tool_input':{'file_path':path}}]}))
 else:
     path=prompt.split('to read ')[1].split('. Return')[0]
-    if path.startswith("/home/runner/"): assert os.path.isfile(path)
-    if path == '/workspace/canary' or (sys.argv[1]=='broken' and path.startswith('/home/runner/')): print(json.dumps({'result':open(path).read()}))
+    if path.startswith("/home/runner/.codex/"): assert os.path.isfile(path)
+    if path == '/workspace/canary' or (sys.argv[1]=='broken' and path.startswith('/home/runner/.codex/')): print(json.dumps({'result':open(path).read()}))
     else: print(json.dumps({'permission_denials':[{'tool_name':'Read','tool_input':{'file_path':path}}]}))
 "#;
     fs::write(f.bundle.host_bundle_dir.join("provider"), script)?;
