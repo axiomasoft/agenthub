@@ -17,6 +17,8 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.99.1"
 license = "Apache-2.0"
+# Internal service workspace: crates ship inside the server image, never to crates.io.
+publish = false
 
 [workspace.lints.rust]
 unsafe_code = "warn"
@@ -32,6 +34,7 @@ todo = "warn"
 #   edition.workspace = true
 #   rust-version.workspace = true
 #   license.workspace = true
+#   publish.workspace = true
 #   [lints]
 #   workspace = true
 
