@@ -182,6 +182,31 @@ fn docker_config_deserializes_with_declarative_client() -> Result<(), toml::de::
 }
 
 #[test]
+fn core_and_pack_images_ship_matching_configuration() -> Result<(), Box<dyn std::error::Error>> {
+    let core: AgentHubConfig = toml::from_str(EXAMPLE_CONFIG)?;
+    assert!(core.capability_packs.is_empty());
+
+    let fragment = include_str!("../../../packs/document-analysis/agenthub.toml");
+    let image: AgentHubConfig = toml::from_str(&format!("{EXAMPLE_CONFIG}{fragment}"))?;
+    let compose: AgentHubConfig =
+        toml::from_str(include_str!("../../../config/agenthub.docker.toml"))?;
+    assert_eq!(image.capability_packs, compose.capability_packs);
+    let pack = &image.capability_packs["document-analysis"];
+    assert!(pack.enabled && pack.required);
+    let manifest: toml::Value =
+        toml::from_str(include_str!("../../../packs/document-analysis/pack.toml"))?;
+    assert_eq!(
+        serde_json::to_value(&pack.requires_binaries)?,
+        serde_json::to_value(&manifest["requires_binaries"])?
+    );
+    assert_eq!(
+        serde_json::to_value(&pack.sandbox_policies)?,
+        serde_json::to_value(&manifest["sandbox_policies"])?
+    );
+    Ok(())
+}
+
+#[test]
 fn server_config_validates_positive_max_concurrent_workers() -> Result<(), toml::de::Error> {
     let with_custom = EXAMPLE_CONFIG.replace(
         "max_request_body_bytes = 115343360",

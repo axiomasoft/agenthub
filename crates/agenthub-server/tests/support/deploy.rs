@@ -46,6 +46,39 @@ fn compose(repo: &Path) -> Command {
     command
 }
 
+// Keep IPAM local to the test project. The deploy file still owns the
+// network drivers, internal flags and static app_net addresses.
+fn test_networks(db_access: bool) -> TestResult<Value> {
+    let mut networks = json!({});
+    if db_access {
+        networks["e2e_db_access"] = json!({"driver": "bridge"});
+    }
+    for (name, variable) in [
+        ("db_net", "TEST_AGENTHUB_DB_SUBNET"),
+        ("ocr_internal", "TEST_AGENTHUB_OCR_SUBNET"),
+        ("e2e_db_access", "TEST_AGENTHUB_DB_ACCESS_SUBNET"),
+    ] {
+        if name == "e2e_db_access" && !db_access {
+            continue;
+        }
+        let subnet = match std::env::var(variable) {
+            Ok(value) if !value.is_empty() => value,
+            Ok(_) | Err(std::env::VarError::NotPresent) => continue,
+            Err(error) => return Err(error.into()),
+        };
+        let (address, prefix) = subnet
+            .split_once('/')
+            .ok_or_else(|| format!("{variable} requires an IPv4 CIDR"))?;
+        let ip = address.parse::<std::net::Ipv4Addr>()?;
+        let bits = prefix.parse::<u8>()?;
+        if bits > 32 || u32::from(ip).trailing_zeros() < 32 - u32::from(bits) {
+            return Err(format!("{variable} requires an aligned IPv4 subnet").into());
+        }
+        networks[name]["ipam"] = json!({"config": [{"subnet": format!("{ip}/{bits}")}]});
+    }
+    Ok(networks)
+}
+
 #[tokio::test]
 #[ignore = "requires the Docker Compose CLI"]
 async fn s15_deployment_declares_sigterm_and_forty_five_second_grace() -> TestResult {
@@ -86,9 +119,23 @@ async fn s15_deployment_declares_sigterm_and_forty_five_second_grace() -> TestRe
 #[ignore = "requires Docker Compose with an available daemon"]
 async fn s20_docling_first_request_pixel_limit_and_worker_timeout_offline() -> TestResult {
     let root = repo()?;
-    run(compose(&root).args(["build", "docling-ocr"])).await?;
+    let temp = tempfile::tempdir()?;
+    let project = format!("agenthub-ocr-e2e-{}", uuid::Uuid::new_v4().simple());
+    let override_path = temp.path().join("compose.override.json");
+    std::fs::write(
+        &override_path,
+        serde_json::to_vec(&json!({"networks": test_networks(false)?}))?,
+    )?;
+    let command = || {
+        let mut command = compose(&root);
+        command
+            .args(["--project-name", &project, "-f"])
+            .arg(&override_path);
+        command
+    };
+    run(command().args(["build", "docling-ocr"])).await?;
     let script = include_str!("ocr_e2e.py");
-    run(compose(&root).args([
+    let outcome = run(command().args([
         "run",
         "--rm",
         "--no-deps",
@@ -99,7 +146,10 @@ async fn s20_docling_first_request_pixel_limit_and_worker_timeout_offline() -> T
         "-c",
         script,
     ]))
-    .await?;
+    .await;
+    let cleanup = run(command().arg("down")).await;
+    outcome?;
+    cleanup?;
     Ok(())
 }
 
@@ -293,7 +343,7 @@ async fn s15_compose_stop_drains_an_active_http_job() -> TestResult {
                 "networks": ["app_net"]
             }
         },
-        "networks": {"e2e_db_access": {"driver":"bridge"}}
+        "networks": test_networks(true)?
     });
     std::fs::write(&override_path, serde_json::to_vec(&override_config)?)?;
     let command = || {

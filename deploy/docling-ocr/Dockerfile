@@ -6,12 +6,22 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     HF_HUB_OFFLINE=1
 
 WORKDIR /app
-RUN pip install --no-cache-dir \
+# The offline OCR worker runs on CPU. Resolve just the two CPU wheels from
+# PyTorch, then the remaining stack from PyPI, using the Docling 2.25 APIs.
+RUN pip install --no-cache-dir --no-deps --index-url https://download.pytorch.org/whl/cpu \
+      torch==2.8.0+cpu torchvision==0.23.0+cpu && \
+    pip install --no-cache-dir --only-binary=:all: \
+      torch==2.8.0+cpu torchvision==0.23.0+cpu \
       fastapi==0.115.6 \
       uvicorn==0.34.0 \
       python-multipart==0.0.20 \
       docling==2.25.0 \
-      pypdf==5.3.0
+      docling-core==2.25.0 \
+      docling-parse==3.4.0 \
+      docling-ibm-models==3.4.0 \
+      transformers==4.53.3 \
+      pypdf==5.3.0 && \
+    pip check && python -c "from docling.document_converter import DocumentConverter"
 
 # Предзагрузка весов моделей Docling на этапе сборки образа для 100% автономной работы в сети internal: true!
 # ВАЖНО: Docling 2.25.0 ожидает pathlib.Path в output_dir (вызывает output_dir.mkdir(...))!

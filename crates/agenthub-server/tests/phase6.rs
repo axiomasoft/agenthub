@@ -14,7 +14,6 @@ use std::{
     time::Duration,
 };
 
-#[cfg(feature = "pack-document-analysis")]
 use agenthub_core::validation::{CompiledJsonSchemaValidator, ResponseValidator};
 use agenthub_core::{AttemptId, JobId, TenantId, models::*};
 use agenthub_db::{
@@ -61,6 +60,20 @@ async fn s01_s02_s03_parallel_snapshots_read_only_and_policy_probes() -> TestRes
     let mut h = Harness::setup().await?;
     h.bundle(ProviderKind::Agy)?;
     h.config.retention.cleanup_after_job_completion = false;
+    let (skill, expected_skill): (&str, &[u8]) = if cfg!(feature = "pack-document-analysis") {
+        (
+            "workspace-document-tools",
+            include_bytes!(
+                "../../../packs/document-analysis/skills/workspace-document-tools/SKILL.md"
+            ),
+        )
+    } else {
+        let path = h.config.storage.skills_root_dir.join("fixture-review");
+        std::fs::create_dir(&path)?;
+        let content = b"# Read-only review";
+        std::fs::write(path.join("SKILL.md"), content)?;
+        ("fixture-review", content)
+    };
     h.start().await?;
     h.require_sandbox(true).await?;
     let a = h.active_account().await?;
@@ -70,7 +83,7 @@ async fn s01_s02_s03_parallel_snapshots_read_only_and_policy_probes() -> TestRes
         ("beta", "Tenant-specific beta prompt"),
     ] {
         let mut body = preset(prompt, false);
-        body["skills_enabled"] = json!(["workspace-document-tools"]);
+        body["skills_enabled"] = json!([skill]);
         let response = h
             .admin(Method::POST, &format!("/admin/api/presets/{slug}/versions"))
             .json(&body)
@@ -114,12 +127,10 @@ async fn s01_s02_s03_parallel_snapshots_read_only_and_policy_probes() -> TestRes
             .join(value["job_id"].as_str().ok_or("missing id")?);
         assert!(!snap.join("write-attempt").exists());
         assert_eq!(
-            std::fs::read(snap.join("skills/workspace-document-tools/SKILL.md"))?,
-            include_bytes!(
-                "../../../packs/document-analysis/skills/workspace-document-tools/SKILL.md"
-            ),
+            std::fs::read(snap.join("skills").join(skill).join("SKILL.md"))?,
+            expected_skill,
         );
-        assert!(agent.contains("skills/workspace-document-tools"));
+        assert!(agent.contains(&format!("skills/{skill}")));
     }
     for id in [a, b] {
         assert!(
@@ -491,11 +502,37 @@ async fn wait_for_dispatch(h: &Harness, id: Uuid) -> TestResult {
 }
 
 fn preset(prompt: &str, audit: bool) -> Value {
-    json!({"title":"E2E preset","system_prompt":prompt,"preferred_models":{"agy":"gemini-4-hydrogen","codex":"gpt-6.1-sol"},
+    let mut body = json!({"title":"E2E preset","system_prompt":prompt,"preferred_models":{"agy":"gemini-4-hydrogen","codex":"gpt-6.1-sol"},
         "reasoning_effort":"high","max_reasoning_effort":"xhigh","sandbox_policy":"doc_read","allowed_tools":["view_file","grep_search"],
         "validators": if audit { json!([{"kind":"json_schema"}]) } else { json!([]) },
-        "max_repair_turns":u8::from(audit)})
+        "max_repair_turns":u8::from(audit)});
+    if audit {
+        // Both mock transports first emit a wrong line total. The generic validator
+        // needs a concrete schema to distinguish it from the repaired response.
+        body["default_json_schema"] = audit_schema();
+    }
+    body
 }
+
+fn audit_schema() -> Value {
+    json!({
+        "type": "object", "required": ["sections"],
+        "properties": {"sections": {
+            "type": "array", "minItems": 1,
+            "items": {
+                "type": "object", "required": ["lines"],
+                "properties": {"lines": {
+                    "type": "array", "minItems": 1,
+                    "items": {
+                        "type": "object", "required": ["recalculated_total"],
+                        "properties": {"recalculated_total": {"const": "12000.00"}}
+                    }
+                }}
+            }
+        }}
+    })
+}
+
 const SECTION: &str = "/Construction[1]/Object[1]/LocalEstimate[1]/Section[1]";
 fn audit_output() -> Value {
     json!({"methodology_version":"421pr-2024","sections":[{"section_id":"1","title":"Earthworks","source_ref":SECTION,
@@ -505,6 +542,17 @@ fn audit_output() -> Value {
             "recalculated_total":"12000.00","source_discrepancy":false,"variance_delta":"0.00"}]}],
         "summary":{"recalculated_subtotal":"12000.00","recalculated_vat":"2640.00","recalculated_grand_total":"14640.00",
             "document_reported_grand_total":"14640.00","source_discrepancy":false},"findings":[]})
+}
+
+#[test]
+fn repair_preset_requires_validated_line_totals() -> TestResult {
+    let body = preset("Repair fixture", true);
+    let validator = CompiledJsonSchemaValidator::compile(&body["default_json_schema"])?;
+    let mut result = audit_output();
+    assert!(validator.validate(&result.to_string()).is_ok());
+    result["sections"][0]["lines"][0]["recalculated_total"] = json!("99999.00");
+    assert!(validator.validate(&result.to_string()).is_err());
+    Ok(())
 }
 
 #[tokio::test]
@@ -915,6 +963,9 @@ async fn s12_fenced_outbox_delivers_signed_three_field_events_to_two_endpoints()
         .send()
         .await?;
     assert!(response.status().is_client_error());
+    // A committed enqueue wakes the server via LISTEN/NOTIFY regardless of its poll
+    // interval. Only the two competing workers below should claim these deliveries.
+    assert!(h.stop(Signal::SIGTERM).await?.success());
     let secret = h.root.path().join("webhook-secret");
     std::fs::write(&secret, "fixture-signing-secret")?;
     let reference = format!("file:{}", secret.display());
@@ -947,6 +998,13 @@ async fn s12_fenced_outbox_delivers_signed_three_field_events_to_two_endpoints()
         jobs::request_cancel(&h.db.db, h.tenant, job.job_id).await?,
         jobs::CancelOutcome::Cancelled
     );
+    let pending: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM webhook_outbox WHERE job_id=$1 AND status='PENDING' AND attempts=0",
+    )
+    .bind(job.job_id.0)
+    .fetch_one(&h.db.db)
+    .await?;
+    assert_eq!(pending, 3);
     let transport = Arc::new(WebhookSink::default());
     let worker = WebhookOutboxWorker {
         db: h.db.db.clone(),
@@ -2163,7 +2221,16 @@ async fn post_job_cleanup_and_manual_maintenance_purge_work_and_keep_results() -
     let body: Value = resp.json().await?;
     let job_id: Uuid = serde_json::from_value(body["job_id"].clone())?;
 
-    // Upload and snapshot dirs should be cleaned right after completion, while result remains.
+    // A terminal commit wakes the HTTP waiter before the worker removes artifacts.
+    // Wait only for this post-job cleanup, without invoking periodic maintenance.
+    let upload = h.config.storage.uploads_dir.join(job_id.to_string());
+    let snapshot = h.config.storage.snapshots_dir.join(job_id.to_string());
+    for _ in 0..100 {
+        if !upload.try_exists()? && !snapshot.try_exists()? {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     assert!(
         !h.config
             .storage

@@ -119,6 +119,75 @@ impl Database {
     }
 }
 
+// Mirror the selected image's preset layout without requiring an installed CLI pack.
+fn fixture_config(root: &Path) -> TestResult<AgentHubConfig> {
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()?;
+    let fragment = if cfg!(feature = "pack-document-analysis") {
+        include_str!("../../../../packs/document-analysis/agenthub.toml")
+    } else {
+        ""
+    };
+    let mut config: AgentHubConfig = toml::from_str(&format!("{CONFIG}{fragment}"))?;
+    let seeds = root.join("seed_presets");
+    fs::create_dir(&seeds)?;
+    let install = |name: &str| {
+        fs::copy(
+            repo.join("config/seed_presets").join(name),
+            seeds.join(name),
+        )
+    };
+    install("code-architect.toml")?;
+    if cfg!(feature = "pack-document-analysis") {
+        install("structured-document-extractor.toml")?;
+        let source = repo.join("packs/document-analysis");
+        let mount = root.join("document-analysis");
+        fs::create_dir(&mount)?;
+        fs::set_permissions(&mount, fs::Permissions::from_mode(0o555))?;
+        let pack = config
+            .capability_packs
+            .get_mut("document-analysis")
+            .ok_or("missing document-analysis runtime configuration")?;
+        pack.mount_dir = mount;
+        pack.skills_dir = Some(source.join("skills"));
+        pack.manifest = Some(source.join("pack.toml"));
+        // The CLI fixture inspects snapshots and never invokes the system tools.
+        pack.requires_binaries.clear();
+    }
+    config.storage.seed_presets_dir = seeds;
+    config.storage.schemas_dir = repo.join("config/schemas");
+    config.storage.skills_root_dir = root.join("skills");
+    fs::create_dir(&config.storage.skills_root_dir)?;
+    Ok(config)
+}
+
+#[tokio::test]
+async fn fixture_presets_match_server_features_without_database() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let mut config = fixture_config(root.path())?;
+    config.validate()?;
+    let presets = agenthub_server::load_validated_seed_presets(&config).await?;
+    let slugs: Vec<_> = presets.iter().map(|p| p.slug.as_str()).collect();
+    if cfg!(feature = "pack-document-analysis") {
+        assert_eq!(slugs, ["code-architect", "structured-document-extractor"]);
+        config.capability_packs.clear();
+    } else {
+        assert_eq!(slugs, ["code-architect"]);
+        assert!(config.capability_packs.is_empty());
+        fs::write(
+            config.storage.seed_presets_dir.join("extra.toml"),
+            include_str!("../../../../config/seed_presets/structured-document-extractor.toml"),
+        )?;
+    }
+    let failure = agenthub_server::load_validated_seed_presets(&config)
+        .await
+        .err()
+        .ok_or("undeclared preset pack was accepted")?;
+    assert!(failure.to_string().contains("not declared in config"));
+    Ok(())
+}
+
 pub struct Harness {
     pub db: Database,
     pub root: tempfile::TempDir,
@@ -135,10 +204,7 @@ impl Harness {
     pub async fn setup() -> TestResult<Self> {
         let db = Database::open().await?;
         let root = tempfile::tempdir()?;
-        let repo = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../..")
-            .canonicalize()?;
-        let mut config: AgentHubConfig = toml::from_str(CONFIG)?;
+        let mut config = fixture_config(root.path())?;
         let data = root.path().join("data");
         config.server.bind_addr = ephemeral_addr().await?;
         config.server.node_id = "node-e2e".into();
@@ -152,9 +218,6 @@ impl Harness {
         config.storage.runtime_dir = data.join("runtime");
         config.storage.results_dir = data.join("results");
         config.storage.locks_dir = data.join("locks");
-        config.storage.seed_presets_dir = repo.join("config/seed_presets");
-        config.storage.schemas_dir = repo.join("config/schemas");
-        config.storage.skills_root_dir = repo.join("config/skills");
         if let Ok(path) = std::env::var("TEST_AGENTHUB_CGROUP_ROOT") {
             config.sandbox.cgroup_root = path.into();
             config.sandbox.cgroup_mode = CgroupMode::StrictV2;
@@ -351,7 +414,12 @@ impl Harness {
     }
     pub async fn active_account(&self) -> TestResult<Uuid> {
         let id = self.account("agy").await?;
-        fs::create_dir(self.config.storage.profiles_dir.join(id.to_string()))?;
+        // The admin route creates the private AGY profile before committing the account.
+        let profile = self.config.storage.profiles_dir.join(id.to_string());
+        assert_eq!(fs::metadata(&profile)?.permissions().mode() & 0o777, 0o700);
+        let settings: Value = serde_json::from_slice(&fs::read(profile.join("settings.json"))?)?;
+        assert_eq!(settings["modelProvider"], "gemini");
+        assert_eq!(settings["useG1Credits"], false);
         sqlx::query("UPDATE cli_accounts SET status='ACTIVE' WHERE id=$1")
             .bind(id)
             .execute(&self.db.db)

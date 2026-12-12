@@ -47,6 +47,14 @@
 
 ---
 
+### Сборки и пресеты
+
+`docker build -f deploy/Dockerfile --target runtime-core .` собирает сервер без дополнительных пакетов. Для такого запуска используйте `config/agenthub.example.toml` и установите в `seed_presets_dir` только `config/seed_presets/code-architect.toml`. Каталог `skills_root_dir` можно оставить пустым.
+
+По умолчанию Docker собирает `runtime-document-analysis`. Образ добавляет к базовой конфигурации `packs/document-analysis/agenthub.toml`, устанавливает инструменты пакета, его навыки и второй пресет `structured-document-extractor.toml`. В локальном Compose тот же пакет объявлен в `config/agenthub.docker.toml`, поскольку этот файл заменяет конфигурацию образа.
+
+При установке на хосте с пакетом используйте `scripts/install-pack-document-analysis.sh`, добавьте секцию из `packs/document-analysis/agenthub.toml` в конфигурацию один раз и установите оба пресета. При нестандартном префиксе скорректируйте `mount_dir`. Сервер проверяет все TOML-файлы в `seed_presets_dir` при запуске. Пресет с необъявленным пакетом или отсутствующим навыком блокирует запуск.
+
 ## Быстрый старт в Docker
 
 ### 1. Подготовка секретов и CLI-комплектов
@@ -322,3 +330,22 @@ TEST_DATABASE_URL=postgres://agenthub:password@127.0.0.1:5432/agenthub_test \
 TEST_DATABASE_URL=postgres://agenthub:password@127.0.0.1:5432/agenthub_test \
   cargo test -p agenthub-server --test phase6 --locked -- --include-ignored --test-threads=1
 ```
+
+### Изолированный запуск Compose-сценариев phase6
+
+Если Docker исчерпал пул автоматических подсетей, выберите четыре свободные непересекающиеся подсети. Проверьте, что они не конфликтуют с маршрутами хоста и VPN. Ниже приведены примерные адреса. Оба сценария используют уникальные имена проектов. При повторном использовании тех же подсетей запускайте сценарии последовательно.
+
+```bash
+(
+  export AGENTHUB_APP_SUBNET=10.239.240.0/29
+  export AGENTHUB_APP_IP=10.239.240.5
+  export AGENTHUB_NGINX_IP=10.239.240.6
+  export TEST_AGENTHUB_DB_SUBNET=10.239.240.8/29
+  export TEST_AGENTHUB_OCR_SUBNET=10.239.240.16/29
+  export TEST_AGENTHUB_DB_ACCESS_SUBNET=10.239.240.24/29
+  cargo test -p agenthub-server --test phase6 --locked -- \
+    --ignored --test-threads=1 s15_compose_stop s20_docling_first_request
+)
+```
+
+Переменные `TEST_AGENTHUB_DB_SUBNET`, `TEST_AGENTHUB_OCR_SUBNET` и `TEST_AGENTHUB_DB_ACCESS_SUBNET` задают IPv4 CIDR для `db_net`, `ocr_internal` и тестовой `e2e_db_access` (только s15). Они действуют только во временном файле Compose. Без них Docker выбирает подсети автоматически. Сети БД и OCR сохраняют `internal: true`. Для `app_net` используются штатные переменные развёртывания. При смене подсети укажите два разных адреса внутри неё, оставив свободными шлюз и адрес для запускаемого первым mock-upstream.

@@ -1,0 +1,9 @@
+
+[capability_packs.document-analysis]
+enabled = true
+required = true
+mount_dir = "/opt/capability-packs/document-analysis"
+skills_dir = "/etc/agenthub/packs/document-analysis/skills"
+manifest = "/etc/agenthub/packs/document-analysis/pack.toml"
+requires_binaries = ["python3", "jq", "pdftotext", "pdfinfo", "bin/agenthub-doc-kit"]
+sandbox_policies = ["doc_read", "workspace_compute"]

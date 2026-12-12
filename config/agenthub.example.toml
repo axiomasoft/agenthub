@@ -189,13 +189,9 @@ timeout_secs = 120
 max_context_tokens = 128000
 allow_external_data_egress = true
 
-# Optional capability packs (e.g., document-analysis, acme-tools)
-# [capability_packs.document-analysis]
-# enabled = true
-# required = true
-# mount_dir = "/opt/capability-packs/document-analysis"
-# skills_dir = "/etc/agenthub/packs/document-analysis/skills"
-# manifest = "/etc/agenthub/packs/document-analysis/pack.toml"
+# Core installs only seed_presets/code-architect.toml.
+# For the document-analysis build, append packs/document-analysis/agenthub.toml
+# and install seed_presets/structured-document-extractor.toml with its pack.
 #
 # [capability_packs.acme-tools]
 # enabled = true

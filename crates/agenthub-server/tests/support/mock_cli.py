@@ -4,11 +4,32 @@ import json
 import os
 import pathlib
 import re
+import subprocess
 import sys
 import time
 
 D = pathlib.Path("/opt/cli-bundle")
 args = sys.argv[1:]
+if "--input-format" in args and args[args.index("--input-format") + 1] == "stream-json":
+    # Warm AGY accepts one prompt per line, including additional repair turns.
+    print(json.dumps({"event": "session_started", "conversation_id": "test"}), flush=True)
+    for index, line in enumerate(sys.stdin):
+        turn = json.loads(line)
+        if turn["event"] != "user":
+            raise ValueError("unexpected event")
+        result = subprocess.run(
+            [sys.executable, __file__, "-p", turn["message"]["content"]],
+            env={**os.environ, "MOCK_AGY_TURN": str(index)},
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            check=False,
+        )
+        if result.returncode and not result.stdout:
+            sys.exit(result.returncode)
+        frame = json.loads(result.stdout)
+        frame["event"] = "result"
+        print(json.dumps(frame), flush=True)
+    sys.exit()
 if args == ["--version"]:
     print("agenthub test CLI 1.0")
     sys.exit()
@@ -65,11 +86,12 @@ if "count-provider-dispatch" in instructions:
 if "slow-test" in instructions:
     os.environ["MOCK_MODE"] = "slow_cancel"
     os.execv("/bin/bash", ["bash", str(D / "mock-cli.sh")])
+repair_turn = int(os.getenv("MOCK_AGY_TURN", "0")) > 0 or any("Previous answer:" in arg for arg in args)
 if "repair-audit" in instructions:
-    os.environ["MOCK_MODE"] = "success" if any("Previous answer:" in arg for arg in args) else "invalid_arithmetic"
+    os.environ["MOCK_MODE"] = "success" if repair_turn else "invalid_arithmetic"
     os.execv("/bin/bash", ["bash", str(D / "mock-cli.sh")])
 if "repair-fails" in instructions:
-    os.environ["MOCK_MODE"] = "auth_error" if any("Previous answer:" in arg for arg in args) else "invalid_arithmetic"
+    os.environ["MOCK_MODE"] = "auth_error" if repair_turn else "invalid_arithmetic"
     os.execv("/bin/bash", ["bash", str(D / "mock-cli.sh")])
 
 home = pathlib.Path(os.environ["HOME"])
