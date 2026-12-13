@@ -88,6 +88,22 @@ impl PoolTierProvider {
             notifier.notify_waiters();
         }
     }
+
+    async fn finish_route_and_notify(
+        &self,
+        db: &crate::journal::JobDatabase,
+        records: &[crate::repair::PhysicalCallRecord],
+        outcome: &Result<ChatResponse, RunnerError>,
+        retry: bool,
+        domain: Option<&DomainError>,
+    ) -> Result<(), RunnerError> {
+        let finished = db
+            .finish_route(records, outcome, retry, domain)
+            .await
+            .map_err(|e| self.repair.abort.record(e));
+        self.notify_lease_released();
+        finished
+    }
 }
 
 pub(crate) fn lease_conflict_backoff(attempt: u32, jitter_seed: u64) -> Duration {
@@ -497,19 +513,36 @@ impl LlmProvider for PoolTierProvider {
             ));
             // Only evict competing warm workers AFTER acquiring the exclusive DB account lease.
             if let Some(registry) = &self.warm_workers {
-                let evict_result = if !route.warm || self.repair.job.session_affinity.is_none() {
-                    registry.evict_account(*id).await
-                } else {
-                    let owner = WarmOwner::from_job(&self.repair.job);
-                    registry.evict_account_except(*id, &owner).await
-                };
+                let except_owner = (route.warm && self.repair.job.session_affinity.is_some())
+                    .then(|| WarmOwner::from_job(&self.repair.job));
+                let evict_result = registry
+                    .evict_account_for_lease(*id, except_owner.as_ref(), &lease.fence())
+                    .await;
                 if let Err(err) = evict_result {
+                    let cleanup_pending = matches!(err, CliInvokeError::CleanupPending(_));
                     let error = self.repair.abort.record(err.into());
                     let result = Err(error);
-                    db.finish_route(&[], &result, false, self.repair.abort.status().as_ref())
-                        .await
-                        .map_err(|e| self.repair.abort.record(e))?;
-                    self.notify_lease_released();
+                    if cleanup_pending {
+                        drop(heartbeat);
+                        if let Err(mark_err) = db.mark_current_lease_reclaiming().await {
+                            tracing::warn!(
+                                job_id = %self.repair.job.job_id,
+                                account_id = %id,
+                                error = %mark_err,
+                                "failed to mark warm-evict cleanup-pending lease as RECLAIMING"
+                            );
+                        }
+                        return result;
+                    }
+                    self.finish_route_and_notify(
+                        db,
+                        &[],
+                        &result,
+                        false,
+                        self.repair.abort.status().as_ref(),
+                    )
+                    .await?;
+                    drop(heartbeat);
                     return result;
                 }
             }
@@ -554,10 +587,16 @@ impl LlmProvider for PoolTierProvider {
                     "credential directory is unavailable".into(),
                 ));
                 let result = Err(error);
-                db.finish_route(&[], &result, false, self.repair.abort.status().as_ref())
-                    .await
-                    .map_err(|e| self.repair.abort.record(e))?;
-                self.notify_lease_released();
+                drop(pinned);
+                self.finish_route_and_notify(
+                    db,
+                    &[],
+                    &result,
+                    false,
+                    self.repair.abort.status().as_ref(),
+                )
+                .await?;
+                drop(heartbeat);
                 return result;
             }
             let baseline = if route.account.max_concurrency > 1 {
@@ -576,10 +615,16 @@ impl LlmProvider for PoolTierProvider {
                         "credential directory is unavailable".into(),
                     ));
                     let result = Err(error);
-                    db.finish_route(&[], &result, false, self.repair.abort.status().as_ref())
-                        .await
-                        .map_err(|e| self.repair.abort.record(e))?;
-                    self.notify_lease_released();
+                    drop(pinned);
+                    self.finish_route_and_notify(
+                        db,
+                        &[],
+                        &result,
+                        false,
+                        self.repair.abort.status().as_ref(),
+                    )
+                    .await?;
+                    drop(heartbeat);
                     return result;
                 }
             };
@@ -591,42 +636,98 @@ impl LlmProvider for PoolTierProvider {
                 .cleanup_pending
                 .load(std::sync::atomic::Ordering::Acquire)
             {
+                drop(pinned);
+                drop(heartbeat);
+                if let Err(err) = db.mark_current_lease_reclaiming().await {
+                    tracing::warn!(
+                        job_id = %self.repair.job.job_id,
+                        account_id = %id,
+                        error = %err,
+                        "failed to mark cleanup-pending lease as RECLAIMING"
+                    );
+                }
                 return result;
             }
             if let Some(registry) = &pinned.warm
                 && (self.warm_workers.is_none() || self.repair.job.session_affinity.is_none())
+                && let Err(err) = registry.evict_job(self.repair.job.job_id).await
             {
-                registry
-                    .evict_job(self.repair.job.job_id)
-                    .await
-                    .map_err(|e| self.repair.abort.record(e.into()))?;
+                let cleanup_pending = matches!(err, CliInvokeError::CleanupPending(_));
+                let err_result = Err(self.repair.abort.record(err.into()));
+                drop(pinned);
+                if cleanup_pending {
+                    drop(heartbeat);
+                    if let Err(mark_err) = db.mark_current_lease_reclaiming().await {
+                        tracing::warn!(
+                            job_id = %self.repair.job.job_id,
+                            account_id = %id,
+                            error = %mark_err,
+                            "failed to mark warm-evict cleanup-pending lease as RECLAIMING"
+                        );
+                    }
+                    return err_result;
+                }
+                self.finish_route_and_notify(
+                    db,
+                    &self.repair.ledger.records()[first..],
+                    &err_result,
+                    false,
+                    self.repair.abort.status().as_ref(),
+                )
+                .await?;
+                drop(heartbeat);
+                return err_result;
             }
             if route.account.max_concurrency <= 1
                 && clean_profile(&route.account.profile_dir, &baseline).is_err()
             {
-                return Err(self.repair.abort.record(DomainError::StorageFault(
+                let err_result = Err(self.repair.abort.record(DomainError::StorageFault(
                     "credential directory cleanup failed".into(),
                 )));
+                drop(pinned);
+                self.finish_route_and_notify(
+                    db,
+                    &self.repair.ledger.records()[first..],
+                    &err_result,
+                    false,
+                    self.repair.abort.status().as_ref(),
+                )
+                .await?;
+                drop(heartbeat);
+                return err_result;
             }
             let error = pinned
                 .error
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .take();
+            drop(pinned);
             if let Some(DomainError::QuotaExhausted {
                 scope_id,
                 retry_after_secs,
             }) = &error
             {
                 let secs = retry_after_secs.unwrap_or(300).clamp(1, 31536000) as i64;
-                quotas::apply_quota_cooldown(
+                if let Err(e) = quotas::apply_quota_cooldown(
                     &db.pool,
                     scope_id,
                     Utc::now() + chrono::Duration::seconds(secs),
                     "CLI quota refusal",
                 )
                 .await
-                .map_err(|e| self.repair.abort.record(db_error(e)))?;
+                {
+                    let err_result = Err(self.repair.abort.record(db_error(e)));
+                    self.finish_route_and_notify(
+                        db,
+                        &self.repair.ledger.records()[first..],
+                        &err_result,
+                        false,
+                        self.repair.abort.status().as_ref(),
+                    )
+                    .await?;
+                    drop(heartbeat);
+                    return err_result;
+                }
                 exhausted.insert(scope_id.clone());
                 failover = Some(FailoverContext {
                     origin_account_id: *id,
@@ -646,15 +747,15 @@ impl LlmProvider for PoolTierProvider {
                     .any(|r| r.account.account_id == *id && eligible(r, failover.as_ref()))
             });
             let domain = error.or_else(|| self.repair.abort.status());
-            db.finish_route(
+            self.finish_route_and_notify(
+                db,
                 &self.repair.ledger.records()[first..],
                 &result,
                 retry && (another || self.has_http),
                 domain.as_ref(),
             )
-            .await
-            .map_err(|e| self.repair.abort.record(e))?;
-            self.notify_lease_released();
+            .await?;
+            drop(heartbeat);
             if !retry || !another {
                 return result;
             }
@@ -833,6 +934,7 @@ mod tests {
                     host_bundle_dir: bundle_dir,
                     entrypoint_rel: "cli".into(),
                 },
+                packs: Vec::new(),
                 ephemeral_home: home_dir,
                 out_dir,
                 uid: 1000,
@@ -956,6 +1058,7 @@ done
                 host_bundle_dir: dir.join("bundle"),
                 entrypoint_rel: "cli".into(),
             },
+            packs: Vec::new(),
             ephemeral_home: dir.join("home"),
             out_dir: dir.join("out"),
             uid: 1000,
@@ -1136,6 +1239,7 @@ for line in sys.stdin:
                 host_bundle_dir: dir.join("bundle"),
                 entrypoint_rel: "cli".into(),
             },
+            packs: Vec::new(),
             ephemeral_home: dir.join("home"),
             out_dir: dir.join("out"),
             uid: 1000,

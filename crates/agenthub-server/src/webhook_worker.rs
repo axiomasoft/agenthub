@@ -450,7 +450,51 @@ async fn run_outbox_loop<L, C, CFut, D, DFut, T>(
     }
 }
 
+const CLAIM_FINISH_MARGIN: Duration = Duration::from_secs(2);
+
+fn send_budget(available: Duration, request_timeout_secs: u64) -> Option<Duration> {
+    if available.is_zero() {
+        return None;
+    }
+    let reserve = CLAIM_FINISH_MARGIN.min(available / 2);
+    let budgeted = available.saturating_sub(reserve);
+    if budgeted.is_zero() {
+        return None;
+    }
+    Some(budgeted.min(Duration::from_secs(request_timeout_secs.max(1))))
+}
+
+fn is_permanent_http_status(status: StatusCode) -> bool {
+    matches!(
+        status,
+        StatusCode::BAD_REQUEST
+            | StatusCode::NOT_FOUND
+            | StatusCode::GONE
+            | StatusCode::UNPROCESSABLE_ENTITY
+    )
+}
+
 impl WebhookOutboxWorker {
+    async fn commit_delivery(
+        &self,
+        delivery: &Delivery,
+        outcome: &'static str,
+        result: DeliveryResult<'_>,
+    ) -> Result<(), DbError> {
+        let committed = outbox::finish_delivery(&self.db, delivery, result).await?;
+        if !committed {
+            tracing::warn!(
+                event_id = %delivery.event_id,
+                endpoint_id = %delivery.endpoint_id,
+                job_id = %delivery.job_id,
+                attempt = delivery.attempts,
+                outcome,
+                "webhook outbox claim lease lost before finish_delivery"
+            );
+        }
+        Ok(())
+    }
+
     pub async fn run(self, stop: CancellationToken) {
         let mut interval = tokio::time::interval(Duration::from_secs(
             self.config.worker_poll_interval_secs.max(15),
@@ -515,14 +559,15 @@ impl WebhookOutboxWorker {
             return Ok(());
         };
         if !enabled {
-            outbox::finish_delivery(&self.db, delivery, DeliveryResult::Cancelled).await?;
+            self.commit_delivery(delivery, "cancelled", DeliveryResult::Cancelled)
+                .await?;
             return Ok(());
         }
         let attempt = delivery.attempts.max(1) as u32;
         if u64::from(attempt) > self.config.max_attempts {
-            outbox::finish_delivery(
-                &self.db,
+            self.commit_delivery(
                 delivery,
+                "dead_letter",
                 DeliveryResult::DeadLetter {
                     http_status: None,
                     error: "attempt_limit_exhausted",
@@ -533,41 +578,55 @@ impl WebhookOutboxWorker {
         }
         let available = Duration::from_millis(remaining_ms.max(0) as u64)
             .saturating_sub(check_started.elapsed());
-        if available.is_zero() {
+        let Some(budget) = send_budget(available, self.config.request_timeout_secs) else {
+            tracing::warn!(
+                event_id = %delivery.event_id,
+                endpoint_id = %delivery.endpoint_id,
+                job_id = %delivery.job_id,
+                attempt = delivery.attempts,
+                "skipping webhook send: insufficient claim window remaining"
+            );
             return Ok(());
-        }
-        let result = tokio::time::timeout(
-            available.min(Duration::from_secs(self.config.request_timeout_secs)),
-            self.send(delivery, timestamp),
-        )
-        .await
-        .unwrap_or(Err(DeliveryError::Network));
+        };
+        let result = tokio::time::timeout(budget, self.send(delivery, timestamp))
+            .await
+            .unwrap_or(Err(DeliveryError::Network));
         let (http_status, error, permanent) = match result {
             Ok(status) if status.is_success() => {
-                outbox::finish_delivery(
-                    &self.db,
+                self.commit_delivery(
                     delivery,
+                    "delivered",
                     DeliveryResult::Delivered(i32::from(status.as_u16())),
                 )
                 .await?;
                 return Ok(());
             }
-            Ok(status) => (Some(i32::from(status.as_u16())), "http_status", false),
+            Ok(status) => (
+                Some(i32::from(status.as_u16())),
+                "http_status",
+                is_permanent_http_status(status),
+            ),
             Err(DeliveryError::Network) => (None, "network_error", false),
             Err(DeliveryError::Blocked) => (None, "delivery_blocked", true),
             Err(DeliveryError::Redirect) => (None, "redirect_blocked", true),
         };
-        let result = if permanent || u64::from(attempt) >= self.config.max_attempts {
-            DeliveryResult::DeadLetter { http_status, error }
+        let (outcome, result) = if permanent || u64::from(attempt) >= self.config.max_attempts {
+            (
+                "dead_letter",
+                DeliveryResult::DeadLetter { http_status, error },
+            )
         } else {
             let delay = 2i32.pow(attempt.min(12));
-            DeliveryResult::Retry {
-                delay_secs: delay,
-                http_status,
-                error,
-            }
+            (
+                "retry",
+                DeliveryResult::Retry {
+                    delay_secs: delay,
+                    http_status,
+                    error,
+                },
+            )
         };
-        outbox::finish_delivery(&self.db, delivery, result).await?;
+        self.commit_delivery(delivery, outcome, result).await?;
         Ok(())
     }
 
@@ -988,5 +1047,68 @@ mod tests {
         stop.cancel();
         tokio::time::timeout(Duration::from_millis(500), worker).await??;
         Ok(())
+    }
+
+    #[test]
+    fn send_budget_reserves_finish_margin_and_caps_by_request_timeout() {
+        assert_eq!(send_budget(Duration::ZERO, 10), None);
+        assert_eq!(
+            send_budget(Duration::from_secs(60), 10),
+            Some(Duration::from_secs(10))
+        );
+        assert_eq!(
+            send_budget(Duration::from_secs(5), 10),
+            Some(Duration::from_secs(3))
+        );
+        assert_eq!(
+            send_budget(Duration::from_secs(4), 10),
+            Some(Duration::from_secs(2))
+        );
+        assert_eq!(
+            send_budget(Duration::from_millis(2001), 10),
+            Some(Duration::from_micros(1_000_500))
+        );
+        assert_eq!(
+            send_budget(Duration::from_millis(2000), 10),
+            Some(Duration::from_secs(1))
+        );
+        assert_eq!(
+            send_budget(Duration::from_millis(1999), 10),
+            Some(Duration::from_micros(999_500))
+        );
+        assert_eq!(
+            send_budget(Duration::from_millis(500), 10),
+            Some(Duration::from_millis(250))
+        );
+    }
+
+    #[test]
+    fn permanent_http_status_marks_only_non_retryable_client_errors() {
+        for permanent in [
+            StatusCode::BAD_REQUEST,
+            StatusCode::NOT_FOUND,
+            StatusCode::GONE,
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ] {
+            assert!(
+                is_permanent_http_status(permanent),
+                "expected permanent: {permanent}"
+            );
+        }
+        for retryable in [
+            StatusCode::UNAUTHORIZED,
+            StatusCode::FORBIDDEN,
+            StatusCode::REQUEST_TIMEOUT,
+            StatusCode::TOO_MANY_REQUESTS,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::BAD_GATEWAY,
+            StatusCode::SERVICE_UNAVAILABLE,
+            StatusCode::GATEWAY_TIMEOUT,
+        ] {
+            assert!(
+                !is_permanent_http_status(retryable),
+                "expected retryable: {retryable}"
+            );
+        }
     }
 }

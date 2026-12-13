@@ -515,6 +515,28 @@ pub async fn release_maintenance_lease(pool: &PgPool, f: &LeaseFence) -> Result<
     Ok(released)
 }
 
+/// Immediately move an active lease into `RECLAIMING` when local process cleanup
+/// could not be confirmed, so the node reaper kills and reclaims it without waiting
+/// for lease TTL and without releasing the profile to concurrent jobs.
+pub async fn mark_lease_reclaiming(pool: &PgPool, f: &LeaseFence) -> Result<bool, DbError> {
+    let mut tx = begin(pool).await?;
+    if !lock_active(&mut tx, f).await? {
+        return Ok(false);
+    }
+    let changed = sqlx::query(
+        "UPDATE account_leases SET state='RECLAIMING'
+        WHERE id=$1 AND owner_instance=$2 AND generation=$3 AND state='ACTIVE'",
+    )
+    .bind(f.lease_id.0)
+    .bind(&f.owner_instance)
+    .bind(f.generation)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    tx.commit().await?;
+    Ok(changed == 1)
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum FinalizeOutcome {
     Published { job_transitioned_to_terminal: bool },
@@ -981,7 +1003,20 @@ pub async fn record_process_group(
     pgid: i32,
     start_ticks: i64,
 ) -> Result<bool, DbError> {
-    write_process_group(pool, f, None, pgid, start_ticks).await
+    write_process_group(pool, f, None, pgid, start_ticks, None).await
+}
+
+/// Atomically record process identity together with the actual cgroup leaf
+/// under the active lease fence (e.g. when a session-scoped warm worker
+/// continues running in its original strict cgroup under a new job lease).
+pub async fn record_process_identity(
+    pool: &PgPool,
+    f: &LeaseFence,
+    pgid: i32,
+    start_ticks: i64,
+    cgroup_path: Option<&str>,
+) -> Result<bool, DbError> {
+    write_process_group(pool, f, None, pgid, start_ticks, cgroup_path).await
 }
 
 /// Called after stop_tree confirmed the previous cold turn's process tree is empty.
@@ -1010,7 +1045,7 @@ pub async fn record_auth_process_group(
     pgid: i32,
     start_ticks: i64,
 ) -> Result<bool, DbError> {
-    write_process_group(pool, f, Some(session), pgid, start_ticks).await
+    write_process_group(pool, f, Some(session), pgid, start_ticks, None).await
 }
 
 async fn write_process_group(
@@ -1019,16 +1054,21 @@ async fn write_process_group(
     session: Option<AuthSessionId>,
     pgid: i32,
     start_ticks: i64,
+    cgroup_path: Option<&str>,
 ) -> Result<bool, DbError> {
     if pgid <= 0 || start_ticks <= 0 {
         return Err(DbError::Invalid("process identity"));
+    }
+    if cgroup_path.is_some_and(str::is_empty) {
+        return Err(DbError::Invalid("cgroup_path"));
     }
     let mut tx = begin(pool).await?;
     if !lock_active(&mut tx, f).await? {
         return Ok(false);
     }
     let changed = sqlx::query(
-        "UPDATE account_leases SET process_pgid=$2,process_start_ticks=$3 WHERE id=$1
+        "UPDATE account_leases SET process_pgid=$2,process_start_ticks=$3,
+        cgroup_path=COALESCE($5,cgroup_path) WHERE id=$1
         AND (($4::uuid IS NULL AND process_pgid IS NULL) OR auth_session_id=$4)
         AND clock_timestamp()<expires_at",
     )
@@ -1036,6 +1076,7 @@ async fn write_process_group(
     .bind(pgid)
     .bind(start_ticks)
     .bind(session.map(|id| id.0))
+    .bind(cgroup_path)
     .execute(&mut *tx)
     .await?
     .rows_affected();

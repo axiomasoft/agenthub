@@ -257,7 +257,11 @@ impl ManagedChild {
     pub async fn terminate(&mut self, manager: &CgroupManager, grace: Duration) -> io::Result<()> {
         self.stop_tree(manager, grace).await?;
         if let Some(path) = &self.cgroup_path {
-            fs::remove_dir(path)?;
+            match fs::remove_dir(path) {
+                Ok(()) => {}
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err),
+            }
         }
         Ok(())
     }
@@ -271,8 +275,16 @@ impl ManagedChild {
             while Instant::now() < end && matches!(manager.is_empty(path), Ok(false)) {
                 sleep(Duration::from_millis(10)).await;
             }
-            manager.kill_and_wait(path, Duration::from_secs(5)).await?;
-            self.child.wait().await?;
+            match manager.kill_and_wait(path, Duration::from_secs(5)).await {
+                Ok(()) => {}
+                Err(err)
+                    if err.kind() == io::ErrorKind::NotFound
+                        && !tokio::fs::try_exists(path).await? => {}
+                Err(err) => return Err(err),
+            }
+            tokio::time::timeout(Duration::from_secs(5), self.child.wait())
+                .await
+                .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
             return Ok(());
         }
         self.identity.signal(Signal::SIGTERM)?;
@@ -280,7 +292,9 @@ impl ManagedChild {
             sleep(Duration::from_millis(10)).await;
         }
         self.identity.signal(Signal::SIGKILL)?;
-        self.child.wait().await?;
+        tokio::time::timeout(Duration::from_secs(5), self.child.wait())
+            .await
+            .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
         let deadline = Instant::now() + Duration::from_secs(5);
         while !self.identity.stopped()? {
             if Instant::now() >= deadline {

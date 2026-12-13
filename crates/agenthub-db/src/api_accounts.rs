@@ -94,7 +94,13 @@ fn is_internal_docker_hostname(host: &str) -> bool {
 pub fn parse_origin(value: &str) -> Result<url::Url, DbError> {
     let url = url::Url::parse(value).map_err(|_| DbError::Invalid("invalid API origin"))?;
     let valid_transport = match (url.scheme(), url.host()) {
-        ("https", Some(_)) => true,
+        ("https", Some(url::Host::Domain(host))) => !host.is_empty(),
+        ("https", Some(url::Host::Ipv4(ip))) => {
+            agenthub_core::ssrf::public_ip(std::net::IpAddr::V4(ip))
+        }
+        ("https", Some(url::Host::Ipv6(ip))) => {
+            agenthub_core::ssrf::public_ip(std::net::IpAddr::V6(ip))
+        }
         ("http", Some(url::Host::Domain(host))) => is_internal_docker_hostname(host),
         ("http", Some(url::Host::Ipv4(ip))) => ip == std::net::Ipv4Addr::LOCALHOST,
         ("http", Some(url::Host::Ipv6(ip))) => ip == std::net::Ipv6Addr::LOCALHOST,
@@ -482,6 +488,7 @@ mod tests {
             "http://[::1]:8080",
             "https://api.openai.com",
             "https://api.openai.com/v1",
+            "https://93.184.216.34/v1",
         ] {
             assert!(parse_origin(valid).is_ok(), "expected valid: {valid}");
             assert!(
@@ -504,6 +511,20 @@ mod tests {
             "http://vllm:8000?key=1",
             "http://vllm:8000#frag",
             "ftp://vllm:8000",
+            "https://127.0.0.1:8443/v1",
+            "https://[::1]:8443/v1",
+            "https://[::ffff:127.0.0.1]/v1",
+            "https://169.254.169.254/latest/meta-data",
+            "https://[::ffff:169.254.169.254]/v1",
+            "https://100.100.100.200/v1",
+            "https://10.0.0.1:8443/v1",
+            "https://172.16.0.1/v1",
+            "https://192.168.1.1/v1",
+            "https://100.64.0.1/v1",
+            "https://[fe80::1]/v1",
+            "https://[fd00:ec2::254]/v1",
+            "https://[fc00::1]/v1",
+            "https://0.0.0.0/v1",
         ] {
             assert!(
                 parse_origin(invalid).is_err(),

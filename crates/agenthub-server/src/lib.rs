@@ -273,11 +273,14 @@ async fn start(
         CgroupManager::with_mode(cfg.sandbox.cgroup_root.clone(), cfg.sandbox.cgroup_mode).ok();
     lifecycle::reconcile(&cfg, &db, cgroups.as_ref()).await?;
     let preflight = lifecycle::preflight(&cfg, &bin, false).await?;
-    let warm_workers = Arc::new(WarmWorkerRegistry::with_leases(
-        Duration::from_secs(cfg.scheduler.warm_worker_idle_ttl_secs),
-        db.clone(),
-        i32::try_from(cfg.leases.ttl_secs)?,
-    ));
+    let warm_workers = Arc::new(
+        WarmWorkerRegistry::with_leases(
+            Duration::from_secs(cfg.scheduler.warm_worker_idle_ttl_secs),
+            db.clone(),
+            i32::try_from(cfg.leases.ttl_secs)?,
+        )
+        .with_runtime_dir(cfg.storage.runtime_dir.clone()),
+    );
     let warm_for_auth = warm_workers.clone();
     let auth = AuthManager::new(db.clone(), cfg.clone(), owner.clone())
         .ok()
@@ -375,11 +378,14 @@ pub fn parse_idempotency_key(headers: &axum::http::HeaderMap) -> Result<Option<S
 }
 
 pub(crate) fn app_for_config(cfg: AgentHubConfig, db: PgPool) -> ServerResult<App> {
-    let warm_workers = Arc::new(WarmWorkerRegistry::with_leases(
-        Duration::from_secs(cfg.scheduler.warm_worker_idle_ttl_secs),
-        db.clone(),
-        i32::try_from(cfg.leases.ttl_secs)?,
-    ));
+    let warm_workers = Arc::new(
+        WarmWorkerRegistry::with_leases(
+            Duration::from_secs(cfg.scheduler.warm_worker_idle_ttl_secs),
+            db.clone(),
+            i32::try_from(cfg.leases.ttl_secs)?,
+        )
+        .with_runtime_dir(cfg.storage.runtime_dir.clone()),
+    );
     let skill_resolver = Arc::new(agenthub_sandbox::SkillResolver::from_config(&cfg)?);
     let validator_sem = Arc::new(Semaphore::new(
         std::thread::available_parallelism()

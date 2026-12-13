@@ -418,61 +418,102 @@ pub async fn preflight(
 
 const CLEANUP_GRACE: Duration = Duration::from_secs(2);
 
-async fn reap(db: &PgPool, node: &str, cgroups: Option<&CgroupManager>) -> ServerResult<bool> {
-    let candidates = lease::mark_expired_leases_reclaiming(db, node).await?;
-    let reclaimed = !candidates.is_empty();
-    for candidate in candidates {
-        if let Some(path) = &candidate.cgroup_path {
-            let group = cgroups.ok_or_else(|| io::Error::other("cgroup manager unavailable"))?;
-            let path = Path::new(path);
-            let name = path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .ok_or_else(|| io::Error::other("invalid cgroup"))?;
-            if group.leaf_path(name)? != path {
-                return Err(io::Error::other("invalid cgroup path").into());
-            }
-            if fs::try_exists(path).await? {
-                group.kill_and_wait(path, CLEANUP_GRACE).await?;
-            }
+async fn reap_candidate(
+    db: &PgPool,
+    node: &str,
+    cgroups: Option<&CgroupManager>,
+    candidate: &lease::ReclaimingLease,
+) -> ServerResult<bool> {
+    if let Some(path) = &candidate.cgroup_path {
+        let group = cgroups.ok_or_else(|| io::Error::other("cgroup manager unavailable"))?;
+        let path = Path::new(path);
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| io::Error::other("invalid cgroup"))?;
+        if group.leaf_path(name)? != path {
+            return Err(io::Error::other("invalid cgroup path").into());
+        }
+        if fs::try_exists(path).await? {
+            group.kill_and_wait(path, CLEANUP_GRACE).await?;
+        }
+        let completed =
             lease::complete_lease_reclaim(db, node, candidate.id.into(), candidate.generation)
                 .await?;
-            if fs::try_exists(path).await? {
-                group.kill_and_remove(path, CLEANUP_GRACE).await?;
-            }
-        } else {
-            let identity = match (candidate.process_pgid, candidate.process_start_ticks) {
-                (Some(pgid), Some(start_ticks)) => Some(ProcessIdentity { pgid, start_ticks }),
-                (None, None) => None,
-                _ => return Err(DbError::CleanupPending.into()),
-            };
-            if let Some(identity) = identity
-                && !identity.stopped()?
-            {
-                identity.signal(Signal::SIGKILL)?;
-                let end = tokio::time::Instant::now() + CLEANUP_GRACE;
-                loop {
-                    if identity.stopped()? {
-                        break;
-                    }
-                    if tokio::time::Instant::now() >= end {
-                        return Err(DbError::CleanupPending.into());
-                    }
-                    tokio::time::sleep(Duration::from_millis(20)).await;
+        if fs::try_exists(path).await? {
+            group.kill_and_remove(path, CLEANUP_GRACE).await?;
+        }
+        Ok(completed)
+    } else {
+        let identity = match (candidate.process_pgid, candidate.process_start_ticks) {
+            (Some(pgid), Some(start_ticks)) => Some(ProcessIdentity { pgid, start_ticks }),
+            (None, None) => None,
+            _ => return Err(DbError::CleanupPending.into()),
+        };
+        if let Some(identity) = identity
+            && !identity.stopped()?
+        {
+            identity.signal(Signal::SIGKILL)?;
+            let end = tokio::time::Instant::now() + CLEANUP_GRACE;
+            loop {
+                if identity.stopped()? {
+                    break;
                 }
+                if tokio::time::Instant::now() >= end {
+                    return Err(DbError::CleanupPending.into());
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
             }
-            lease::complete_pgroup_reclaim(
-                db,
-                node,
-                candidate.id.into(),
-                candidate.generation,
-                |_| {
-                    identity.map_or(Ok(true), |identity| {
-                        identity.stopped().map_err(DbError::from)
-                    })
-                },
-            )
-            .await?;
+        }
+        let completed = lease::complete_pgroup_reclaim(
+            db,
+            node,
+            candidate.id.into(),
+            candidate.generation,
+            |_| {
+                identity.map_or(Ok(true), |identity| {
+                    identity.stopped().map_err(DbError::from)
+                })
+            },
+        )
+        .await?;
+        Ok(completed)
+    }
+}
+
+async fn reap(
+    db: &PgPool,
+    node: &str,
+    cgroups: Option<&CgroupManager>,
+    warm_workers: Option<&agenthub_runners::warm_registry::WarmWorkerRegistry>,
+) -> ServerResult<bool> {
+    let candidates = lease::mark_expired_leases_reclaiming(db, node).await?;
+    let mut reclaimed = false;
+    for candidate in &candidates {
+        match reap_candidate(db, node, cgroups, candidate).await {
+            Ok(completed) => {
+                if completed && let Some(registry) = warm_workers {
+                    registry
+                        .remove_reclaimed(
+                            candidate.account_id.into(),
+                            &lease::LeaseFence {
+                                lease_id: candidate.id.into(),
+                                owner_instance: candidate.owner_instance.clone(),
+                                generation: candidate.generation,
+                            },
+                        )
+                        .await;
+                }
+                reclaimed |= completed;
+            }
+            Err(err) => {
+                tracing::warn!(
+                    lease_id = %candidate.id,
+                    account_id = %candidate.account_id,
+                    error = %err,
+                    "failed to reclaim expired account lease; continuing with remaining candidates"
+                );
+            }
         }
     }
     Ok(reclaimed)
@@ -488,7 +529,7 @@ pub async fn reconcile(
         .bind(node)
         .execute(db)
         .await?;
-    reap(db, node, cgroups).await?;
+    reap(db, node, cgroups, None).await?;
     if let Some(cgroups) = cgroups {
         cgroups.reconcile_orphan_cgroups(&HashSet::new()).await?;
     }
@@ -593,15 +634,30 @@ async fn clean_orphans(cfg: &AgentHubConfig, db: &PgPool) -> ServerResult<()> {
     }
     let mut entries = fs::read_dir(&cfg.storage.runtime_dir).await?;
     while let Some(entry) = entries.next_entry().await? {
+        if entry.file_name().to_str().is_some_and(|name| {
+            Uuid::parse_str(name).is_ok() || name.starts_with("agenthub-warm-session-")
+        }) {
+            remove_runtime_dir(&entry.path()).await?;
+        }
+    }
+    let mut snapshot_entries = fs::read_dir(&cfg.storage.snapshots_dir).await?;
+    while let Some(entry) = snapshot_entries.next_entry().await? {
         if entry
             .file_name()
             .to_str()
-            .is_some_and(|name| Uuid::parse_str(name).is_ok())
+            .is_some_and(|name| name.starts_with(".publish-"))
+            && entry.file_type().await?.is_dir()
         {
-            storage::remove_dir(&entry.path()).await?;
+            remove_snapshot(&entry.path()).await?;
         }
     }
     Ok(())
+}
+
+async fn remove_runtime_dir(path: &Path) -> io::Result<()> {
+    let path = path.to_owned();
+    tokio::task::spawn_blocking(move || agenthub_sandbox::workspace::remove_dir_thawed(&path))
+        .await?
 }
 
 async fn remove_snapshot(path: &Path) -> io::Result<()> {
@@ -613,8 +669,11 @@ async fn remove_snapshot(path: &Path) -> io::Result<()> {
         fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
         for entry in fs::read_dir(path)? {
             let entry = entry?;
-            if entry.file_type()?.is_dir() {
+            let ft = entry.file_type()?;
+            if ft.is_dir() {
                 thaw(&entry.path())?;
+            } else if ft.is_file() {
+                let _ = fs::set_permissions(entry.path(), fs::Permissions::from_mode(0o600));
             }
         }
         Ok(())
@@ -768,7 +827,7 @@ async fn clean_stale_runtime_dirs(app: &App) -> ServerResult<usize> {
             continue;
         };
         if now.duration_since(modified).is_ok_and(|age| age >= max_age) {
-            storage::remove_dir(&entry.path()).await?;
+            remove_runtime_dir(&entry.path()).await?;
             removed += 1;
         }
     }
@@ -823,7 +882,7 @@ async fn maintenance(app: App) {
                 }
             }
             _ = reaper.tick() => {
-                match reap(&app.db, &app.cfg.server.node_id, app.cgroups.as_ref()).await {
+                match reap(&app.db, &app.cfg.server.node_id, app.cgroups.as_ref(), Some(&app.warm_workers)).await {
                     Ok(true) => app.lease_released.notify_waiters(),
                     Ok(false) => {}
                     Err(_) => tracing::warn!("lease cleanup deferred"),

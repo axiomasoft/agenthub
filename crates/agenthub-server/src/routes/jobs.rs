@@ -567,6 +567,29 @@ pub(super) async fn enqueue_dialogue(
     enqueue_dialogue_inputs(app, client, headers, raw, token_cap, None).await
 }
 
+struct UploadDirGuard {
+    path: std::path::PathBuf,
+    armed: bool,
+}
+
+impl UploadDirGuard {
+    fn new(path: std::path::PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for UploadDirGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+}
+
 pub(super) async fn enqueue_dialogue_inputs(
     app: &App,
     client: &TenantPrincipal,
@@ -889,11 +912,13 @@ pub(super) async fn enqueue_dialogue_inputs(
     manifest.dialogue = Some(dialogue);
     let _permit = documents::upload_permit(app, client)?;
     let dir = app.cfg.storage.uploads_dir.join(id.to_string());
+    let mut upload_guard = UploadDirGuard::new(dir.clone());
     storage::private_dir(&dir).await?;
     for (source, file) in sources.iter().zip(&manifest.uploaded_files) {
         let dest = dir.join(format!("{}.bin", file.file_id));
         if let Err(err) = storage::snapshot_file(source, &dest).await {
             storage::remove_dir(&dir).await?;
+            upload_guard.disarm();
             return Err(if err.kind() == std::io::ErrorKind::NotFound {
                 ApiError::missing()
             } else {
@@ -901,6 +926,10 @@ pub(super) async fn enqueue_dialogue_inputs(
             });
         }
     }
+    // Transfer ownership of the upload directory to `submit_with_trace`, which
+    // cleans up deterministic failures and preserves the directory after
+    // ambiguous SQL commit errors for startup reconciliation.
+    upload_guard.disarm();
     let submitted = execution::submit_with_trace(
         app,
         &manifest,

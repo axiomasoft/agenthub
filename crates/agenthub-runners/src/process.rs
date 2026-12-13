@@ -6,7 +6,7 @@ use agenthub_core::{
 };
 use agenthub_sandbox::{
     BwrapProfile, CgroupHandle, CgroupManager, CgroupMode, CliBundleMount, CredentialsMount,
-    ManagedChild, SpawnOptions, StdinMode,
+    ManagedChild, PackMount, SpawnOptions, StdinMode,
 };
 use std::{path::PathBuf, time::Duration};
 use tokio::{
@@ -19,6 +19,7 @@ use tokio::{
 pub struct CliSandbox {
     pub bwrap_bin: PathBuf,
     pub bundle: CliBundleMount,
+    pub packs: Vec<PackMount>,
     pub ephemeral_home: PathBuf,
     pub out_dir: PathBuf,
     pub uid: u32,
@@ -29,13 +30,45 @@ pub struct CliSandbox {
     pub max_result_artifact_bytes: u64,
 }
 
+pub(crate) struct IsolatedCredentialsGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl IsolatedCredentialsGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+
+    pub(crate) async fn cleanup(mut self) {
+        self.armed = false;
+        let path = self.path.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = agenthub_sandbox::workspace::remove_dir_thawed(&path);
+        })
+        .await;
+    }
+}
+
+impl Drop for IsolatedCredentialsGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = agenthub_sandbox::workspace::remove_dir_thawed(&self.path);
+        }
+    }
+}
+
 impl CliSandbox {
-    pub(crate) fn spawn(
+    pub(crate) async fn spawn(
         &self,
         req: &CliInvokeRequest,
         args: Vec<String>,
         stdin_mode: StdinMode,
-    ) -> WireResult<ManagedChild> {
+    ) -> WireResult<(ManagedChild, Option<IsolatedCredentialsGuard>)> {
         let preset = &req.compiled_preset;
         if preset.provider != req.account.provider
             || req.account.account_id != req.lease.account_id
@@ -64,15 +97,28 @@ impl CliSandbox {
                 .unwrap_or_else(|| tp.clone());
             extra_env.push(("TRACEPARENT".into(), child_tp));
         }
-        let host_dir = if req.account.max_concurrency > 1 {
-            prepare_isolated_credentials_dir(&req.account.profile_dir, &self.ephemeral_home)
-                .map_err(|e| fault(format!("failed to prepare isolated profile dir: {e}")))?
+        let is_agy = preset.provider == ProviderKind::Agy;
+        let (host_dir, isolated_creds) = if req.account.max_concurrency > 1 {
+            let source = req.account.profile_dir.clone();
+            let ephemeral_home = self.ephemeral_home.clone();
+            let guard = tokio::task::spawn_blocking(move || {
+                let guard = prepare_isolated_credentials_dir(&source, &ephemeral_home)?;
+                if is_agy {
+                    let _ = std::fs::create_dir(guard.path().join("xdg-config"));
+                }
+                Ok::<_, std::io::Error>(guard)
+            })
+            .await
+            .map_err(|e| fault(format!("isolated profile task failed: {e}")))?
+            .map_err(|e| fault(format!("failed to prepare isolated profile dir: {e}")))?;
+            let dest = guard.path().to_path_buf();
+            (dest, Some(guard))
         } else {
-            req.account.profile_dir.clone()
+            if is_agy {
+                let _ = std::fs::create_dir_all(req.account.profile_dir.join("xdg-config"));
+            }
+            (req.account.profile_dir.clone(), None)
         };
-        if preset.provider == ProviderKind::Agy {
-            let _ = std::fs::create_dir_all(host_dir.join("xdg-config"));
-        }
         let credentials = CredentialsMount {
             host_dir,
             container_target: target.into(),
@@ -85,7 +131,7 @@ impl CliSandbox {
                 snapshot_dir: req.job_ctx.snapshot_dir.clone(),
                 out_dir: self.out_dir.clone(),
                 cli_bundle: self.bundle.clone(),
-                packs: vec![],
+                packs: self.packs.clone(),
                 args,
                 uid: self.uid,
             },
@@ -95,14 +141,15 @@ impl CliSandbox {
                 snapshot_dir: req.job_ctx.snapshot_dir.clone(),
                 out_dir: self.out_dir.clone(),
                 cli_bundle: self.bundle.clone(),
-                packs: vec![],
+                packs: self.packs.clone(),
                 probe_binary: None,
                 args,
                 uid: self.uid,
                 scratch_size_bytes: self.scratch_size_bytes,
             },
         };
-        self.launch(profile, stdin_mode)
+        let child = self.launch(profile, stdin_mode)?;
+        Ok((child, isolated_creds))
     }
     pub(crate) fn launch(
         &self,
@@ -134,7 +181,7 @@ pub(crate) const AGY_XDG_CONFIG_HOME: &str = "/home/runner/.gemini/xdg-config";
 fn prepare_isolated_credentials_dir(
     source_profile_dir: &std::path::Path,
     ephemeral_home: &std::path::Path,
-) -> std::io::Result<PathBuf> {
+) -> std::io::Result<IsolatedCredentialsGuard> {
     let parent = ephemeral_home.parent().ok_or_else(|| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -142,11 +189,12 @@ fn prepare_isolated_credentials_dir(
         )
     })?;
     let dest = parent.join("credentials");
-    if dest.exists() {
-        std::fs::remove_dir_all(&dest)?;
-    }
+    // Arm the guard before creating or copying so cancellation or partial copy
+    // errors always remove the credentials copy.
+    let guard = IsolatedCredentialsGuard::new(dest.clone());
+    agenthub_sandbox::workspace::remove_dir_thawed(&dest)?;
     copy_dir_recursive_no_locks(source_profile_dir, &dest)?;
-    Ok(dest)
+    Ok(guard)
 }
 
 fn copy_dir_recursive_no_locks(
@@ -154,7 +202,9 @@ fn copy_dir_recursive_no_locks(
     dst: &std::path::Path,
 ) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    std::fs::create_dir_all(dst)?;
+    // Use `create_dir` (not `create_dir_all`) so a cancelled copy can never
+    // recreate an outer attempt/session directory that has already been dropped.
+    std::fs::create_dir(dst)?;
     std::fs::set_permissions(dst, std::fs::Permissions::from_mode(0o700))?;
     if !src.exists() {
         return Ok(());
@@ -237,7 +287,7 @@ pub(crate) async fn invoke_cold_with_fence(
         }
     }
     let reads = agenthub_sandbox::workspace::AttachmentReads::start(&req.job_ctx.snapshot_dir);
-    let mut child = sandbox.spawn(req, args, StdinMode::Null)?;
+    let (mut child, isolated_creds) = sandbox.spawn(req, args, StdinMode::Null).await?;
     let mut identity_recorded = false;
     let call = async {
         if let Some(pool) = db {
@@ -298,7 +348,11 @@ pub(crate) async fn invoke_cold_with_fence(
         _ = req.cancel_token.cancelled() => Err(CliInvokeError::Cancelled),
         r = timeout(remaining(req),call) => r.unwrap_or(Err(CliInvokeError::Timeout { stage: TimeoutStage::JobDeadline })),
     };
-    sandbox.stop(&mut child).await?;
+    let stop_res = sandbox.stop(&mut child).await;
+    if let Some(creds) = isolated_creds {
+        creds.cleanup().await;
+    }
+    stop_res?;
     if let Some(pool) = db
         && identity_recorded
     {
@@ -320,9 +374,20 @@ pub(crate) async fn record_identity(
     child: &ManagedChild,
 ) -> WireResult<()> {
     let id = child.identity;
-    if agenthub_db::lease::record_process_group(pool, fence, id.pgid, id.start_ticks)
-        .await
-        .map_err(storage)?
+    let cgroup_path = child
+        .cgroup_path
+        .as_deref()
+        .map(|path| path.to_str().ok_or_else(|| fault("invalid cgroup path")))
+        .transpose()?;
+    if agenthub_db::lease::record_process_identity(
+        pool,
+        fence,
+        id.pgid,
+        id.start_ticks,
+        cgroup_path,
+    )
+    .await
+    .map_err(storage)?
     {
         Ok(())
     } else {
@@ -402,6 +467,7 @@ mod tests {
                     host_bundle_dir: dir.join("bundle"),
                     entrypoint_rel: "cli".into(),
                 },
+                packs: Vec::new(),
                 ephemeral_home: dir.join("home"),
                 out_dir: dir.join("out"),
                 uid: 1000,
@@ -454,11 +520,14 @@ mod tests {
         std::fs::write(source.join("auth.json"), r#"{"ok":true}"#)?;
         std::fs::write(source.join("auth.json.lock"), "locked")?;
 
-        let isolated = prepare_isolated_credentials_dir(&source, &ephemeral_home)?;
+        let isolated_guard = prepare_isolated_credentials_dir(&source, &ephemeral_home)?;
+        let isolated = isolated_guard.path().to_path_buf();
         assert!(!isolated.starts_with(&ephemeral_home));
         assert!(!ephemeral_home.starts_with(&isolated));
         assert!(isolated.join("auth.json").is_file());
         assert!(!isolated.join("auth.json.lock").exists());
+        drop(isolated_guard);
+        assert!(!isolated.exists());
         Ok(())
     }
 

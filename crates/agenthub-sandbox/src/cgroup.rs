@@ -31,6 +31,7 @@ pub struct CgroupManager {
 fn leaf_name(s: &str) -> bool {
     s.strip_prefix("attempt-")
         .or_else(|| s.strip_prefix("ingest-"))
+        .or_else(|| s.strip_prefix("validator-"))
         .is_some_and(|id| {
             !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
         })

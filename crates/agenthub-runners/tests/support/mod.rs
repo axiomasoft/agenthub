@@ -178,6 +178,7 @@ exec bash "$dir/bundle/cli" "$@"
                 host_bundle_dir: dir.join("bundle"),
                 entrypoint_rel: "cli".into(),
             },
+            packs: Vec::new(),
             ephemeral_home: dir.join("home"),
             out_dir: dir.join("out"),
             uid: 1000,

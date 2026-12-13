@@ -507,6 +507,26 @@ pub(crate) enum Next {
 }
 
 impl JobDatabase {
+    pub(crate) async fn mark_current_lease_reclaiming(&self) -> Result<bool, DomainError> {
+        let mut state = self.state.lock().await;
+        let Some(fence) = state.current.as_ref().and_then(|c| c.fence.clone()) else {
+            return Ok(false);
+        };
+        #[cfg(test)]
+        if let Some(leases) = &self.test_leases {
+            leases.release(fence.lease_id);
+            state.current = None;
+            return Ok(true);
+        }
+        let marked = lease::mark_lease_reclaiming(&self.pool, &fence)
+            .await
+            .map_err(db_error)?;
+        if marked {
+            state.current = None;
+        }
+        Ok(marked)
+    }
+
     pub(crate) async fn finish_between_routes(
         &self,
         error: &DomainError,

@@ -17,6 +17,100 @@ use uuid::Uuid;
 
 const STDERR_TAIL_BYTES: usize = 8192;
 const VALIDATOR_PIDS_MAX: u32 = 64;
+const CGROUP_CLEANUP_GRACE: Duration = Duration::from_secs(5);
+const CGROUP_CLEANUP_RETRY_GRACE: Duration = Duration::from_secs(2);
+const CGROUP_BG_CLEANUP_ATTEMPTS: usize = 5;
+const CGROUP_BG_CLEANUP_BACKOFF: Duration = Duration::from_secs(2);
+
+struct ValidatorCgroupGuard {
+    mgr: Arc<CgroupManager>,
+    path: PathBuf,
+    armed: bool,
+}
+
+impl ValidatorCgroupGuard {
+    fn new(mgr: Arc<CgroupManager>, path: PathBuf) -> Self {
+        Self {
+            mgr,
+            path,
+            armed: true,
+        }
+    }
+
+    async fn try_kill_and_remove(
+        mgr: &CgroupManager,
+        path: &std::path::Path,
+        grace: Duration,
+    ) -> std::io::Result<()> {
+        match mgr.kill_and_remove(path, grace).await {
+            Ok(()) => Ok(()),
+            Err(err)
+                if err.kind() == std::io::ErrorKind::NotFound
+                    && !tokio::fs::try_exists(path).await.unwrap_or(true) =>
+            {
+                Ok(())
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn cleanup(mut self) {
+        if Self::try_kill_and_remove(&self.mgr, &self.path, CGROUP_CLEANUP_GRACE)
+            .await
+            .is_ok()
+        {
+            self.armed = false;
+            return;
+        }
+        // Retry once after a short delay to absorb transient cgroup teardown races.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        match Self::try_kill_and_remove(&self.mgr, &self.path, CGROUP_CLEANUP_RETRY_GRACE).await {
+            Ok(()) => {
+                self.armed = false;
+            }
+            Err(err) => {
+                tracing::warn!(
+                    cgroup = %self.path.display(),
+                    error = %err,
+                    "failed to clean up validator cgroup; leaving guard armed and scheduling bounded background retry"
+                );
+                // Keep `self.armed = true` so `Drop` also attempts an immediate kill + rmdir,
+                // and schedule bounded asynchronous retries on the active runtime.
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    let mgr = self.mgr.clone();
+                    let path = self.path.clone();
+                    handle.spawn(async move {
+                        for attempt in 1..=CGROUP_BG_CLEANUP_ATTEMPTS {
+                            tokio::time::sleep(CGROUP_BG_CLEANUP_BACKOFF).await;
+                            match Self::try_kill_and_remove(&mgr, &path, CGROUP_CLEANUP_RETRY_GRACE)
+                                .await
+                            {
+                                Ok(()) => return,
+                                Err(retry_err) if attempt == CGROUP_BG_CLEANUP_ATTEMPTS => {
+                                    tracing::warn!(
+                                        cgroup = %path.display(),
+                                        error = %retry_err,
+                                        "background validator cgroup cleanup exhausted retries"
+                                    );
+                                }
+                                Err(_) => {}
+                            }
+                        }
+                    });
+                }
+            }
+        }
+    }
+}
+
+impl Drop for ValidatorCgroupGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = std::fs::write(self.path.join("cgroup.kill"), "1");
+            let _ = std::fs::remove_dir(&self.path);
+        }
+    }
+}
 
 pub struct ExternalCommandValidator {
     cfg: ExternalValidatorConfig,
@@ -73,7 +167,7 @@ impl ExternalCommandValidator {
             DomainError::ValidatorExecutionFailed("validator semaphore closed".into())
         })?;
 
-        let cgroup = match &self.cgroups {
+        let (cgroup, cgroup_guard) = match &self.cgroups {
             Some(mgr) if mgr.mode() == CgroupMode::StrictV2 => {
                 let leaf_name = format!("validator-{}", Uuid::new_v4());
                 let handle = mgr
@@ -91,138 +185,157 @@ impl ExternalCommandValidator {
                             "failed to create validator cgroup: {e}"
                         ))
                     })?;
-                Some(handle)
+                let guard = ValidatorCgroupGuard::new(mgr.clone(), handle.path.clone());
+                (Some(handle), Some(guard))
             }
-            _ => None,
+            _ => (None, None),
         };
 
-        let profile = BwrapProfile::Validator {
-            pack: self.pack.clone(),
-            snapshot_dir: self.snapshot_dir.clone(),
-            exec_rel_path: self.cfg.binary_rel_path.clone(),
-            args: self.build_args(),
-            limits: ValidatorLimits {
-                max_memory_bytes: self.cfg.max_memory_bytes,
-                timeout_secs: self.cfg.timeout_secs,
-            },
-        };
-
-        let mut managed = ManagedChild::spawn(SpawnOptions {
-            bwrap_bin: self.bwrap_bin.clone(),
-            profile,
-            cgroup,
-            stdin_mode: StdinMode::Piped,
-            umask_077: true,
-        })
-        .map_err(|e| {
-            DomainError::ValidatorExecutionFailed(format!("failed to spawn validator: {e}"))
-        })?;
-
-        let mut stdin = managed.child.stdin.take();
-        let stdout = managed.child.stdout.take().ok_or_else(|| {
-            DomainError::ValidatorExecutionFailed("missing validator stdout pipe".into())
-        })?;
-        let stderr = managed.child.stderr.take().ok_or_else(|| {
-            DomainError::ValidatorExecutionFailed("missing validator stderr pipe".into())
-        })?;
-
-        let payload = raw_json.as_bytes().to_vec();
-        let max_stdout = self.cfg.max_stdout_bytes as usize;
-        let timeout = Duration::from_secs(u64::from(self.cfg.timeout_secs));
-        let identity = managed.identity;
-
-        let io_future = async {
-            let write_fut = async {
-                if let Some(mut writer) = stdin.take() {
-                    let _ = writer.write_all(&payload).await;
-                    let _ = writer.shutdown().await;
-                }
-            };
-            let stdout_fut = read_capped(stdout, max_stdout);
-            let stderr_fut = read_tail(stderr, STDERR_TAIL_BYTES);
-            let (_, stdout_res, stderr_res, status_res) =
-                tokio::join!(write_fut, stdout_fut, stderr_fut, managed.child.wait());
-            (stdout_res, stderr_res, status_res)
-        };
-
-        let (stdout_res, stderr_res, status_res) =
-            match tokio::time::timeout(timeout, io_future).await {
-                Ok(res) => res,
-                Err(_) => {
-                    let _ = identity.kill_group();
-                    let _ = managed.child.kill().await;
-                    let _ = managed.child.wait().await;
-                    return Err(DomainError::ValidatorExecutionFailed(format!(
-                        "validator '{}' timed out after {}s",
-                        self.cfg.binary_rel_path.display(),
-                        self.cfg.timeout_secs
-                    )));
-                }
+        let result = async {
+            let profile = BwrapProfile::Validator {
+                pack: self.pack.clone(),
+                snapshot_dir: self.snapshot_dir.clone(),
+                exec_rel_path: self.cfg.binary_rel_path.clone(),
+                args: self.build_args(),
+                limits: ValidatorLimits {
+                    max_memory_bytes: self.cfg.max_memory_bytes,
+                    timeout_secs: self.cfg.timeout_secs,
+                },
             };
 
-        let stderr_tail = stderr_res.unwrap_or_default();
-        if !stderr_tail.is_empty() {
-            tracing::warn!(
-                pack_id = %self.pack.pack_id,
-                binary = %self.cfg.binary_rel_path.display(),
-                stderr = %String::from_utf8_lossy(&stderr_tail),
-                "external validator stderr"
-            );
-        }
+            let mut managed = ManagedChild::spawn(SpawnOptions {
+                bwrap_bin: self.bwrap_bin.clone(),
+                profile,
+                cgroup,
+                stdin_mode: StdinMode::Piped,
+                umask_077: true,
+            })
+            .map_err(|e| {
+                DomainError::ValidatorExecutionFailed(format!("failed to spawn validator: {e}"))
+            })?;
 
-        let (stdout_bytes, stdout_exceeded) = stdout_res.map_err(|e| {
-            DomainError::ValidatorExecutionFailed(format!("validator stdout read error: {e}"))
-        })?;
-        if stdout_exceeded {
-            return Err(DomainError::ValidatorExecutionFailed(format!(
-                "validator stdout exceeded {} bytes",
-                self.cfg.max_stdout_bytes
-            )));
-        }
+            let identity = managed.identity;
+            let mut stdin = managed.child.stdin.take();
+            let Some(stdout) = managed.child.stdout.take() else {
+                let _ = identity.kill_group();
+                let _ = managed.child.kill().await;
+                let _ = managed.child.wait().await;
+                return Err(DomainError::ValidatorExecutionFailed(
+                    "missing validator stdout pipe".into(),
+                ));
+            };
+            let Some(stderr) = managed.child.stderr.take() else {
+                let _ = identity.kill_group();
+                let _ = managed.child.kill().await;
+                let _ = managed.child.wait().await;
+                return Err(DomainError::ValidatorExecutionFailed(
+                    "missing validator stderr pipe".into(),
+                ));
+            };
 
-        let status = status_res.map_err(|e| {
-            DomainError::ValidatorExecutionFailed(format!("validator wait error: {e}"))
-        })?;
+            let payload = raw_json.as_bytes().to_vec();
+            let max_stdout = self.cfg.max_stdout_bytes as usize;
+            let timeout = Duration::from_secs(u64::from(self.cfg.timeout_secs));
 
-        match status.code() {
-            Some(0) => {
-                let diags: Vec<ValidationDiagnostic> = serde_json::from_slice(&stdout_bytes)
-                    .map_err(|e| {
-                        DomainError::ValidatorExecutionFailed(format!(
-                            "validator exited 0 with invalid JSON stdout: {e}"
-                        ))
-                    })?;
-                if diags.is_empty() {
-                    Ok(())
-                } else {
-                    Err(DomainError::ValidatorExecutionFailed(
-                        "validator exited 0 with non-empty diagnostics".into(),
-                    ))
-                }
+            let io_future = async {
+                let write_fut = async {
+                    if let Some(mut writer) = stdin.take() {
+                        let _ = writer.write_all(&payload).await;
+                        let _ = writer.shutdown().await;
+                    }
+                };
+                let stdout_fut = read_capped(stdout, max_stdout);
+                let stderr_fut = read_tail(stderr, STDERR_TAIL_BYTES);
+                let (_, stdout_res, stderr_res, status_res) =
+                    tokio::join!(write_fut, stdout_fut, stderr_fut, managed.child.wait());
+                (stdout_res, stderr_res, status_res)
+            };
+
+            let (stdout_res, stderr_res, status_res) =
+                match tokio::time::timeout(timeout, io_future).await {
+                    Ok(res) => res,
+                    Err(_) => {
+                        let _ = identity.kill_group();
+                        let _ = managed.child.kill().await;
+                        let _ = managed.child.wait().await;
+                        return Err(DomainError::ValidatorExecutionFailed(format!(
+                            "validator '{}' timed out after {}s",
+                            self.cfg.binary_rel_path.display(),
+                            self.cfg.timeout_secs
+                        )));
+                    }
+                };
+
+            let stderr_tail = stderr_res.unwrap_or_default();
+            if !stderr_tail.is_empty() {
+                tracing::warn!(
+                    pack_id = %self.pack.pack_id,
+                    binary = %self.cfg.binary_rel_path.display(),
+                    stderr = %String::from_utf8_lossy(&stderr_tail),
+                    "external validator stderr"
+                );
             }
-            Some(2) => {
-                let mut diags: Vec<ValidationDiagnostic> = serde_json::from_slice(&stdout_bytes)
-                    .map_err(|e| {
-                        DomainError::ValidatorExecutionFailed(format!(
-                            "validator exited 2 with invalid JSON stdout: {e}"
-                        ))
-                    })?;
-                if diags.is_empty() {
-                    return Err(DomainError::ValidatorExecutionFailed(
-                        "validator exited 2 with empty diagnostics".into(),
-                    ));
-                }
-                for d in &mut diags {
-                    clamp_diagnostic(d);
-                }
-                Err(DomainError::ValidationFailed {
-                    diagnostics: truncate_diagnostics(diags),
-                })
+
+            let (stdout_bytes, stdout_exceeded) = stdout_res.map_err(|e| {
+                DomainError::ValidatorExecutionFailed(format!("validator stdout read error: {e}"))
+            })?;
+            if stdout_exceeded {
+                return Err(DomainError::ValidatorExecutionFailed(format!(
+                    "validator stdout exceeded {} bytes",
+                    self.cfg.max_stdout_bytes
+                )));
             }
-            other => Err(DomainError::ValidatorExecutionFailed(format!(
-                "validator exited with status {other:?}"
-            ))),
+
+            let status = status_res.map_err(|e| {
+                DomainError::ValidatorExecutionFailed(format!("validator wait error: {e}"))
+            })?;
+
+            match status.code() {
+                Some(0) => {
+                    let diags: Vec<ValidationDiagnostic> = serde_json::from_slice(&stdout_bytes)
+                        .map_err(|e| {
+                            DomainError::ValidatorExecutionFailed(format!(
+                                "validator exited 0 with invalid JSON stdout: {e}"
+                            ))
+                        })?;
+                    if diags.is_empty() {
+                        Ok(())
+                    } else {
+                        Err(DomainError::ValidatorExecutionFailed(
+                            "validator exited 0 with non-empty diagnostics".into(),
+                        ))
+                    }
+                }
+                Some(2) => {
+                    let mut diags: Vec<ValidationDiagnostic> =
+                        serde_json::from_slice(&stdout_bytes).map_err(|e| {
+                            DomainError::ValidatorExecutionFailed(format!(
+                                "validator exited 2 with invalid JSON stdout: {e}"
+                            ))
+                        })?;
+                    if diags.is_empty() {
+                        return Err(DomainError::ValidatorExecutionFailed(
+                            "validator exited 2 with empty diagnostics".into(),
+                        ));
+                    }
+                    for d in &mut diags {
+                        clamp_diagnostic(d);
+                    }
+                    Err(DomainError::ValidationFailed {
+                        diagnostics: truncate_diagnostics(diags),
+                    })
+                }
+                other => Err(DomainError::ValidatorExecutionFailed(format!(
+                    "validator exited with status {other:?}"
+                ))),
+            }
         }
+        .await;
+
+        if let Some(guard) = cgroup_guard {
+            guard.cleanup().await;
+        }
+        result
     }
 }
 

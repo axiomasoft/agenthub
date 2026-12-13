@@ -1,6 +1,6 @@
 use crate::{
     CliSandbox, agy, codex,
-    process::{record_identity, remaining},
+    process::{IsolatedCredentialsGuard, record_identity, remaining},
     rpc::Wire,
     types::*,
 };
@@ -247,18 +247,63 @@ impl Drop for LeaseHeartbeatHandle {
     }
 }
 
+struct WarmSessionDir(PathBuf);
+
+impl WarmSessionDir {
+    fn new(runtime_dir: Option<&Path>) -> std::io::Result<Self> {
+        let mut builder = tempfile::Builder::new();
+        builder
+            .prefix("agenthub-warm-session-")
+            .permissions(fs::Permissions::from_mode(0o700));
+        let dir = if let Some(runtime_dir) = runtime_dir {
+            builder.tempdir_in(runtime_dir)?
+        } else {
+            builder.tempdir()?
+        };
+        Ok(Self(dir.keep()))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for WarmSessionDir {
+    fn drop(&mut self) {
+        let _ = agenthub_sandbox::workspace::remove_dir_thawed(&self.0);
+    }
+}
+
+fn same_fence(a: &LeaseFence, b: &LeaseFence) -> bool {
+    a.lease_id == b.lease_id && a.generation == b.generation && a.owner_instance == b.owner_instance
+}
+
 struct Worker {
     snapshot_dir: std::path::PathBuf,
     child: ManagedChild,
     wire: Wire,
     sandbox: CliSandbox,
-    _session_dir: Option<tempfile::TempDir>,
+    isolated_creds: Option<IsolatedCredentialsGuard>,
+    _session_dir: Option<WarmSessionDir>,
     thread: Option<String>,
     fence: LeaseFence,
     session_scoped: bool,
+    cleanup_pending: bool,
     last_used: Instant,
     deadline: Instant,
     heartbeat: Option<Arc<LeaseHeartbeatHandle>>,
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        if self.session_scoped
+            && let Some(path) = &self.child.cgroup_path
+        {
+            // A populated cgroup cannot be removed; only clean up empty leaves
+            // whose originating attempt's SandboxResources already dropped.
+            let _ = fs::remove_dir(path);
+        }
+    }
 }
 struct Slot {
     worker: Mutex<Option<Worker>>,
@@ -306,6 +351,7 @@ pub struct WarmWorkerRegistry {
     entries: Arc<DashMap<WarmWorkerKey, Arc<Slot>>>,
     idle_ttl: Duration,
     db: Option<(PgPool, i32)>,
+    runtime_dir: Option<PathBuf>,
     shared_heartbeat: Option<Arc<LeaseHeartbeatHandle>>,
     account_handoffs: Arc<DashMap<AccountId, Arc<Mutex<()>>>>,
 }
@@ -315,6 +361,7 @@ impl WarmWorkerRegistry {
             entries: Arc::default(),
             idle_ttl,
             db: None,
+            runtime_dir: None,
             shared_heartbeat: None,
             account_handoffs: Arc::default(),
         }
@@ -324,6 +371,10 @@ impl WarmWorkerRegistry {
             db: Some((db, ttl_secs)),
             ..Self::new(idle_ttl)
         }
+    }
+    pub fn with_runtime_dir(mut self, runtime_dir: PathBuf) -> Self {
+        self.runtime_dir = Some(runtime_dir);
+        self
     }
     pub(crate) fn with_heartbeat(mut self, heartbeat: Arc<LeaseHeartbeatHandle>) -> Self {
         self.shared_heartbeat = Some(heartbeat);
@@ -347,6 +398,7 @@ impl WarmWorkerRegistry {
     ) -> WireResult<Arc<Slot>> {
         // Serialize per-account handoffs so policy/workspace changes retire the old idle process before spawning.
         let handoff = self.lock_account_handoff(key.account_id).await;
+        let caller_fence = req.lease.fence();
         let stale: Vec<_> = self
             .entries
             .iter()
@@ -356,7 +408,19 @@ impl WarmWorkerRegistry {
             .map(|e| e.key().clone())
             .collect();
         for old in stale {
-            self.evict_and_kill(&old).await?;
+            self.evict_and_kill_with_fence(&old, Some(&caller_fence))
+                .await?;
+        }
+        // If an earlier stop attempt on the same key failed with CleanupPending,
+        // complete retirement before allocating a replacement slot.
+        let retired_same_key = self
+            .entries
+            .get(key)
+            .filter(|e| e.value().retired.is_cancelled())
+            .map(|e| e.value().clone());
+        if let Some(old_slot) = retired_same_key {
+            self.retire_idle_with_fence(key, &old_slot, Some(&caller_fence))
+                .await?;
         }
         let slot = self
             .entries
@@ -378,11 +442,7 @@ impl WarmWorkerRegistry {
         if guard.is_none() {
             let session_scoped = req.job_ctx.session_affinity.is_some();
             let (worker_sandbox, session_dir) = if session_scoped {
-                let dir = tempfile::Builder::new()
-                    .prefix("agenthub-warm-session-")
-                    .permissions(fs::Permissions::from_mode(0o700))
-                    .tempdir()
-                    .map_err(fault)?;
+                let dir = WarmSessionDir::new(self.runtime_dir.as_deref()).map_err(fault)?;
                 let home = dir.path().join("home");
                 let out = dir.path().join("out");
                 fs::DirBuilder::new()
@@ -405,14 +465,15 @@ impl WarmWorkerRegistry {
                 .warm_args
                 .clone()
                 .ok_or_else(|| fault("provider has no warm protocol"))?;
-            let mut child = match worker_sandbox.spawn(req, args, StdinMode::Piped) {
-                Ok(c) => c,
-                Err(e) => {
-                    slot.retired.cancel();
-                    self.entries.remove_if(key, |_, s| Arc::ptr_eq(s, &slot));
-                    return Err(e);
-                }
-            };
+            let (mut child, isolated_creds) =
+                match worker_sandbox.spawn(req, args, StdinMode::Piped).await {
+                    Ok(spawned) => spawned,
+                    Err(e) => {
+                        slot.retired.cancel();
+                        self.entries.remove_if(key, |_, s| Arc::ptr_eq(s, &slot));
+                        return Err(e);
+                    }
+                };
             let init = async {
                 if let Some((db, _)) = &self.db {
                     record_identity(db, &req.lease.fence(), &child).await?;
@@ -434,8 +495,17 @@ impl WarmWorkerRegistry {
                 Ok(parts) => parts,
                 Err(e) => {
                     slot.retired.cancel();
-                    worker_sandbox.stop(&mut child).await?;
+                    let stop_res = worker_sandbox.stop(&mut child).await;
+                    if let Some(creds) = isolated_creds {
+                        creds.cleanup().await;
+                    }
+                    if stop_res.is_err()
+                        && let Some((db, _)) = &self.db
+                    {
+                        let _ = record_identity(db, &req.lease.fence(), &child).await;
+                    }
                     self.entries.remove_if(key, |_, s| Arc::ptr_eq(s, &slot));
+                    stop_res?;
                     return Err(e);
                 }
             };
@@ -457,10 +527,12 @@ impl WarmWorkerRegistry {
                 child,
                 wire,
                 sandbox: worker_sandbox,
+                isolated_creds,
                 _session_dir: session_dir,
                 thread,
                 fence: req.lease.fence(),
                 session_scoped,
+                cleanup_pending: false,
                 last_used: Instant::now(),
                 deadline: Instant::now() + remaining(req),
                 heartbeat,
@@ -525,28 +597,25 @@ impl WarmWorkerRegistry {
             .map(|h| h.lost.clone())
             .unwrap_or_default();
         let started = Instant::now();
-        let lease_mismatch = !worker.session_scoped
-            && (worker.fence.lease_id != req.lease.lease_id
-                || worker.fence.generation != req.lease.generation);
+        let req_fence = req.lease.fence();
+        let lease_mismatch = !worker.session_scoped && !same_fence(&worker.fence, &req_fence);
+        let cgroup_mode_mismatch = worker.child.cgroup_path.is_some() != sandbox.leaf.is_some();
         let expired_for_job = !worker.session_scoped && started >= worker.deadline;
         let result = if req.cancel_token.is_cancelled() {
             Err(CliInvokeError::Cancelled)
         } else if slot.retired.is_cancelled()
             || lease_mismatch
+            || cgroup_mode_mismatch
             || expired_for_job
             || started.duration_since(worker.last_used) >= self.idle_ttl
         {
             Err(fault("worker lease or lifetime expired"))
         } else {
-            if worker.session_scoped
-                && (worker.fence.lease_id != req.lease.lease_id
-                    || worker.fence.generation != req.lease.generation
-                    || worker.fence.owner_instance != req.lease.owner_instance)
-            {
+            if worker.session_scoped && !same_fence(&worker.fence, &req_fence) {
                 if let Some((db, _)) = &self.db {
-                    record_identity(db, &req.lease.fence(), &worker.child).await?;
+                    record_identity(db, &req_fence, &worker.child).await?;
                 }
-                worker.fence = req.lease.fence();
+                worker.fence = req_fence.clone();
             }
             if worker.session_scoped {
                 worker.deadline = started + remaining(req);
@@ -631,7 +700,8 @@ impl WarmWorkerRegistry {
         }
         drop(guard);
         if result.is_err() {
-            self.retire(&key, &slot).await?;
+            self.retire_with_fence(&key, &slot, Some(&req_fence))
+                .await?;
         }
         result.map(|mut o| {
             o.duration_ms = started.elapsed().as_millis() as u64;
@@ -643,14 +713,29 @@ impl WarmWorkerRegistry {
         key: &WarmWorkerKey,
         slot: &Arc<Slot>,
         mut guard: tokio::sync::MutexGuard<'_, Option<Worker>>,
+        caller_fence: Option<&LeaseFence>,
     ) -> WireResult<()> {
         if let Some(worker) = guard.as_mut() {
             let stopped = worker.sandbox.stop(&mut worker.child).await;
             worker.heartbeat.take();
-            stopped?;
+            if let Some(creds) = worker.isolated_creds.take() {
+                creds.cleanup().await;
+            }
+            if let Err(err) = stopped {
+                worker.cleanup_pending = true;
+                if let (Some((db, _)), Some(fence)) = (&self.db, caller_fence)
+                    && !same_fence(&worker.fence, fence)
+                    && record_identity(db, fence, &worker.child).await.is_ok()
+                {
+                    worker.fence = fence.clone();
+                }
+                return Err(err);
+            }
             if let Some((db, _)) = &self.db {
                 let id = worker.child.identity;
-                let session_scoped = worker.session_scoped;
+                let ignore_lease_lost = worker.session_scoped
+                    || worker.cleanup_pending
+                    || caller_fence.is_some_and(|fence| !same_fence(&worker.fence, fence));
                 let cleared = agenthub_db::lease::clear_stopped_process_group(
                     db,
                     &worker.fence,
@@ -661,7 +746,7 @@ impl WarmWorkerRegistry {
                 guard.take();
                 self.entries.remove_if(key, |_, s| Arc::ptr_eq(s, slot));
                 return match cleared {
-                    Err(agenthub_db::DbError::LeaseLost) if session_scoped => Ok(()),
+                    Err(agenthub_db::DbError::LeaseLost) if ignore_lease_lost => Ok(()),
                     other => other.map_err(storage),
                 };
             }
@@ -671,11 +756,27 @@ impl WarmWorkerRegistry {
         Ok(())
     }
     async fn retire(&self, key: &WarmWorkerKey, slot: &Arc<Slot>) -> WireResult<()> {
+        self.retire_with_fence(key, slot, None).await
+    }
+    async fn retire_with_fence(
+        &self,
+        key: &WarmWorkerKey,
+        slot: &Arc<Slot>,
+        caller_fence: Option<&LeaseFence>,
+    ) -> WireResult<()> {
         slot.retired.cancel();
         let guard = slot.worker.lock().await;
-        self.finish_retire(key, slot, guard).await
+        self.finish_retire(key, slot, guard, caller_fence).await
     }
     async fn retire_idle(&self, key: &WarmWorkerKey, slot: &Arc<Slot>) -> WireResult<()> {
+        self.retire_idle_with_fence(key, slot, None).await
+    }
+    async fn retire_idle_with_fence(
+        &self,
+        key: &WarmWorkerKey,
+        slot: &Arc<Slot>,
+        caller_fence: Option<&LeaseFence>,
+    ) -> WireResult<()> {
         loop {
             let notified = slot.turn_idle.notified();
             tokio::pin!(notified);
@@ -690,7 +791,7 @@ impl WarmWorkerRegistry {
                 continue;
             }
             slot.retired.cancel();
-            return self.finish_retire(key, slot, guard).await;
+            return self.finish_retire(key, slot, guard, caller_fence).await;
         }
     }
     async fn expired(&self, slot: &Slot, now: Instant) -> bool {
@@ -706,9 +807,17 @@ impl WarmWorkerRegistry {
         })
     }
     pub async fn evict_and_kill(&self, key: &WarmWorkerKey) -> WireResult<()> {
+        self.evict_and_kill_with_fence(key, None).await
+    }
+    async fn evict_and_kill_with_fence(
+        &self,
+        key: &WarmWorkerKey,
+        caller_fence: Option<&LeaseFence>,
+    ) -> WireResult<()> {
         let slot = self.entries.get(key).map(|v| v.clone());
         if let Some(slot) = slot {
-            self.retire_idle(key, &slot).await?;
+            self.retire_idle_with_fence(key, &slot, caller_fence)
+                .await?;
         }
         Ok(())
     }
@@ -717,6 +826,7 @@ impl WarmWorkerRegistry {
         predicate: impl Fn(&WarmWorkerKey) -> bool,
         now: Option<Instant>,
         idle_only: bool,
+        caller_fence: Option<&LeaseFence>,
     ) -> WireResult<()> {
         let slots: Vec<_> = self
             .entries
@@ -732,9 +842,9 @@ impl WarmWorkerRegistry {
                 continue;
             }
             let res = if idle_only {
-                self.retire_idle(&key, &slot).await
+                self.retire_idle_with_fence(&key, &slot, caller_fence).await
             } else {
-                self.retire(&key, &slot).await
+                self.retire_with_fence(&key, &slot, caller_fence).await
             };
             if let Err(e) = res {
                 result = Err(e);
@@ -744,7 +854,7 @@ impl WarmWorkerRegistry {
     }
     pub async fn evict_account(&self, account_id: AccountId) -> WireResult<()> {
         let _handoff = self.lock_account_handoff(account_id).await;
-        self.sweep_matching(|key| key.account_id == account_id, None, true)
+        self.sweep_matching(|key| key.account_id == account_id, None, true, None)
             .await
     }
     pub async fn evict_account_except(
@@ -757,8 +867,65 @@ impl WarmWorkerRegistry {
             |key| key.account_id == account_id && &key.owner != owner,
             None,
             true,
+            None,
         )
         .await
+    }
+    pub(crate) async fn evict_account_for_lease(
+        &self,
+        account_id: AccountId,
+        except_owner: Option<&WarmOwner>,
+        fence: &LeaseFence,
+    ) -> WireResult<()> {
+        let _handoff = self.lock_account_handoff(account_id).await;
+        self.sweep_matching(
+            |key| {
+                key.account_id == account_id && except_owner.is_none_or(|owner| &key.owner != owner)
+            },
+            None,
+            true,
+            Some(fence),
+        )
+        .await
+    }
+    /// Clean up and remove any worker slot whose recorded lease fence was
+    /// confirmed reclaimed by the node reaper, after confirming process exit
+    /// and reaping its child handle.
+    pub async fn remove_reclaimed(&self, account_id: AccountId, fence: &LeaseFence) {
+        let _handoff = self.lock_account_handoff(account_id).await;
+        let slots: Vec<_> = self
+            .entries
+            .iter()
+            .filter(|e| e.key().account_id == account_id)
+            .map(|e| (e.key().clone(), e.value().clone()))
+            .collect();
+        for (key, slot) in slots {
+            let mut guard = slot.worker.lock().await;
+            if !guard.as_ref().is_some_and(|w| same_fence(&w.fence, fence)) {
+                continue;
+            }
+            slot.retired.cancel();
+            if let Some(worker) = guard.as_mut() {
+                let stopped = worker.sandbox.stop(&mut worker.child).await;
+                worker.heartbeat.take();
+                if let Some(creds) = worker.isolated_creds.take() {
+                    creds.cleanup().await;
+                }
+                if let Err(err) = stopped {
+                    worker.cleanup_pending = true;
+                    tracing::warn!(
+                        account_id = %account_id,
+                        lease_id = %fence.lease_id,
+                        generation = fence.generation,
+                        error = %err,
+                        "reclaimed warm worker stop confirmation failed; keeping slot until confirmed"
+                    );
+                    continue;
+                }
+            }
+            guard.take();
+            self.entries.remove_if(&key, |_, s| Arc::ptr_eq(s, &slot));
+        }
     }
     pub async fn evict_job(&self, id: JobId) -> WireResult<()> {
         let slots: Vec<_> = self
@@ -801,10 +968,10 @@ impl WarmWorkerRegistry {
         result
     }
     pub async fn reap_idle_expired(&self, now: Instant) -> WireResult<()> {
-        self.sweep_matching(|_| true, Some(now), true).await
+        self.sweep_matching(|_| true, Some(now), true, None).await
     }
     pub async fn shutdown_all(&self) -> WireResult<()> {
-        self.sweep_matching(|_| true, None, false).await
+        self.sweep_matching(|_| true, None, false, None).await
     }
 }
 
@@ -889,6 +1056,7 @@ exec bash "$dir/bundle/cli" "$@"
                 host_bundle_dir: dir.join("bundle"),
                 entrypoint_rel: "cli".into(),
             },
+            packs: Vec::new(),
             ephemeral_home: dir.join("home"),
             out_dir: dir.join("out"),
             uid: 1000,

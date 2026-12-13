@@ -42,11 +42,25 @@ impl AttemptDirs {
 }
 impl Drop for AttemptDirs {
     fn drop(&mut self) {
-        if fs::remove_dir_all(&self.root).is_err() {
+        let _ = remove_dir_thawed(&self.root);
+    }
+}
+
+/// Remove a sandbox-writable directory tree, restoring traversal permissions
+/// on nested directories (without following symlinks) if `remove_dir_all` fails.
+pub fn remove_dir_thawed(path: &Path) -> io::Result<()> {
+    match fs::remove_dir_all(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(_) => {
             // The sandbox can chmod its own output directories. Restore
             // traversal on directories only, without following symlinks.
-            thaw(&self.root);
-            let _ = fs::remove_dir_all(&self.root);
+            thaw(path);
+            match fs::remove_dir_all(path) {
+                Ok(()) => Ok(()),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(err) => Err(err),
+            }
         }
     }
 }

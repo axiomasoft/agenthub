@@ -2,7 +2,7 @@
 use agenthub_core::{
     config::HttpPricing,
     models::{CatalogTarget, ProviderKind, ReasoningEffort, SchemaMode},
-    ssrf::is_private_ip,
+    ssrf::{is_private_ip, public_ip},
 };
 use agenthub_db::api_accounts::{ApiConnection, parse_origin};
 use embacle::types::{
@@ -89,9 +89,27 @@ impl fmt::Display for BlockedCleartextOrigin {
 
 impl std::error::Error for BlockedCleartextOrigin {}
 
+#[derive(Debug)]
+struct BlockedHttpsOrigin;
+
+impl fmt::Display for BlockedHttpsOrigin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("HTTPS API origin resolved to a blocked IP")
+    }
+}
+
+impl std::error::Error for BlockedHttpsOrigin {}
+
 fn validate_private_addrs(addrs: &[SocketAddr]) -> Result<(), BlockedCleartextOrigin> {
     if addrs.is_empty() || !addrs.iter().all(|addr| is_private_ip(addr.ip())) {
         return Err(BlockedCleartextOrigin);
+    }
+    Ok(())
+}
+
+fn validate_public_addrs(addrs: &[SocketAddr]) -> Result<(), BlockedHttpsOrigin> {
+    if addrs.is_empty() || !addrs.iter().all(|addr| public_ip(addr.ip())) {
+        return Err(BlockedHttpsOrigin);
     }
     Ok(())
 }
@@ -107,6 +125,23 @@ impl Resolve for PrivateOnlyDnsResolver {
                 .map_err(|err| Box::new(err) as Box<dyn std::error::Error + Send + Sync>)?
                 .collect();
             validate_private_addrs(&addrs)
+                .map_err(|err| Box::new(err) as Box<dyn std::error::Error + Send + Sync>)?;
+            Ok(Box::new(addrs.into_iter()) as Addrs)
+        })
+    }
+}
+
+struct PublicOnlyDnsResolver;
+
+impl Resolve for PublicOnlyDnsResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let host = name.as_str().to_owned();
+        Box::pin(async move {
+            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
+                .await
+                .map_err(|err| Box::new(err) as Box<dyn std::error::Error + Send + Sync>)?
+                .collect();
+            validate_public_addrs(&addrs)
                 .map_err(|err| Box::new(err) as Box<dyn std::error::Error + Send + Sync>)?;
             Ok(Box::new(addrs.into_iter()) as Addrs)
         })
@@ -141,13 +176,26 @@ fn build_http_private_client<R: Resolve + 'static>(
         .map_err(|_| RunnerError::config("API HTTP transport could not initialize"))
 }
 
-pub(crate) fn client() -> Result<ApiClients, RunnerError> {
-    let https = Client::builder()
+fn build_https_client<R: Resolve + 'static>(resolver: Arc<R>) -> Result<Client, RunnerError> {
+    Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
         .no_proxy()
+        .dns_resolver(resolver)
         .build()
-        .map_err(|_| RunnerError::config("API transport could not initialize"))?;
+        .map_err(|_| RunnerError::config("API transport could not initialize"))
+}
+
+pub(crate) fn build_client_for_scheme(scheme: &str) -> Result<Client, RunnerError> {
+    if scheme == "http" {
+        build_http_private_client(Arc::new(PrivateOnlyDnsResolver))
+    } else {
+        build_https_client(Arc::new(PublicOnlyDnsResolver))
+    }
+}
+
+pub(crate) fn client() -> Result<ApiClients, RunnerError> {
+    let https = build_https_client(Arc::new(PublicOnlyDnsResolver))?;
     let http_private = build_http_private_client(Arc::new(PrivateOnlyDnsResolver))?;
     Ok(ApiClients {
         https,
@@ -306,16 +354,18 @@ pub(crate) fn prepare(
         .map_err(|_| RunnerError::auth_failure("API credential unavailable"))?;
     let mut origin =
         parse_origin(&conn.origin).map_err(|_| RunnerError::config("Invalid API origin"))?;
-    if origin.scheme() == "http"
-        && let Some(ip) = origin.host_str().and_then(|host| {
-            host.trim_start_matches('[')
-                .trim_end_matches(']')
-                .parse::<IpAddr>()
-                .ok()
-        })
-        && !is_private_ip(ip)
-    {
-        return Err(RunnerError::config("Invalid cleartext HTTP API origin"));
+    if let Some(ip) = origin.host_str().and_then(|host| {
+        host.trim_start_matches('[')
+            .trim_end_matches(']')
+            .parse::<IpAddr>()
+            .ok()
+    }) {
+        if origin.scheme() == "http" && !is_private_ip(ip) {
+            return Err(RunnerError::config("Invalid cleartext HTTP API origin"));
+        }
+        if origin.scheme() == "https" && !public_ip(ip) {
+            return Err(RunnerError::config("Invalid HTTPS API origin"));
+        }
     }
     let trimmed_path = origin.path().trim_end_matches('/');
     let has_version =
@@ -569,10 +619,10 @@ fn openai_compatible_request(
     body
 }
 
-fn is_blocked_error(err: &reqwest::Error) -> bool {
+pub(crate) fn is_blocked_error(err: &reqwest::Error) -> bool {
     let mut current: Option<&(dyn std::error::Error + 'static)> = Some(err);
     while let Some(source) = current {
-        if source.is::<BlockedCleartextOrigin>() {
+        if source.is::<BlockedCleartextOrigin>() || source.is::<BlockedHttpsOrigin>() {
             return true;
         }
         current = source.source();
@@ -876,7 +926,7 @@ pub(crate) async fn send(
         Err(err) => {
             if is_blocked_error(&err) {
                 return CallOutcome::Rejected(RunnerError::config(
-                    "Cleartext HTTP API origin resolved to a non-private IP",
+                    "API origin resolved to a disallowed IP",
                 ));
             }
             return CallOutcome::Unknown;
@@ -2315,6 +2365,50 @@ mod tests {
             "93.184.216.34:8000".parse::<SocketAddr>()?,
         ];
         assert!(validate_private_addrs(&mixed).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn https_api_dns_policy_allows_only_public_ips()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        for allowed in [
+            "93.184.216.34:443",
+            "8.8.8.8:443",
+            "[2606:4700:4700::1111]:443",
+        ] {
+            let addr: SocketAddr = allowed.parse()?;
+            assert!(
+                validate_public_addrs(&[addr]).is_ok(),
+                "expected allowed: {allowed}"
+            );
+        }
+        for rejected in [
+            "127.0.0.1:443",
+            "[::1]:443",
+            "[::ffff:127.0.0.1]:443",
+            "10.0.0.5:443",
+            "172.18.0.5:443",
+            "192.168.1.5:443",
+            "100.64.0.5:443",
+            "169.254.169.254:443",
+            "100.100.100.200:443",
+            "[fd00:ec2::254]:443",
+            "[fe80::1]:443",
+            "[fc00::1]:443",
+            "0.0.0.0:443",
+        ] {
+            let addr: SocketAddr = rejected.parse()?;
+            assert!(
+                validate_public_addrs(&[addr]).is_err(),
+                "expected rejected: {rejected}"
+            );
+        }
+        let mixed = vec![
+            "93.184.216.34:443".parse::<SocketAddr>()?,
+            "169.254.169.254:443".parse::<SocketAddr>()?,
+        ];
+        assert!(validate_public_addrs(&mixed).is_err());
+        assert!(validate_public_addrs(&[]).is_err());
         Ok(())
     }
 

@@ -847,6 +847,15 @@ async fn process(
         if cancel.is_cancelled() {
             let _ = jobs::request_cancel(&app.db, job.tenant_id.into(), id).await;
         }
+        let retry_after_secs = error
+            .downcast_ref::<DomainError>()
+            .and_then(|err| match err {
+                DomainError::QuotaExhausted {
+                    retry_after_secs, ..
+                } => *retry_after_secs,
+                DomainError::PoolBusy { retry_after_secs } => Some(*retry_after_secs),
+                _ => None,
+            });
         let code = error.downcast_ref::<DomainError>().map_or_else(
             || {
                 if error.is::<agenthub_ingest::IngestError>() {
@@ -857,7 +866,7 @@ async fn process(
             },
             DomainError::error_code,
         );
-        lease::finalize_job_terminal_no_attempt(
+        let finalized = lease::finalize_job_terminal_no_attempt(
             &app.db,
             TerminalNoAttempt::IngestFailure {
                 job_id: id,
@@ -867,11 +876,85 @@ async fn process(
             },
         )
         .await?;
-        app.notify_job_event(JobEvent::Finished(id.0));
-        if app.cfg.retention.cleanup_after_job_completion
-            && let Err(cleanup_err) = lifecycle::cleanup_finished_job_artifacts(app, id.0).await
-        {
-            tracing::warn!(job_id=%id, error=%cleanup_err, "post-job artifact cleanup deferred");
+        let mut is_terminal = matches!(
+            finalized,
+            lease::FinalizeOutcome::Published {
+                job_transitioned_to_terminal: true
+            } | lease::FinalizeOutcome::AlreadyPublished
+        );
+        if finalized == lease::FinalizeOutcome::LeaseLost {
+            let state: Option<(String, Option<String>, i64)> = sqlx::query_as(
+                "SELECT status, owner_instance, job_generation FROM execution_jobs WHERE id=$1",
+            )
+            .bind(id.0)
+            .fetch_optional(&app.db)
+            .await?;
+            match state {
+                Some((status, _, _))
+                    if matches!(
+                        status.as_str(),
+                        "COMPLETED"
+                            | "FAILED"
+                            | "VALIDATION_FAILED"
+                            | "CANCELLED"
+                            | "UNKNOWN_OUTCOME"
+                    ) =>
+                {
+                    is_terminal = true;
+                }
+                Some((status, owner, current_generation))
+                    if matches!(status.as_str(), "RUNNING" | "REPAIRING")
+                        && owner.as_deref() == Some(app.owner.as_str()) =>
+                {
+                    tracing::warn!(
+                        job_id = %id,
+                        status = %status,
+                        initial_generation = generation,
+                        current_generation,
+                        error_code = code,
+                        "finalize_job_terminal_no_attempt returned LeaseLost for active job; attempting between-routes finalization"
+                    );
+                    match lease::finish_between_routes(
+                        &app.db,
+                        id,
+                        &app.owner,
+                        current_generation,
+                        code,
+                        retry_after_secs,
+                    )
+                    .await
+                    {
+                        Ok(()) => {
+                            is_terminal = true;
+                        }
+                        Err(DbError::LeaseConflict | DbError::LeaseLost) => {
+                            tracing::warn!(
+                                job_id = %id,
+                                status = %status,
+                                current_generation,
+                                "deferred non-terminal job finalization to reaper because inflight attempt or lease still exists"
+                            );
+                        }
+                        Err(err) => return Err(err.into()),
+                    }
+                }
+                other => {
+                    tracing::warn!(
+                        job_id = %id,
+                        initial_generation = generation,
+                        state = ?other,
+                        "finalize_job_terminal_no_attempt returned LeaseLost"
+                    );
+                }
+            }
+        }
+        if is_terminal {
+            app.notify_job_event(JobEvent::Finished(id.0));
+            if app.cfg.retention.cleanup_after_job_completion
+                && let Err(cleanup_err) = lifecycle::cleanup_finished_job_artifacts(app, id.0).await
+            {
+                tracing::warn!(job_id=%id, error=%cleanup_err, "post-job artifact cleanup deferred");
+            }
         }
         return Err(error);
     }
@@ -1024,106 +1107,110 @@ async fn execute(
         staged.insert(Path::new(".skills").join(&rel), extra.content_md.clone());
     }
     let mut candidates = cli_routes(app, &job, &preset, &manifest, request.max_tokens).await?;
-    for route in &candidates.routes {
-        staged.extend(route.preset.files_to_stage.clone());
-    }
-    if manifest.dialogue.is_some() {
-        let instructions = staged.entry("task_instructions.md".into()).or_default();
-        append_dialogue_context(instructions, schema.is_some(), &manifest.uploaded_files);
-    }
-    if let Some(history) = manifest.dialogue.as_ref().and_then(|d| d.history.as_ref()) {
-        staged.insert(
-            "history/previous.json".into(),
-            serde_json::to_string(history)?,
-        );
-    }
-    stage(app, &manifest, &upload, &staging).await?;
-    let snapshot = publish(app, &manifest, &upload, &staging, staged, cancel).await;
-    let _ = storage::remove_dir(&staging).await;
-    let snapshot = snapshot?;
-    let updated = sqlx::query(
-        "UPDATE execution_jobs SET snapshot_dir=$2,snapshot_sha256=$3
-        WHERE id=$1 AND status='INGESTING' AND owner_instance=$4 AND job_generation=$5",
-    )
-    .bind(id)
-    .bind(storage::path_str(&snapshot.dir)?)
-    .bind(&snapshot.snapshot_sha256)
-    .bind(&app.owner)
-    .bind(generation)
-    .execute(&app.db)
-    .await?;
-    if updated.rows_affected() != 1 {
-        return Err(DomainError::LeaseLost.into());
-    }
-    if cancel.is_cancelled() {
-        return Err(DomainError::Cancelled.into());
-    }
-    if Utc::now() >= job.deadline_at {
-        return Err(DomainError::Timeout {
-            stage: TimeoutStage::JobDeadline,
+    let result: ServerResult<()> = async {
+        for route in &candidates.routes {
+            staged.extend(route.preset.files_to_stage.clone());
         }
-        .into());
+        if manifest.dialogue.is_some() {
+            let instructions = staged.entry("task_instructions.md".into()).or_default();
+            append_dialogue_context(instructions, schema.is_some(), &manifest.uploaded_files);
+        }
+        if let Some(history) = manifest.dialogue.as_ref().and_then(|d| d.history.as_ref()) {
+            staged.insert(
+                "history/previous.json".into(),
+                serde_json::to_string(history)?,
+            );
+        }
+        stage(app, &manifest, &upload, &staging).await?;
+        let snapshot = publish(app, &manifest, &upload, &staging, staged, cancel).await;
+        let _ = storage::remove_dir(&staging).await;
+        let snapshot = snapshot?;
+        let updated = sqlx::query(
+            "UPDATE execution_jobs SET snapshot_dir=$2,snapshot_sha256=$3
+            WHERE id=$1 AND status='INGESTING' AND owner_instance=$4 AND job_generation=$5",
+        )
+        .bind(id)
+        .bind(storage::path_str(&snapshot.dir)?)
+        .bind(&snapshot.snapshot_sha256)
+        .bind(&app.owner)
+        .bind(generation)
+        .execute(&app.db)
+        .await?;
+        if updated.rows_affected() != 1 {
+            return Err(DomainError::LeaseLost.into());
+        }
+        if cancel.is_cancelled() {
+            return Err(DomainError::Cancelled.into());
+        }
+        if Utc::now() >= job.deadline_at {
+            return Err(DomainError::Timeout {
+                stage: TimeoutStage::JobDeadline,
+            }
+            .into());
+        }
+        job.snapshot_dir = snapshot.dir.clone();
+        job.snapshot_sha256 = snapshot.snapshot_sha256.clone();
+        let validator = build_composite_validator(app, &job, &snapshot, schema)?;
+        let native_stream = request.stream && schema.is_none() && validator.is_none();
+        let validator = validator.map(|v| Arc::new(v) as Arc<dyn ResponseValidator>);
+        let job = Arc::new(job);
+        let attempt: i32 = sqlx::query_scalar(
+            "SELECT COALESCE(MAX(attempt_number),0)+1 FROM execution_attempts WHERE job_id=$1",
+        )
+        .bind(id)
+        .fetch_one(&app.db)
+        .await?;
+        let db = Arc::new(JobDatabase::new(
+            app.db.clone(),
+            job.clone(),
+            app.cfg.server.node_id.clone(),
+            app.owner.clone(),
+            generation,
+            attempt,
+            s.results_dir.clone(),
+        ));
+        let repair = Arc::new(
+            ValidationRepairExecutor::new(job, validator, app.cfg.http_pricing.clone())
+                .with_database(db)?
+                .with_cancellation(cancel.clone()),
+        );
+        let cli = PoolTierProvider::new(
+            repair.clone(),
+            std::mem::take(&mut candidates.routes),
+            app.cfg.scheduler.clone(),
+            app.cfg.leases.ttl_secs.try_into()?,
+            cancel.clone(),
+        )?
+        .with_lease_notifier(app.lease_released.clone())
+        .with_warm_registry(app.warm_workers.clone());
+        let orchestrator = Orchestrator::with_api_catalog(
+            repair,
+            Some(cli),
+            &app.http_routes,
+            Arc::new(HttpFallbackContextBuilder {
+                compiled_system_prompt: preset.system_prompt,
+                base_contains_task,
+            }),
+            manifest
+                .dialogue
+                .as_ref()
+                .map(|d| d.requested_target.selector.clone()),
+            !manifest.uploaded_files.is_empty(),
+            preset.max_reasoning_effort,
+        )
+        .await?;
+        let result = if native_stream {
+            stream_chat(app, id, orchestrator, &request).await
+        } else {
+            let mut request = request;
+            request.stream = false;
+            orchestrator.execute(&request).await.map(|_| ())
+        };
+        result.map_err(Into::into)
     }
-    job.snapshot_dir = snapshot.dir.clone();
-    job.snapshot_sha256 = snapshot.snapshot_sha256.clone();
-    let validator = build_composite_validator(app, &job, &snapshot, schema)?;
-    let native_stream = request.stream && schema.is_none() && validator.is_none();
-    let validator = validator.map(|v| Arc::new(v) as Arc<dyn ResponseValidator>);
-    let job = Arc::new(job);
-    let attempt: i32 = sqlx::query_scalar(
-        "SELECT COALESCE(MAX(attempt_number),0)+1 FROM execution_attempts WHERE job_id=$1",
-    )
-    .bind(id)
-    .fetch_one(&app.db)
-    .await?;
-    let db = Arc::new(JobDatabase::new(
-        app.db.clone(),
-        job.clone(),
-        app.cfg.server.node_id.clone(),
-        app.owner.clone(),
-        generation,
-        attempt,
-        s.results_dir.clone(),
-    ));
-    let repair = Arc::new(
-        ValidationRepairExecutor::new(job, validator, app.cfg.http_pricing.clone())
-            .with_database(db)?
-            .with_cancellation(cancel.clone()),
-    );
-    let cli = PoolTierProvider::new(
-        repair.clone(),
-        std::mem::take(&mut candidates.routes),
-        app.cfg.scheduler.clone(),
-        app.cfg.leases.ttl_secs.try_into()?,
-        cancel.clone(),
-    )?
-    .with_lease_notifier(app.lease_released.clone())
-    .with_warm_registry(app.warm_workers.clone());
-    let orchestrator = Orchestrator::with_api_catalog(
-        repair,
-        Some(cli),
-        &app.http_routes,
-        Arc::new(HttpFallbackContextBuilder {
-            compiled_system_prompt: preset.system_prompt,
-            base_contains_task,
-        }),
-        manifest
-            .dialogue
-            .as_ref()
-            .map(|d| d.requested_target.selector.clone()),
-        !manifest.uploaded_files.is_empty(),
-        preset.max_reasoning_effort,
-    )
-    .await?;
-    let result = if native_stream {
-        stream_chat(app, id, orchestrator, &request).await
-    } else {
-        let mut request = request;
-        request.stream = false;
-        orchestrator.execute(&request).await.map(|_| ())
-    };
+    .await;
     candidates.cleanup().await;
-    result.map_err(Into::into)
+    result
 }
 
 async fn stage(
@@ -1298,6 +1385,14 @@ pub struct SandboxResources {
 
 impl SandboxResources {
     pub fn new(app: &App, bundle: agenthub_sandbox::CliBundleMount) -> io::Result<Self> {
+        Self::with_packs(app, bundle, Vec::new())
+    }
+
+    pub fn with_packs(
+        app: &App,
+        bundle: agenthub_sandbox::CliBundleMount,
+        packs: Vec<PackMount>,
+    ) -> io::Result<Self> {
         let cgroups = app
             .cgroups
             .clone()
@@ -1326,6 +1421,7 @@ impl SandboxResources {
         let sandbox = CliSandbox {
             bwrap_bin: config.bwrap_bin.clone(),
             bundle,
+            packs,
             ephemeral_home: dirs.ephemeral_home.clone(),
             out_dir: dirs.out_dir.clone(),
             uid: nix::unistd::getuid().as_raw(),
@@ -1409,6 +1505,25 @@ async fn cli_routes(
         }
     }
 
+    let mut pack_versions = BTreeMap::new();
+    let mut pack_mounts = Vec::new();
+    for pack_id in &job.effective_packs {
+        if let Some(pack_cfg) = app.cfg.capability_packs.get(pack_id) {
+            let version = crate::packs::pack_version(pack_cfg);
+            pack_versions.insert(pack_id.clone(), version.clone());
+            if pack_cfg.enabled
+                && (pack_cfg.sandbox_policies.is_empty()
+                    || pack_cfg.sandbox_policies.contains(&job.sandbox_policy))
+            {
+                pack_mounts.push(PackMount {
+                    pack_id: pack_id.clone(),
+                    host_dir: pack_cfg.mount_dir.clone(),
+                    version,
+                });
+            }
+        }
+    }
+
     for id in ids {
         let account = agenthub_db::accounts::get(&app.db, AccountId(id)).await?;
         let preflight_ok = app.preflight.routes.iter().any(|route| {
@@ -1485,15 +1600,9 @@ async fn cli_routes(
         if token_cap.is_some() && !target.capabilities.enforces_output_token_cap {
             continue;
         }
-        let mut pack_versions = BTreeMap::new();
-        for pack_id in &job.effective_packs {
-            if let Some(pack_cfg) = app.cfg.capability_packs.get(pack_id) {
-                pack_versions.insert(pack_id.clone(), crate::packs::pack_version(pack_cfg));
-            }
-        }
         let pack_ctx = CompilePackContext {
             effective_packs: job.effective_packs.clone(),
-            pack_versions,
+            pack_versions: pack_versions.clone(),
             extra_skills: job.extra_skills.clone(),
             validators: Some(job.validators.clone()),
             validator_config: job.validator_config.clone(),
@@ -1531,7 +1640,7 @@ async fn cli_routes(
         let model_group = target.quota_group;
         let warm = supports_warm_dispatch(account.provider, &compiled);
         let candidate = candidate(app, &account, &model_group).await?;
-        let sandbox = SandboxResources::new(app, bundle)?;
+        let sandbox = SandboxResources::with_packs(app, bundle, pack_mounts.clone())?;
         resources.routes.push(Arc::new(CliRoute {
             name: lifecycle::provider_name(account.provider),
             quota_scope_id: account.quota_scope_id.clone(),

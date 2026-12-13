@@ -5,6 +5,7 @@ use crate::{
     http_context::{HttpFallbackContextBuilder, allowed},
     repair::{PhysicalCallRecord, ValidationRepairExecutor, cost},
 };
+use agenthub_auth::secrets::RedactedString;
 use agenthub_core::{
     config::{HttpFallbackConfig, HttpPricing},
     errors::DomainError,
@@ -30,7 +31,7 @@ struct StrictOpenAiCompatibleProvider {
     inner: OpenAiCompatibleProvider,
     client: reqwest::Client,
     base_url: String,
-    api_key: Option<String>,
+    api_key: Option<RedactedString>,
     default_model: String,
     timeout: std::time::Duration,
 }
@@ -93,13 +94,26 @@ impl StrictOpenAiCompatibleProvider {
             .timeout(self.timeout)
             .json(&body);
         if let Some(key) = &self.api_key {
-            req = req.bearer_auth(key);
+            let mut auth =
+                reqwest::header::HeaderValue::from_str(&format!("Bearer {}", key.expose()))
+                    .map_err(|_| {
+                        RunnerError::auth_failure("Invalid HTTP fallback API credential")
+                    })?;
+            auth.set_sensitive(true);
+            req = req.header(reqwest::header::AUTHORIZATION, auth);
         }
         let response = req.send().await.map_err(|e| {
-            if e.is_timeout() {
-                RunnerError::timeout(format!("{}: {e}", self.name()))
+            if crate::api_http::is_blocked_error(&e) {
+                RunnerError::config(format!(
+                    "{}: destination blocked by SSRF policy",
+                    self.name()
+                ))
+            } else if e.is_timeout() {
+                let sanitized = e.without_url();
+                RunnerError::timeout(format!("{}: {sanitized}", self.name()))
             } else {
-                RunnerError::external_service(self.name(), e.to_string())
+                let sanitized = e.without_url();
+                RunnerError::external_service(self.name(), sanitized.to_string())
             }
         })?;
         let status = response.status();
@@ -217,18 +231,18 @@ impl HttpRoute {
                         cfg.default_model
                     )));
                 }
+                let parsed_origin = agenthub_db::api_accounts::parse_origin(&cfg.base_url)
+                    .map_err(|_| RunnerError::config("Invalid HTTP fallback base_url"))?;
                 let mut config = OpenAiCompatibleConfig::vllm(&cfg.default_model);
                 config.base_url = cfg.base_url.clone();
                 config.provider_name = cfg.route_name.clone();
                 config.display_name = cfg.display_name.clone();
                 config.timeout = std::time::Duration::from_secs(cfg.timeout_secs);
-                config.api_key = Some(secret(&cfg.secret_ref)?);
+                let api_key = RedactedString::new(secret(&cfg.secret_ref)?);
+                config.api_key = Some(api_key.expose().to_owned());
                 config.capabilities |=
                     LlmCapabilities::RESPONSE_FORMAT | LlmCapabilities::MAX_TOKENS;
-                let client = reqwest::Client::builder()
-                    .redirect(reqwest::redirect::Policy::none())
-                    .no_proxy()
-                    .build()
+                let client = crate::api_http::build_client_for_scheme(parsed_origin.scheme())
                     .map_err(|_| {
                         RunnerError::config("HTTP fallback transport could not initialize")
                     })?;
@@ -237,7 +251,7 @@ impl HttpRoute {
                     inner,
                     client,
                     base_url: config.base_url,
-                    api_key: config.api_key,
+                    api_key: Some(api_key),
                     default_model: config.default_model,
                     timeout: config.timeout,
                 });
@@ -821,7 +835,7 @@ mod tests {
             ),
             client: reqwest::Client::new(),
             base_url: base_url.clone(),
-            api_key: Some("test-key".into()),
+            api_key: Some(RedactedString::new("test-key".into())),
             default_model: "gpt-6-latest".into(),
             timeout: std::time::Duration::from_secs(5),
         };
