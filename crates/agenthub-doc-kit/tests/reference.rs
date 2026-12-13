@@ -66,6 +66,7 @@ with zipfile.ZipFile(path, 'w', compression=zipfile.ZIP_DEFLATED) as z:
         z.writestr(f'xl/worksheets/sheet{i}.xml', f'<worksheet xmlns="{ns}"><sheetData>{rows}</sheetData></worksheet>')
     z.writestr('xl/workbook.xml', f'<workbook xmlns="{ns}" xmlns:r="{rel}"><sheets>{names}</sheets></workbook>')
     z.writestr('xl/_rels/workbook.xml.rels', f'<Relationships xmlns="{pkg}">{links}</Relationships>')
+    z.writestr('_rels/.rels', f'<Relationships xmlns="{pkg}"><Relationship Id="rId1" Type="{rel}/officeDocument" Target="xl/workbook.xml"/></Relationships>')
     z.writestr('[Content_Types].xml', '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/></Types>')
 "#)
         .arg(path).arg(mode).arg(count.to_string()).status()?;

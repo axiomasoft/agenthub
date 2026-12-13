@@ -192,9 +192,17 @@ pub async fn acquire_job_and_account_lease(
     p: &AcquireLeaseParams<'_>,
 ) -> Result<AcquiredLease, DbError> {
     let mut tx = begin(pool).await?;
+    let result = acquire_job_and_account_lease_in(&mut tx, p).await;
+    crate::settle(tx, result).await
+}
+
+async fn acquire_job_and_account_lease_in(
+    tx: &mut Tx<'_>,
+    p: &AcquireLeaseParams<'_>,
+) -> Result<AcquiredLease, DbError> {
     let profile = p.profile;
     let id = p.job.job_id;
-    let job = jobs::lock(&mut tx, id, true).await?;
+    let job = jobs::lock(tx, id, true).await?;
     if job
         .requested_account_id
         .is_some_and(|pin| pin != profile.account_id.0)
@@ -203,7 +211,7 @@ pub async fn acquire_job_and_account_lease(
     }
     let after_auth: bool = if job.status == "RUNNING" {
         sqlx::query_scalar("SELECT COALESCE((SELECT status='AUTH_EXPIRED' FROM execution_attempts WHERE job_id=$1 ORDER BY attempt_number DESC LIMIT 1),false)")
-            .bind(id.0).fetch_one(&mut *tx).await?
+            .bind(id.0).fetch_one(&mut **tx).await?
     } else {
         false
     };
@@ -223,27 +231,27 @@ pub async fn acquire_job_and_account_lease(
         return Err(DbError::LeaseLost);
     }
     if let Some(ctx) = p.failover {
-        let origin = accounts::lock(&mut tx, ctx.origin_account_id).await?;
+        let origin = accounts::lock(tx, ctx.origin_account_id).await?;
         if !origin.allow_auto_failover_on_429 {
             return Err(DbError::Ineligible(
                 PolicyDenyReason::FailoverOn429Disallowed,
             ));
         }
     }
-    jobs::ensure_no_inflight(&mut tx, id).await?;
-    let account = accounts::lock(&mut tx, profile.account_id).await?;
-    ensure_slot_free(&mut tx, account.account_id, account.max_concurrency, false).await?;
+    jobs::ensure_no_inflight(tx, id).await?;
+    let account = accounts::lock(tx, profile.account_id).await?;
+    ensure_slot_free(tx, account.account_id, account.max_concurrency, false).await?;
     if account.provider == ProviderKind::OpenAiCompatible {
         return Err(DbError::Invalid("CLI account required"));
     }
     let now: DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut **tx)
         .await?;
     if account.cooldown_until.is_some_and(|until| until > now) {
         return Err(DbError::QuotaUnavailable);
     }
     let windows = quotas::lock_windows(
-        &mut tx,
+        tx,
         account.account_id.0,
         p.model_group,
         &account.quota_scope_id,
@@ -288,14 +296,14 @@ pub async fn acquire_job_and_account_lease(
     .bind(p.expected_job_generation)
     .bind(&p.attempt.resolved_model)
     .bind(sqlx::types::Json(p.attempt.resolved_effort))
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&mut **tx)
     .await?;
     let Some(job_generation) = job_generation else {
         let expired: bool = sqlx::query_scalar(
             "SELECT clock_timestamp() >= deadline_at FROM execution_jobs WHERE id=$1",
         )
         .bind(id.0)
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut **tx)
         .await?;
         return Err(if expired {
             DbError::DeadlineExceeded
@@ -303,7 +311,7 @@ pub async fn acquire_job_and_account_lease(
             DbError::LeaseLost
         });
     };
-    let lease = insert_lease(&mut tx, profile, "work", Some(id), None).await?;
+    let lease = insert_lease(tx, profile, "work", Some(id), None).await?;
     let sql = "INSERT INTO execution_attempts(id,job_id,lease_id,attempt_number,call_index,is_repair,route_tier,
         route_name,account_id,lease_generation,resolved_model,resolved_effort) VALUES($1,$2,$3,$4,0,false,'cli',$5,$6,$7,$8,$9::jsonb#>>'{}')";
     sqlx::query(sql)
@@ -316,9 +324,8 @@ pub async fn acquire_job_and_account_lease(
         .bind(lease.fence.generation)
         .bind(&p.attempt.resolved_model)
         .bind(sqlx::types::Json(p.attempt.resolved_effort))
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
-    tx.commit().await?;
     Ok(AcquiredLease {
         lease_id: lease.fence.lease_id,
         owner_instance: lease.fence.owner_instance,
@@ -346,8 +353,17 @@ pub async fn acquire_account_lease(
     purpose: Maintenance,
 ) -> Result<ProfileLease, DbError> {
     let mut tx = begin(pool).await?;
-    let account = accounts::lock(&mut tx, p.account_id).await?;
-    ensure_slot_free(&mut tx, account.account_id, account.max_concurrency, true).await?;
+    let result = acquire_account_lease_in(&mut tx, p, purpose).await;
+    crate::settle(tx, result).await
+}
+
+async fn acquire_account_lease_in(
+    tx: &mut Tx<'_>,
+    p: &ProfileOwner,
+    purpose: Maintenance,
+) -> Result<ProfileLease, DbError> {
+    let account = accounts::lock(tx, p.account_id).await?;
+    ensure_slot_free(tx, account.account_id, account.max_concurrency, true).await?;
     if account.node_id != p.node_id
         || account.status == AccountStatus::Disabled
         || account.provider == ProviderKind::OpenAiCompatible
@@ -362,7 +378,7 @@ pub async fn acquire_account_lease(
                     AND (last_probed_at IS NULL OR last_probed_at<=clock_timestamp()-interval '45 minutes'))
                 AND NOT EXISTS(SELECT FROM account_leases WHERE account_id=$1 AND lease_purpose='probe'
                     AND acquired_at>clock_timestamp()-interval '45 minutes')")
-                .bind(account.account_id.0).fetch_one(&mut *tx).await?;
+                .bind(account.account_id.0).fetch_one(&mut **tx).await?;
             if !account.allow_background_probe || !due {
                 return Err(DbError::ProbeNotDue);
             }
@@ -380,7 +396,7 @@ pub async fn acquire_account_lease(
         .bind(id.0)
         .bind(p.account_id.0)
         .bind(&p.node_id)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut **tx)
         .await?;
         if session.is_none() {
             return Err(DbError::LeaseLost);
@@ -389,14 +405,13 @@ pub async fn acquire_account_lease(
             "SELECT clock_timestamp()<expires_at FROM auth_sessions WHERE id=$1",
         )
         .bind(id.0)
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut **tx)
         .await?;
         if !live {
             return Err(DbError::LeaseLost);
         }
     }
-    let lease = insert_lease(&mut tx, p, purpose, None, session).await?;
-    tx.commit().await?;
+    let lease = insert_lease(tx, p, purpose, None, session).await?;
     Ok(lease)
 }
 

@@ -79,6 +79,73 @@ fn test_networks(db_access: bool) -> TestResult<Value> {
     Ok(networks)
 }
 
+/// app_net is a small subnet in which deploy/docker-compose.yml gives the server and
+/// nginx static addresses. A dynamically addressed test service starts first and takes
+/// the first free host, which is the server's static address by default, and Docker then
+/// fails the server with "Address already in use". Pick a host that neither of them uses,
+/// honouring the AGENTHUB_APP_* overrides documented in README.md.
+fn free_app_net_address() -> TestResult<std::net::Ipv4Addr> {
+    use std::net::Ipv4Addr;
+    let var = |name: &str, default: &str| -> TestResult<String> {
+        match std::env::var(name) {
+            Ok(value) if !value.is_empty() => Ok(value),
+            Ok(_) | Err(std::env::VarError::NotPresent) => Ok(default.to_owned()),
+            Err(error) => Err(error.into()),
+        }
+    };
+    let taken = [
+        var("AGENTHUB_APP_IP", "172.29.246.2")?.parse::<Ipv4Addr>()?,
+        var("AGENTHUB_NGINX_IP", "172.29.246.3")?.parse::<Ipv4Addr>()?,
+    ];
+    first_free_host(&var("AGENTHUB_APP_SUBNET", "172.29.246.0/29")?, &taken)
+}
+
+fn first_free_host(subnet: &str, taken: &[std::net::Ipv4Addr]) -> TestResult<std::net::Ipv4Addr> {
+    use std::net::Ipv4Addr;
+    let (network, bits) = subnet
+        .split_once('/')
+        .ok_or("AGENTHUB_APP_SUBNET requires an IPv4 CIDR")?;
+    let network = u32::from(network.parse::<Ipv4Addr>()?);
+    let bits = bits.parse::<u32>()?;
+    let size = 1_u32
+        .checked_shl(
+            32_u32
+                .checked_sub(bits)
+                .ok_or("invalid AGENTHUB_APP_SUBNET prefix")?,
+        )
+        .ok_or("AGENTHUB_APP_SUBNET is too large")?;
+    // Offset 0 is the network, 1 is Docker's gateway and the last one is broadcast.
+    (2..size.saturating_sub(1))
+        .map(|offset| Ipv4Addr::from(network.wrapping_add(offset)))
+        .find(|address| !taken.contains(address))
+        .ok_or_else(|| "no free app_net address for the mock upstream".into())
+}
+
+#[test]
+fn mock_upstream_address_avoids_static_app_net_hosts() -> TestResult {
+    let ip = |s: &str| s.parse::<std::net::Ipv4Addr>();
+    let defaults = [ip("172.29.246.2")?, ip("172.29.246.3")?];
+    assert_eq!(
+        first_free_host("172.29.246.0/29", &defaults)?,
+        ip("172.29.246.4")?
+    );
+    // README.md example: server and nginx moved to .5 and .6.
+    let moved = [ip("10.239.240.5")?, ip("10.239.240.6")?];
+    assert_eq!(
+        first_free_host("10.239.240.0/29", &moved)?,
+        ip("10.239.240.2")?
+    );
+    let full = [
+        ip("10.0.0.2")?,
+        ip("10.0.0.3")?,
+        ip("10.0.0.4")?,
+        ip("10.0.0.5")?,
+        ip("10.0.0.6")?,
+    ];
+    assert!(first_free_host("10.0.0.0/29", &full).is_err());
+    Ok(())
+}
+
 #[tokio::test]
 #[ignore = "requires the Docker Compose CLI"]
 async fn s15_deployment_declares_sigterm_and_forty_five_second_grace() -> TestResult {
@@ -342,7 +409,7 @@ async fn s15_compose_stop_drains_an_active_http_job() -> TestResult {
             "mock-upstream": {
                 "image": "python:3.12-slim",
                 "command": ["python", "-c", "from http.server import BaseHTTPRequestHandler,HTTPServer\nimport time\nclass Handler(BaseHTTPRequestHandler):\n def do_POST(self):\n  self.rfile.read(int(self.headers.get('Content-Length',0)))\n  time.sleep(60)\n  self.send_error(503)\nHTTPServer(('0.0.0.0',8090),Handler).serve_forever()"],
-                "networks": ["app_net"]
+                "networks": {"app_net": {"ipv4_address": free_app_net_address()?.to_string()}}
             }
         },
         "networks": test_networks(true)?

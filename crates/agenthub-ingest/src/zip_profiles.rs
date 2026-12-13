@@ -247,8 +247,8 @@ pub fn verify_zip(
         if entry.encrypted() {
             return Err(IngestError::invalid("encrypted ZIP entry"));
         }
-        let name = entry.name();
-        if !safe_zip_name(name)
+        let name = entry.name()?.into_owned();
+        if !safe_zip_name(&name)
             || !seen.insert(name.trim_end_matches('/').to_ascii_lowercase())
             || entry
                 .unix_mode()
@@ -269,8 +269,8 @@ pub fn verify_zip(
             return Err(IngestError::invalid("ZIP local header name mismatch"));
         }
         if !entry.is_dir() {
-            file_names.insert(name.to_owned());
             file_names_lower.insert(name.to_ascii_lowercase());
+            file_names.insert(name);
         }
     }
 
@@ -341,7 +341,7 @@ pub fn verify_zip(
     let mut total = 0_u64;
     for index in 0..archive.len() {
         let mut entry = archive.by_index(index)?;
-        let name = entry.name().to_owned();
+        let name = entry.name()?.into_owned();
         let is_xlsx_embedding = detection.format == DetectedFormat::Xlsx
             && is_xl_embeddings_entry(&name, entry.is_dir());
         let in_skip_prefix = matched_profile.is_some_and(|p| {

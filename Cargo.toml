@@ -17,6 +17,8 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.99.1"
 license = "Apache-2.0"
+# Internal service workspace: crates ship inside the server image, never to crates.io.
+publish = false
 
 [workspace.lints.rust]
 unsafe_code = "warn"
@@ -32,6 +34,7 @@ todo = "warn"
 #   edition.workspace = true
 #   rust-version.workspace = true
 #   license.workspace = true
+#   publish.workspace = true
 #   [lints]
 #   workspace = true
 
@@ -51,11 +54,9 @@ embacle = { version = "=0.48.1", default-features = false, features = ["http-api
 
 # Асинхронный рантайм, веб-сервер, стриминг и работа с процессами / PTY
 tokio        = { version = "1.43", features = ["full"] }
-tokio-stream = "0.1"
 tokio-util   = { version = "0.7", features = ["rt"] }
 axum         = { version = "0.8", features = ["multipart", "ws", "macros"] }
 tower        = "0.5"
-tower-http   = { version = "0.6", features = ["cors", "trace", "limit", "request-id"] }
 portable-pty = "0.9"
 nix          = { version = "0.29", features = ["process", "signal", "fs"] }
 async-trait  = "0.1"
@@ -81,9 +82,9 @@ unicode-normalization = "0.1"
 
 # Нативный парсинг таблиц Excel (.xlsx/.xls/.xlsb), ZIP pre-scan и XML-документов
 # calamine =0.26.1 зафиксирован под верифицированный API (worksheet_merge_cells / load_merged_regions / merged_regions_by_sheet)
-calamine  = "=0.26.1"
-zip       = { version = "2.2", default-features = false, features = ["deflate"] }
-quick-xml = { version = "0.37", features = ["serialize"] }
+calamine  = "=0.40.0"
+zip       = { version = "9.1", default-features = false, features = ["deflate"] }
+quick-xml = { version = "0.42", features = ["serialize"] }
 
 # HTTP-клиент (для docling-ocr, loopback relay и webhook outbox), логи и ошибки
 reqwest            = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "multipart"] }

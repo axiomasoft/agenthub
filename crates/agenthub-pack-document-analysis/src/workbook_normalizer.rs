@@ -135,13 +135,10 @@ pub fn normalize_verified_workbook(
         DetectedFormat::Xlsx => {
             let mut raw = ooxml::preflight_xlsx(ZipArchive::new(Cursor::new(bytes))?, limits)?;
             let mut book = Xlsx::new(Cursor::new(bytes)).map_err(excel_error)?;
-            book.load_merged_regions().map_err(excel_error)?;
             for sheet in worksheet_names(&book) {
                 let merges = book
-                    .merged_regions_by_sheet(&sheet)
-                    .into_iter()
-                    .map(|(_, _, dims)| *dims)
-                    .collect();
+                    .merge_cells_by_sheet_name(&sheet)
+                    .map_err(excel_error)?;
                 let cells = raw
                     .remove(&sheet)
                     .ok_or_else(|| IngestError::invalid("worksheet absent from preflight"))?;
@@ -162,7 +159,9 @@ pub fn normalize_verified_workbook(
             binary::preflight_xls(bytes, limits)?;
             let mut book = Xls::new(Cursor::new(bytes)).map_err(excel_error)?;
             for sheet in worksheet_names(&book) {
-                let merges = book.worksheet_merge_cells(&sheet).unwrap_or_default();
+                let merges = book
+                    .merge_cells_by_sheet_name(&sheet)
+                    .map_err(excel_error)?;
                 output.add_sheet(&sheet, read_sheet(&mut book, &sheet, merges, None)?)?;
             }
         }

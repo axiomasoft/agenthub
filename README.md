@@ -310,26 +310,39 @@ docker compose exec -T agenthub-server \
 
 ## Тестирование и CI
 
-В репозитории настроен CI-пайплайн [`.github/workflows/ci.yml`](.github/workflows/ci.yml):
-1. **Lint**: `cargo fmt --all --check` и `cargo clippy --workspace --all-targets -- -D warnings`.
-2. **Unit & Contract Tests**: быстрые тесты всех крейтов, контракты CLI (`agy`, `codex`, `grok`, `claude`, `gemini`), тесты безопасности `bwrap` и OAuth.
-3. **PostgreSQL 17 & E2E Tests**: интеграционные тесты БД (`postgres_integration`), `ingest_worker` и полная E2E-матрица `agenthub-server` (`phase6`).
-4. **Docker Smoke**: сборка `deploy/Dockerfile`, запуск `docker compose up -d --build` и проверка `/healthz`, `/readyz`, `/v1/models`, `/admin/api/accounts`, `/admin/api/maintenance/cleanup` и CLI.
+CI описан в [`.github/workflows/ci.yml`](.github/workflows/ci.yml) как граф задач (DAG). Он запускается на push в `main`, на pull request и вручную через `workflow_dispatch`. Расписания нет.
 
-Локальный запуск проверок:
+1. **changes**: фильтр путей. В pull request тяжёлые задачи пропускаются, если не менялись Rust-код, Docker-файлы или OCR-сайдкар. Push и ручной запуск проверяют всё.
+2. **Быстрые проверки** (параллельно): `lint (workflows and scripts)` (actionlint, shellcheck, zizmor, проверка утечек доменов, `node --check` админки), `lint (rustfmt)`, `lint (dependencies)` (`cargo deny`, `cargo machete`, изоляция графа зависимостей), `lint (clippy)`.
+3. **Тесты** (после быстрых проверок, параллельно): `test (unit and contract)` (с `bubblewrap` и `poppler-utils`), `test (PostgreSQL 17 and E2E)` (`postgres_integration`, auth, routing, `ingest_worker`, матрица `phase6` вместе с Compose-сценарием), `test (docling-ocr sidecar)`, `build (Docker image and live API smoke)`.
+4. **CI gate**: единственная обязательная проверка. Она падает, если любая задача упала или была отменена.
+
+Все сторонние actions закреплены по полному SHA. Общая установка Rust вынесена в [`.github/actions/setup-rust`](.github/actions/setup-rust/action.yml). Новый запуск на той же ветке отменяет предыдущий.
+
+Локальный запуск тех же проверок (нужны `cargo-deny`, `cargo-machete`, `bubblewrap`, `poppler-utils`):
 
 ```bash
 cargo fmt --all --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace --locked --exclude agenthub-db
-cargo test -p agenthub-db --lib --locked
+cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+cargo clippy --locked -p agenthub-server --no-default-features --all-targets -- -D warnings
+cargo deny check && cargo machete
 
-# Полные интеграционные тесты с PostgreSQL 17:
-TEST_DATABASE_URL=postgres://agenthub:password@127.0.0.1:5432/agenthub_test \
-  cargo test -p agenthub-db --test postgres_integration --locked
-TEST_DATABASE_URL=postgres://agenthub:password@127.0.0.1:5432/agenthub_test \
-  cargo test -p agenthub-server --test phase6 --locked -- --include-ignored --test-threads=1
+cargo test --locked -p agenthub-server --no-default-features
+cargo test --locked --workspace --all-features --exclude agenthub-db
+cargo test --locked -p agenthub-db --lib
+cargo test --locked -p agenthub-server --test schema_examples
+
+# Интеграционные тесты с PostgreSQL 17:
+export TEST_DATABASE_URL=postgres://agenthub:password@127.0.0.1:5432/agenthub_test
+cargo test --locked -p agenthub-db --test postgres_integration
+cargo test --locked -p agenthub-auth --test auth_security_tests
+cargo test --locked -p agenthub-runners --test routing_scenarios
+cargo test --locked -p agenthub-server --test ingest_worker -- --include-ignored
+# Сценарии deploy:: в phase6 дополнительно требуют Docker.
+cargo test --locked -p agenthub-server --test phase6 -- --include-ignored --test-threads=1
 ```
+
+Предложения по дальнейшим улучшениям собраны в [`PROPOSALS.md`](PROPOSALS.md).
 
 ### Изолированный запуск Compose-сценариев phase6
 

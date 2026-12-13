@@ -5,3 +5,5 @@ var/
 config/agenthub.local.toml
 docker-compose.local.yml
 cli-bundles/
+__pycache__/
+*.py[cod]
