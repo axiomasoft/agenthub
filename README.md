@@ -122,6 +122,14 @@ curl -s http://127.0.0.1:8080/readyz | jq
 
 Для production-контура с Nginx + mTLS и изолированным `docling-ocr` используйте `deploy/docker-compose.yml` (см. комментарии внутри файла).
 
+### Нативный хостовый режим (`host`)
+
+Для локального запуска с хостовыми CLI (`agy` и др.) используется `config/agenthub.host.toml`:
+
+- `bind_addr = "0.0.0.0:8095"` (из Docker-контейнеров `agelto` доступен как `AGENTHUB_BASE_URL=http://172.20.0.1:8095`).
+- В секции провайдера задаётся `execution_mode = "host"` и `binary_path` до локального CLI (например, `/home/vostrikov/.local/bin/agy`).
+- Запуск: `AGENTHUB_CONFIG_FILE=config/agenthub.host.toml cargo run -p agenthub-server` (или собранный бинарник `agenthub-server`).
+
 ---
 
 ## Headless-авторизация провайдеров (без веб-интерфейса)
