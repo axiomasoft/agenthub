@@ -12,7 +12,7 @@ pub use bwrap_cmd::{
 };
 pub use cgroup::{CgroupHandle, CgroupLimits, CgroupManager, CgroupMode};
 pub use preflight::{PackPreflightStatus, PreflightReport, RoutePreflightStatus, StartupPreflight};
-pub use process_group::{ManagedChild, ProcessIdentity, SpawnOptions, StdinMode};
+pub use process_group::{HostSpawnOptions, ManagedChild, ProcessIdentity, SpawnOptions, StdinMode};
 pub use skills::{DEPRECATED_SKILL_ALIASES, SkillOrigin, SkillResolver};
 pub use workspace::{
     AttemptDirs, PublishedSnapshot, SnapshotPublisher, UploadRecord, UploadRegistry,

@@ -4,6 +4,11 @@ use agenthub_core::errors::TimeoutStage;
 use serde_json::Value;
 
 pub fn parse(req: &CliInvokeRequest, value: &Value) -> WireResult<CliInvokeOutput> {
+    let value = if value["event"] == "result" && value["result"].is_object() {
+        &value["result"]
+    } else {
+        value
+    };
     if value["finished_reason"] == "print_timeout" {
         return Err(CliInvokeError::Timeout {
             stage: TimeoutStage::IdleNoProgress,
@@ -53,4 +58,79 @@ pub fn parse(req: &CliInvokeRequest, value: &Value) -> WireResult<CliInvokeOutpu
     );
     output.tool_calls_count = reported_tool_calls(&value["usage"]);
     Ok(output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_fixtures;
+    use agenthub_core::{
+        TenantId,
+        models::{AgentPreset, ProviderKind},
+        preset_compiler::{PresetCompiler, TenantContext},
+    };
+    use serde_json::json;
+    use tokio_util::sync::CancellationToken;
+
+    #[test]
+    fn parses_nested_stream_json_result_envelope() -> Result<(), Box<dyn std::error::Error>> {
+        let account = test_fixtures::account(ProviderKind::Agy, std::path::PathBuf::from("/tmp"));
+        let preset: AgentPreset = serde_json::from_value(json!({
+            "slug": "test",
+            "version": 1,
+            "title": "Test",
+            "system_prompt": "sys",
+            "preferred_models": {"agy": "gemini-4-hydrogen"},
+            "reasoning_effort": "low",
+            "max_reasoning_effort": "high",
+            "sandbox_policy": "doc_read",
+            "allowed_tools": [],
+        }))?;
+        let mut compiled_preset = PresetCompiler::compile(
+            &account,
+            &preset,
+            &TenantContext {
+                routing_policy: test_fixtures::routing_policy(vec![ProviderKind::Agy]),
+                project_instructions: String::new(),
+            },
+            &json!({}),
+            60,
+        )?;
+        compiled_preset.json_schema = Some(json!({"type": "object"}));
+        let req = CliInvokeRequest {
+            job_ctx: std::sync::Arc::new(test_fixtures::job_context(
+                TenantId::new_v4(),
+                std::path::PathBuf::from("/tmp"),
+                test_fixtures::routing_policy(vec![ProviderKind::Agy]),
+            )),
+            account: account.clone(),
+            lease: test_fixtures::lease(account.account_id),
+            compiled_preset,
+            prompt_turn_text: "test".into(),
+            remaining_deadline: std::time::Duration::from_secs(60),
+            cancel_token: CancellationToken::new(),
+            quota_scope_id: "agy-local".into(),
+        };
+        let event = json!({
+            "event": "result",
+            "result": {
+                "conversation_id": "conv-1",
+                "status": "SUCCESS",
+                "response": "{\"ok\":true}",
+                "structured_output": {"ok": true},
+                "model": "gemini-4-hydrogen",
+                "usage": {
+                    "input_tokens": 100,
+                    "output_tokens": 20,
+                    "cache_read_tokens": 50,
+                    "thinking_tokens": 10
+                }
+            }
+        });
+        let out = parse(&req, &event)?;
+        assert_eq!(out.content, "{\"ok\":true}");
+        assert_eq!(out.usage.prompt_tokens, 100);
+        assert_eq!(out.usage.completion_tokens, 20);
+        Ok(())
+    }
 }

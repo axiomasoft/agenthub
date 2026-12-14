@@ -2,7 +2,9 @@
 .env
 var/
 *.local.toml
+*.host.toml
 config/agenthub.local.toml
+config/agenthub.host.toml
 docker-compose.local.yml
 cli-bundles/
 __pycache__/

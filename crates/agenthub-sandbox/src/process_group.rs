@@ -38,6 +38,39 @@ pub struct SpawnOptions {
     pub umask_077: bool,
 }
 
+pub struct HostSpawnOptions {
+    pub binary: PathBuf,
+    pub args: Vec<String>,
+    pub current_dir: PathBuf,
+    pub extra_env: Vec<(String, String)>,
+    pub cgroup: Option<CgroupHandle>,
+    pub stdin_mode: StdinMode,
+    pub umask_077: bool,
+}
+
+const HOST_ENV_ALLOWLIST: &[&str] = &[
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "PATH",
+    "LANG",
+    "LC_ALL",
+    "TERM",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "XDG_RUNTIME_DIR",
+    "XDG_CONFIG_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_DATA_HOME",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "no_proxy",
+];
+
 #[derive(Clone, Copy, Debug)]
 pub struct ProcessIdentity {
     pub pgid: i32,
@@ -129,6 +162,87 @@ pub struct ManagedChild {
 impl ManagedChild {
     pub fn spawn(opts: SpawnOptions) -> io::Result<Self> {
         Self::spawn_inner(opts, None)
+    }
+    #[allow(unsafe_code)]
+    pub fn spawn_host(opts: HostSpawnOptions) -> io::Result<Self> {
+        if !opts.binary.is_absolute() {
+            return Err(invalid("host CLI binary path must be absolute"));
+        }
+        let mut cmd = Command::new(&opts.binary);
+        cmd.args(&opts.args)
+            .current_dir(&opts.current_dir)
+            .env_clear()
+            .kill_on_drop(true);
+        for key in HOST_ENV_ALLOWLIST {
+            if let Ok(val) = std::env::var(key) {
+                cmd.env(key, val);
+            }
+        }
+        for (k, v) in &opts.extra_env {
+            cmd.env(k, v);
+        }
+        let tty = matches!(opts.stdin_mode, StdinMode::Terminal(_));
+        match opts.stdin_mode {
+            StdinMode::Terminal(f) => {
+                cmd.stdout(f.try_clone()?).stderr(f.try_clone()?).stdin(f);
+            }
+            other => {
+                cmd.stdin(if matches!(other, StdinMode::Piped) {
+                    Stdio::piped()
+                } else {
+                    Stdio::null()
+                })
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            }
+        }
+        let cgroup_path = opts.cgroup.map(|c| c.path);
+        let procs = cgroup_path
+            .as_ref()
+            .map(|p| OpenOptions::new().write(true).open(p.join("cgroup.procs")))
+            .transpose()?;
+        let parent = getpid();
+        let mask = opts.umask_077;
+        // SAFETY: only async-signal-safe syscalls between fork and exec.
+        unsafe {
+            cmd.pre_exec(move || {
+                setsid()?;
+                prctl::set_pdeathsig(Signal::SIGKILL)?;
+                if getppid() != parent {
+                    return Err(io::Error::from_raw_os_error(libc::ESRCH));
+                }
+                if mask {
+                    umask(Mode::from_bits_truncate(0o077));
+                }
+                if tty && libc::ioctl(0, libc::TIOCSCTTY, 0) == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                if let Some(f) = &procs
+                    && nix::unistd::write(f, b"0")? != 1
+                {
+                    return Err(io::ErrorKind::WriteZero.into());
+                }
+                if libc::syscall(
+                    libc::SYS_close_range,
+                    3u32,
+                    u32::MAX,
+                    libc::CLOSE_RANGE_CLOEXEC,
+                ) < 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let child = cmd.spawn()?;
+        let pid = child.id().ok_or(invalid("missing child pid"))?;
+        let (pgid, start_ticks, _) = proc_stat(pid as i32)?;
+        Ok(Self {
+            child,
+            pid,
+            identity: ProcessIdentity { pgid, start_ticks },
+            cgroup_path,
+        })
     }
     pub(crate) fn spawn_probe(
         opts: SpawnOptions,

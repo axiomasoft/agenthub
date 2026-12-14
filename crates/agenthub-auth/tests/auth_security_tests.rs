@@ -419,7 +419,7 @@ async fn postgres_auth_slot_fences_refresh_until_verified_exit() -> Result {
         sqlx::query("INSERT INTO cli_accounts(id,email_label,node_id,profile_dir,provider,contract_tier,default_quota_scope_id)
             VALUES ($1,'owner@example.test',$2,$3,'codex','personal_subscription','local')")
             .bind(account.0).bind(&cfg.server.node_id).bind(profile.display().to_string()).execute(&pool).await?;
-        cfg.cli_bundles.insert(ProviderKind::Codex,CliBundleConfig{enabled:true,bundle_dir:bundle,entrypoint_rel:"mock".into()});
+        cfg.cli_bundles.insert(ProviderKind::Codex,CliBundleConfig{enabled:true,execution_mode:Default::default(),bundle_dir:bundle,entrypoint_rel:"mock".into(),binary_path:None});
         let cfg=Arc::new(cfg);let m=AuthManager::new(pool.clone(),cfg.clone(),"owner-1".into())?;
         let contender=AuthManager::new(pool.clone(),cfg,"owner-2".into())?;
         let view=timeout(Duration::from_secs(10),m.start_activation(account,AuthFlowType::DeviceCode,"admin")).await??;

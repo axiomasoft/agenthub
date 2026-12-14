@@ -6,7 +6,7 @@ use agenthub_core::{
 };
 use agenthub_sandbox::{
     BwrapProfile, CgroupHandle, CgroupManager, CgroupMode, CliBundleMount, CredentialsMount,
-    ManagedChild, PackMount, SpawnOptions, StdinMode,
+    HostSpawnOptions, ManagedChild, PackMount, SpawnOptions, StdinMode,
 };
 use std::{path::PathBuf, time::Duration};
 use tokio::{
@@ -19,6 +19,7 @@ use tokio::{
 pub struct CliSandbox {
     pub bwrap_bin: PathBuf,
     pub bundle: CliBundleMount,
+    pub host_binary: Option<PathBuf>,
     pub packs: Vec<PackMount>,
     pub ephemeral_home: PathBuf,
     pub out_dir: PathBuf,
@@ -75,6 +76,48 @@ impl CliSandbox {
             || preset.sandbox_policy != req.job_ctx.sandbox_policy
         {
             return Err(fault("compiled policy, job and lease disagree"));
+        }
+        if let Some(host_binary) = &self.host_binary {
+            if self.cgroups.mode() == CgroupMode::StrictV2 && self.leaf.is_none() {
+                return Err(fault("missing attempt cgroup"));
+            }
+            let snapshot_dir = req.job_ctx.snapshot_dir.clone();
+            let out_dir = self.out_dir.clone();
+            let ephemeral_home = self.ephemeral_home.clone();
+            let guard = tokio::task::spawn_blocking(move || {
+                prepare_host_workspace(&snapshot_dir, &out_dir, &ephemeral_home)
+            })
+            .await
+            .map_err(|e| fault(format!("host workspace task failed: {e}")))?
+            .map_err(|e| fault(format!("failed to prepare host workspace: {e}")))?;
+            let ws_str = guard.path().to_string_lossy().into_owned();
+            let out_str = self.out_dir.to_string_lossy().into_owned();
+            let rewritten_args: Vec<String> = args
+                .into_iter()
+                .map(|arg| rewrite_host_paths(&arg, &ws_str, &out_str))
+                .collect();
+            let mut host_env: Vec<(String, String)> = preset
+                .cli_env
+                .iter()
+                .map(|(k, v)| (k.clone(), rewrite_host_paths(v, &ws_str, &out_str)))
+                .collect();
+            if let Some(tp) = &req.job_ctx.traceparent {
+                let child_tp = TraceContext::parse(tp)
+                    .map(|ctx| ctx.child_span("cli", 0).to_header_value())
+                    .unwrap_or_else(|| tp.clone());
+                host_env.push(("TRACEPARENT".into(), child_tp));
+            }
+            let child = ManagedChild::spawn_host(HostSpawnOptions {
+                binary: host_binary.clone(),
+                args: rewritten_args,
+                current_dir: guard.path().to_path_buf(),
+                extra_env: host_env,
+                cgroup: self.leaf.clone(),
+                stdin_mode,
+                umask_077: true,
+            })
+            .map_err(fault)?;
+            return Ok((child, Some(guard)));
         }
         let target = match preset.provider {
             ProviderKind::Codex => "/home/runner/.codex",
@@ -177,6 +220,88 @@ impl CliSandbox {
 }
 
 pub(crate) const AGY_XDG_CONFIG_HOME: &str = "/home/runner/.gemini/xdg-config";
+
+fn rewrite_host_paths(input: &str, host_workspace: &str, host_out: &str) -> String {
+    input
+        .replace("/workspace", host_workspace)
+        .replace("/out", host_out)
+}
+
+fn prepare_host_workspace(
+    snapshot_dir: &std::path::Path,
+    out_dir: &std::path::Path,
+    ephemeral_home: &std::path::Path,
+) -> std::io::Result<IsolatedCredentialsGuard> {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let parent = ephemeral_home.parent().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "ephemeral_home has no parent directory",
+        )
+    })?;
+    let dest = parent.join("host_workspace");
+    let guard = IsolatedCredentialsGuard::new(dest.clone());
+    agenthub_sandbox::workspace::remove_dir_thawed(&dest)?;
+    std::fs::create_dir(&dest)?;
+    std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o700))?;
+    let ws_str = dest.to_string_lossy().into_owned();
+    let out_str = out_dir.to_string_lossy().into_owned();
+    if snapshot_dir.exists() {
+        for entry in std::fs::read_dir(snapshot_dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            let src_path = entry.path();
+            let dst_path = dest.join(&name);
+            let meta = std::fs::symlink_metadata(&src_path)?;
+            let is_rewritten_file = matches!(
+                name_str.as_ref(),
+                "manifest.json"
+                    | "AGENTS.md"
+                    | "AGENTS.override.md"
+                    | "system_prompt.md"
+                    | "task_instructions.md"
+            );
+            let is_rewritten_dir = matches!(name_str.as_ref(), ".agents" | ".gemini");
+            if is_rewritten_file && meta.file_type().is_file() {
+                let text = std::fs::read_to_string(&src_path)?;
+                std::fs::write(&dst_path, rewrite_host_paths(&text, &ws_str, &out_str))?;
+            } else if is_rewritten_dir && meta.file_type().is_dir() {
+                copy_dir_rewriting_paths(&src_path, &dst_path, &ws_str, &out_str)?;
+            } else {
+                symlink(&src_path, &dst_path)?;
+            }
+        }
+    }
+    Ok(guard)
+}
+
+fn copy_dir_rewriting_paths(
+    src: &std::path::Path,
+    dst: &std::path::Path,
+    host_workspace: &str,
+    host_out: &str,
+) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::create_dir_all(dst)?;
+    std::fs::set_permissions(dst, std::fs::Permissions::from_mode(0o700))?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let src_path = entry.path();
+        let dst_path = dst.join(entry.file_name());
+        let meta = std::fs::symlink_metadata(&src_path)?;
+        if meta.file_type().is_dir() {
+            copy_dir_rewriting_paths(&src_path, &dst_path, host_workspace, host_out)?;
+        } else if meta.file_type().is_file() {
+            if let Ok(text) = std::fs::read_to_string(&src_path) {
+                std::fs::write(&dst_path, rewrite_host_paths(&text, host_workspace, host_out))?;
+            } else {
+                std::fs::copy(&src_path, &dst_path)?;
+            }
+        }
+    }
+    Ok(())
+}
 
 fn prepare_isolated_credentials_dir(
     source_profile_dir: &std::path::Path,
@@ -467,6 +592,7 @@ mod tests {
                     host_bundle_dir: dir.join("bundle"),
                     entrypoint_rel: "cli".into(),
                 },
+                host_binary: None,
                 packs: Vec::new(),
                 ephemeral_home: dir.join("home"),
                 out_dir: dir.join("out"),

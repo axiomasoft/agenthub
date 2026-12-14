@@ -1385,12 +1385,13 @@ pub struct SandboxResources {
 
 impl SandboxResources {
     pub fn new(app: &App, bundle: agenthub_sandbox::CliBundleMount) -> io::Result<Self> {
-        Self::with_packs(app, bundle, Vec::new())
+        Self::with_packs(app, bundle, None, Vec::new())
     }
 
     pub fn with_packs(
         app: &App,
         bundle: agenthub_sandbox::CliBundleMount,
+        host_binary: Option<PathBuf>,
         packs: Vec<PackMount>,
     ) -> io::Result<Self> {
         let cgroups = app
@@ -1421,6 +1422,7 @@ impl SandboxResources {
         let sandbox = CliSandbox {
             bwrap_bin: config.bwrap_bin.clone(),
             bundle,
+            host_binary,
             packs,
             ephemeral_home: dirs.ephemeral_home.clone(),
             out_dir: dirs.out_dir.clone(),
@@ -1640,7 +1642,8 @@ async fn cli_routes(
         let model_group = target.quota_group;
         let warm = supports_warm_dispatch(account.provider, &compiled);
         let candidate = candidate(app, &account, &model_group).await?;
-        let sandbox = SandboxResources::with_packs(app, bundle, pack_mounts.clone())?;
+        let host_bin = lifecycle::host_binary(&app.cfg, account.provider);
+        let sandbox = SandboxResources::with_packs(app, bundle, host_bin, pack_mounts.clone())?;
         resources.routes.push(Arc::new(CliRoute {
             name: lifecycle::provider_name(account.provider),
             quota_scope_id: account.quota_scope_id.clone(),

@@ -237,11 +237,40 @@ pub enum CgroupMode {
     FallbackProcessGroup,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CliExecutionMode {
+    #[default]
+    Isolated,
+    Host,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CliBundleConfig {
     pub enabled: bool,
+    #[serde(default)]
+    pub execution_mode: CliExecutionMode,
+    #[serde(default)]
     pub bundle_dir: PathBuf,
+    #[serde(default)]
     pub entrypoint_rel: PathBuf,
+    #[serde(default)]
+    pub binary_path: Option<PathBuf>,
+}
+
+impl CliBundleConfig {
+    pub fn host_binary(&self) -> Option<PathBuf> {
+        if self.execution_mode != CliExecutionMode::Host {
+            return None;
+        }
+        if let Some(path) = &self.binary_path {
+            return Some(path.clone());
+        }
+        if !self.bundle_dir.as_os_str().is_empty() && !self.entrypoint_rel.as_os_str().is_empty() {
+            return Some(self.bundle_dir.join(&self.entrypoint_rel));
+        }
+        None
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

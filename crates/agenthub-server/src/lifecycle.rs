@@ -297,6 +297,13 @@ pub fn bundle(cfg: &AgentHubConfig, provider: ProviderKind) -> Option<CliBundleM
         })
 }
 
+pub fn host_binary(cfg: &AgentHubConfig, provider: ProviderKind) -> Option<std::path::PathBuf> {
+    cfg.cli_bundles
+        .get(&provider)
+        .filter(|bundle| bundle.enabled)
+        .and_then(|bundle| bundle.host_binary())
+}
+
 pub fn credential_target(provider: ProviderKind) -> &'static str {
     match provider {
         ProviderKind::Codex => "/home/runner/.codex",
@@ -331,6 +338,38 @@ pub async fn preflight(
         let Some(bundle) = bundle(cfg, provider) else {
             continue;
         };
+        if let Some(host_bin) = host_binary(cfg, provider) {
+            let (healthy, reason) = match std::fs::metadata(&host_bin) {
+                Ok(meta) if meta.is_file() => {
+                    use std::os::unix::fs::PermissionsExt;
+                    if meta.permissions().mode() & 0o111 != 0 {
+                        (true, None)
+                    } else {
+                        (
+                            false,
+                            Some(format!("host binary is not executable: {}", host_bin.display())),
+                        )
+                    }
+                }
+                Ok(_) => (
+                    false,
+                    Some(format!("host binary is not a regular file: {}", host_bin.display())),
+                ),
+                Err(e) => (
+                    false,
+                    Some(format!("host binary unavailable ({}): {e}", host_bin.display())),
+                ),
+            };
+            for policy in [SandboxPolicy::DocRead, SandboxPolicy::WorkspaceCompute] {
+                failures.push(RoutePreflightStatus {
+                    provider,
+                    policy,
+                    healthy,
+                    reason: reason.clone(),
+                });
+            }
+            continue;
+        }
         for policy in [SandboxPolicy::DocRead, SandboxPolicy::WorkspaceCompute] {
             let dir = scratch.path().join(Uuid::new_v4().to_string());
             let provisioned = cfg

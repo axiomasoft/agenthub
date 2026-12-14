@@ -1379,6 +1379,7 @@ async fn s16_two_dispatchers_can_only_commit_one_physical_claim() -> TestResult 
                 host_bundle_dir: config.bundle_dir.clone(),
                 entrypoint_rel: config.entrypoint_rel.clone(),
             },
+            host_binary: None,
             packs: Vec::new(),
             ephemeral_home: dirs.ephemeral_home.clone(),
             out_dir: dirs.out_dir.clone(),
