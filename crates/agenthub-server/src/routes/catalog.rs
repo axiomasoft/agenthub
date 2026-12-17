@@ -35,6 +35,7 @@ pub async fn get(
         "external_validators",
         "validator_config",
         "repair_prompt_template",
+        "job_priority",
     ];
     if app.cfg.jobs.extra_skills_enabled {
         server_features.push("extra_skills");

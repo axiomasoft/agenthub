@@ -72,6 +72,8 @@ pub(crate) fn general_ref(reference: &BytesRef<'_>) -> Result<char> {
         .ok_or_else(|| IngestError::invalid("unsupported XML entity reference"))
 }
 
+const EXCEL_X15AC_NS: &str = "http://schemas.microsoft.com/office/spreadsheetml/2010/11/ac";
+
 /// Keep the policy in front of consumers, including calamine's eager readers.
 pub(crate) fn scan_xml(
     input: impl BufRead,
@@ -84,6 +86,7 @@ pub(crate) fn scan_xml(
     let mut roots = 0;
     let mut nodes = 0_u64;
     let mut text_bytes = 0_u64;
+    let mut ns_bindings: Vec<(u64, String, String)> = Vec::new();
     loop {
         buffer.clear();
         let event = reader
@@ -109,6 +112,10 @@ pub(crate) fn scan_xml(
                 nodes += 1;
                 bound(nodes, limits.max_xml_nodes, "max_xml_nodes")?;
                 bound(depth + 1, limits.max_xml_depth, "max_xml_depth")?;
+                let elem_depth = depth + 1;
+                let is_abs_path = start.local_name().as_ref() == "absPath";
+                let elem_name = is_abs_path.then(|| start.name().as_ref().to_owned());
+                let mut non_ns_attrs: Vec<(String, String)> = Vec::new();
                 for (i, attr) in start.attributes().enumerate() {
                     bound(
                         i as u64 + 1,
@@ -116,20 +123,41 @@ pub(crate) fn scan_xml(
                         "max_xml_attrs_per_node",
                     )?;
                     let attr = attr.map_err(|_| IngestError::invalid("invalid XML attribute"))?;
+                    let key = attr.key.as_ref();
                     let value = attr
                         .normalized_value(XmlVersion::Implicit1_0)
                         .map_err(|e| IngestError::invalid(e.to_string()))?;
-                    reject_external_reference(attr.key.as_ref(), &value)?;
                     text_bytes = text_bytes.saturating_add(value.len() as u64);
+                    if let Some(prefix) = namespace_prefix(key) {
+                        reject_external_reference(key, &value, false)?;
+                        ns_bindings.push((elem_depth, prefix.to_owned(), value.trim().to_owned()));
+                    } else if is_abs_path {
+                        non_ns_attrs.push((key.to_owned(), value.into_owned()));
+                    } else {
+                        reject_external_reference(key, &value, false)?;
+                    }
+                }
+                if let Some(elem_name) = elem_name {
+                    let allow_abs_path_url = is_excel_x15ac_abs_path(&elem_name, &ns_bindings);
+                    for (key, value) in &non_ns_attrs {
+                        reject_external_reference(key, value, allow_abs_path_url)?;
+                    }
                 }
                 if matches!(event, Event::Start(_)) {
                     depth += 1;
+                } else {
+                    while ns_bindings.last().is_some_and(|(d, _, _)| *d > depth) {
+                        ns_bindings.pop();
+                    }
                 }
             }
             Event::End(_) => {
                 depth = depth
                     .checked_sub(1)
                     .ok_or_else(|| IngestError::invalid("unexpected XML closing tag"))?;
+                while ns_bindings.last().is_some_and(|(d, _, _)| *d > depth) {
+                    ns_bindings.pop();
+                }
             }
             Event::Text(text) => {
                 if depth == 0 && !text.trim().is_empty() {
@@ -177,9 +205,35 @@ pub struct XmlDocument {
     pub tree: XmlNode,
 }
 
-fn reject_external_reference(key: &str, value: &str) -> Result<()> {
+fn namespace_prefix(key: &str) -> Option<&str> {
+    if key == "xmlns" {
+        Some("")
+    } else {
+        key.strip_prefix("xmlns:")
+    }
+}
+
+fn is_excel_x15ac_abs_path(element_name: &str, ns_bindings: &[(u64, String, String)]) -> bool {
+    if element_name == "x15ac:absPath" {
+        return true;
+    }
+    let (prefix, local) = element_name.split_once(':').unwrap_or(("", element_name));
+    if local != "absPath" {
+        return false;
+    }
+    ns_bindings
+        .iter()
+        .rev()
+        .find(|(_, bound_prefix, _)| bound_prefix == prefix)
+        .is_some_and(|(_, _, uri)| uri == EXCEL_X15AC_NS)
+}
+
+fn reject_external_reference(key: &str, value: &str, allow_excel_abs_path_url: bool) -> Result<()> {
     let name = key.rsplit(':').next().unwrap_or(key);
     let namespace = key == "xmlns" || key.starts_with("xmlns:");
+    if allow_excel_abs_path_url && !namespace && key == "url" {
+        return Ok(());
+    }
     let value = value.trim();
     if (namespace && value.eq_ignore_ascii_case("http://www.w3.org/2001/xinclude"))
         || (!namespace

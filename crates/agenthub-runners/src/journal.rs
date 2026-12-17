@@ -57,15 +57,29 @@ struct State {
     current: Option<Current>,
 }
 #[cfg(test)]
-#[derive(Default)]
 pub(crate) struct TestLeaseTable {
+    limit: usize,
     active: std::sync::Mutex<
         std::collections::HashMap<agenthub_core::LeaseId, agenthub_core::AccountId>,
     >,
 }
 
 #[cfg(test)]
+impl Default for TestLeaseTable {
+    fn default() -> Self {
+        Self::with_limit(1)
+    }
+}
+
+#[cfg(test)]
 impl TestLeaseTable {
+    pub(crate) fn with_limit(limit: usize) -> Self {
+        Self {
+            limit: limit.max(1),
+            active: Default::default(),
+        }
+    }
+
     pub(crate) fn acquire(
         &self,
         profile: &ProfileOwner,
@@ -73,7 +87,11 @@ impl TestLeaseTable {
         next_job_generation: i64,
     ) -> Result<AcquiredLease, DbError> {
         let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
-        if active.values().any(|&id| id == profile.account_id) {
+        let active_for_account = active
+            .values()
+            .filter(|&&id| id == profile.account_id)
+            .count();
+        if active_for_account >= self.limit {
             return Err(DbError::LeaseConflict);
         }
         let lease_id = agenthub_core::LeaseId::new_v4();

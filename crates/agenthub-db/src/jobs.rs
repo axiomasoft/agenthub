@@ -29,6 +29,19 @@ pub async fn create_job_idempotent(
     manifest: &str,
     max_concurrent_jobs: i64,
 ) -> Result<CreateOutcome, DbError> {
+    create_job_idempotent_with_priority(pool, job, request_sha256, node_id, manifest, max_concurrent_jobs, 0).await
+}
+
+pub async fn create_job_idempotent_with_priority(
+    pool: &PgPool,
+    job: &JobContext,
+    request_sha256: &str,
+    node_id: &str,
+    manifest: &str,
+    max_concurrent_jobs: i64,
+    priority: i16,
+) -> Result<CreateOutcome, DbError> {
+    let clamped_priority = priority.clamp(-100, 100);
     let mut tx = begin(pool).await?;
     sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1::uuid::text))")
         .bind(job.tenant_id.0)
@@ -58,9 +71,9 @@ pub async fn create_job_idempotent(
     }
     sqlx::query(
         "INSERT INTO execution_jobs(id,tenant_id,node_id,caller_project,idempotency_key,
-        request_sha256,execution_mode,preset_slug,preset_version,request_manifest_path,deadline_at,upload_dir,
+        request_sha256,execution_mode,priority,preset_slug,preset_version,request_manifest_path,deadline_at,upload_dir,
         requested_account_id,requested_model,requested_effort,failover_policy,previous_job_id,session_id,request_body_sha256)
-        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15::jsonb#>>'{}',$16::jsonb#>>'{}',$17,$18,$19)",
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16::jsonb#>>'{}',$17::jsonb#>>'{}',$18,$19,$20)",
     )
     .bind(job.job_id.0)
     .bind(job.tenant_id.0)
@@ -73,6 +86,7 @@ pub async fn create_job_idempotent(
         agenthub_core::models::ExecutionMode::Sync => "sync",
         agenthub_core::models::ExecutionMode::Sse => "sse",
     })
+    .bind(clamped_priority)
     .bind(&job.preset_slug)
     .bind(job.preset_version)
     .bind(manifest)
@@ -194,7 +208,7 @@ pub struct QueueEntry {
 }
 
 const DISPATCH_CANDIDATES_SQL: &str = "WITH queued AS (
-    SELECT j.*, row_number() OVER (PARTITION BY tenant_id ORDER BY created_at,id) AS position
+    SELECT j.*, row_number() OVER (PARTITION BY tenant_id ORDER BY priority DESC, created_at, id) AS position
     FROM execution_jobs j
     WHERE node_id=$1 AND status='QUEUED' AND id<>ALL($2) AND id<>ALL($3)
 ), occupied AS (
@@ -203,7 +217,7 @@ const DISPATCH_CANDIDATES_SQL: &str = "WITH queued AS (
 SELECT q.request_sha256,q.request_body_sha256,q.requested_account_id,q.requested_model,q.requested_effort,q.failover_policy,q.previous_job_id,q.session_id,
 q.id,q.tenant_id,q.job_generation,q.request_manifest_path,q.deadline_at,q.preset_slug,q.preset_version
 FROM queued q LEFT JOIN occupied o USING (tenant_id)
-ORDER BY q.position+COALESCE(o.slots,0),q.created_at,q.id LIMIT $4";
+ORDER BY q.position+COALESCE(o.slots,0),q.priority DESC,q.created_at,q.id LIMIT $4";
 
 /// Apply PAMWS tenant order with each preceding selection counted as an
 /// occupied slot. This lets a single batch distribute free workers across tenants.
@@ -499,7 +513,7 @@ pub async fn load_terminal_receipt(
         'tool_calls_count',w.tool_calls_count,'read_attachment_ids',w.read_attachment_ids),
         'result_sha256',j.result_sha256,'error_code',j.error_code,'created_at',j.created_at,'finished_at',j.finished_at,'attempts',a.attempts)
         FROM execution_jobs j LEFT JOIN LATERAL (SELECT * FROM execution_attempts WHERE job_id=j.id
-        ORDER BY attempt_number DESC LIMIT 1) w ON true LEFT JOIN accounts c ON c.id=w.account_id
+        ORDER BY (id = j.winning_attempt_id) DESC NULLS LAST, (status = 'SUCCEEDED') DESC, attempt_number DESC LIMIT 1) w ON true LEFT JOIN accounts c ON c.id=w.account_id
         LEFT JOIN accounts p ON p.id=j.requested_account_id
         CROSS JOIN LATERAL (SELECT coalesce(sum(reasoning_tokens),0) reasoning_tokens,
         coalesce(jsonb_agg(jsonb_build_object('attempt_id',id,'attempt_number',attempt_number,'call_index',call_index,'is_repair',is_repair,

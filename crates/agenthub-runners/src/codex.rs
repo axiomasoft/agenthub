@@ -1,6 +1,54 @@
 //! codex-cli 0.172.0 exec and app-server contracts.
 use crate::{output_parse::extract_last_json_object, types::*};
+use agenthub_core::models::{ProviderKind, SandboxPolicy};
 use std::path::Path;
+
+pub(crate) fn uses_document_reader(req: &CliInvokeRequest) -> bool {
+    let preset = &req.compiled_preset;
+    preset.provider == ProviderKind::Codex
+        && preset.sandbox_policy == SandboxPolicy::DocRead
+        && !preset.allowed_tools.is_empty()
+}
+
+/// Both exec and app-server accept the same process-level MCP configuration.
+/// Materialize it after host path rewriting: the host workspace is a view with
+/// symlinks, so use its name only as an alias for the original snapshot.
+pub(crate) fn configure_document_reader(
+    req: &CliInvokeRequest,
+    args: &mut Vec<String>,
+    host_workspace: Option<&str>,
+) -> WireResult<()> {
+    if !uses_document_reader(req) {
+        return Ok(());
+    }
+    let root = match host_workspace {
+        Some(_) => req
+            .job_ctx
+            .snapshot_dir
+            .to_str()
+            .ok_or_else(|| fault("invalid snapshot path"))?,
+        None => "/workspace",
+    };
+    // The script is compiled into the runner. Isolated Python skips imports
+    // from the workspace, user site, PYTHONPATH and site initialization.
+    let mut argv = vec![
+        "-I",
+        "-S",
+        "-B",
+        "-u",
+        "-c",
+        include_str!("codex_documents.py"),
+        root,
+        host_workspace.unwrap_or("/workspace"),
+    ];
+    argv.extend(req.compiled_preset.allowed_tools.iter().map(String::as_str));
+    let encoded = serde_json::to_string(&argv).map_err(fault)?;
+    args.extend([
+        "-c".into(),
+        format!(r#"mcp_servers={{agenthub={{command="/usr/bin/python3",args={encoded},required=true}}}}"#),
+    ]);
+    Ok(())
+}
 
 // Count completed CLI tool items. Attachment evidence is collected separately
 // so a command or a tool call on an unrelated file never proves a read.
@@ -14,6 +62,9 @@ fn tool_item(item: &Value) -> bool {
                 | "mcpToolCall"
                 | "dynamicToolCall"
                 | "imageView"
+                | "image_view"
+                | "viewImage"
+                | "view_image"
         )
     )
 }
@@ -80,13 +131,46 @@ use crate::rpc::Wire;
 use embacle::types::TokenUsage;
 use serde_json::{Value, json};
 
-pub(crate) async fn start_thread(wire: &mut Wire, req: &CliInvokeRequest) -> WireResult<String> {
-    wire.initialize().await?;
-    let params = req
+pub(crate) fn resolve_thread_start_params(
+    req: &CliInvokeRequest,
+    host_cwd: Option<&Path>,
+) -> WireResult<Value> {
+    let mut params = req
         .compiled_preset
         .codex_warm_thread_params
-        .as_ref()
+        .clone()
         .ok_or_else(|| fault("missing compiled thread policy"))?;
+    if let Some(host_workspace) = host_cwd
+        && let Some(obj) = params.as_object_mut()
+    {
+        let host_str = host_workspace.to_string_lossy().into_owned();
+        if let Some(Value::String(cwd)) = obj.get_mut("cwd") {
+            *cwd = if cwd == "/scratch" {
+                let scratch = host_workspace.join("scratch");
+                let _ = std::fs::create_dir_all(&scratch);
+                scratch.to_string_lossy().into_owned()
+            } else {
+                cwd.replace("/workspace", &host_str)
+            };
+        }
+        if let Some(Value::Object(cfg)) = obj.get_mut("config") {
+            for val in cfg.values_mut() {
+                if let Value::String(s) = val {
+                    *s = s.replace("/workspace", &host_str);
+                }
+            }
+        }
+    }
+    Ok(params)
+}
+
+pub(crate) async fn start_thread(
+    wire: &mut Wire,
+    req: &CliInvokeRequest,
+    host_cwd: Option<&Path>,
+) -> WireResult<String> {
+    wire.initialize().await?;
+    let params = resolve_thread_start_params(req, host_cwd)?;
     let thread = wire.rpc("thread/start", params.clone()).await?;
     if thread["approvalPolicy"] != "never"
         || thread["cwd"] != params["cwd"]
@@ -148,6 +232,7 @@ pub(crate) async fn turn(
     let mut acknowledged = false;
     let mut interrupted = false;
     let mut tokens = TokenUsage::default();
+    let mut observed_stream_tool_calls: Option<i64> = None;
     loop {
         let event = tokio::select! {
             biased;
@@ -164,6 +249,10 @@ pub(crate) async fn turn(
             acknowledged = true;
         }
         let p = &event["params"];
+        if event["method"] == "item/completed" && p["threadId"] == thread {
+            let item = &p["item"];
+            *observed_stream_tool_calls.get_or_insert(0_i64) += i64::from(tool_item(item));
+        }
         if event["method"] == "thread/tokenUsage/updated"
             && p["threadId"] == thread
             && p["turnId"] == id
@@ -181,15 +270,30 @@ pub(crate) async fn turn(
             match t["status"].as_str() {
                 Some("interrupted") if interrupt.is_some() => interrupted = true,
                 Some("completed") if interrupt.is_none() => {
-                    let text = t["items"]
+                    let mut text = t["items"]
                         .as_array()
                         .and_then(|items| items.iter().rev().find(|x| x["type"] == "agentMessage"))
                         .and_then(|item| item["text"].as_str())
-                        .ok_or_else(|| unknown("missing agentMessage"))?;
-                    let mut output = result(req, text.into(), t["model"].as_str(), tokens);
-                    output.tool_calls_count = t["items"].as_array().and_then(|items| {
-                        i64::try_from(items.iter().filter(|item| tool_item(item)).count()).ok()
+                        .ok_or_else(|| unknown("missing agentMessage"))?
+                        .to_owned();
+                    if output_schema.is_some()
+                        && serde_json::from_str::<Value>(&text).is_err()
+                        && let Some(extracted) = extract_last_json_object(&text)
+                    {
+                        text = extracted.to_owned();
+                    }
+                    let mut output = result(req, text, t["model"].as_str(), tokens);
+                    let turn_items_count = t["items"].as_array().and_then(|items| {
+                        let tools =
+                            i64::try_from(items.iter().filter(|item| tool_item(item)).count())
+                                .ok()?;
+                        if tools > 0 || observed_stream_tool_calls.is_none() {
+                            Some(tools)
+                        } else {
+                            None
+                        }
                     });
+                    output.tool_calls_count = turn_items_count.or(observed_stream_tool_calls);
                     return Ok(output);
                 }
                 _ => {
@@ -309,6 +413,46 @@ mod tests {
 
         req_without_job_schema.compiled_preset.json_schema = None;
         assert_eq!(resolve_output_schema(&req_without_job_schema)?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn tool_item_recognizes_image_view_variants() {
+        for kind in [
+            "command_execution",
+            "commandExecution",
+            "mcp_tool_call",
+            "mcpToolCall",
+            "dynamicToolCall",
+            "imageView",
+            "image_view",
+            "viewImage",
+            "view_image",
+        ] {
+            assert!(tool_item(&json!({"type": kind})), "missing {kind}");
+        }
+        assert!(!tool_item(&json!({"type": "agentMessage"})));
+    }
+
+    #[test]
+    fn resolve_thread_start_params_rewrites_host_workspace_paths() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let req = codex_request(dir.path().to_path_buf(), None)?;
+        let container_params = resolve_thread_start_params(&req, None)?;
+        assert_eq!(container_params["cwd"], "/workspace");
+        assert_eq!(
+            container_params["config"]["model_instructions_file"],
+            "/workspace/system_prompt.md"
+        );
+
+        let host_ws = dir.path().join("host_ws");
+        std::fs::create_dir_all(&host_ws)?;
+        let host_params = resolve_thread_start_params(&req, Some(&host_ws))?;
+        assert_eq!(host_params["cwd"], host_ws.to_string_lossy().as_ref());
+        assert_eq!(
+            host_params["config"]["model_instructions_file"],
+            host_ws.join("system_prompt.md").to_string_lossy().as_ref()
+        );
         Ok(())
     }
 }

@@ -187,11 +187,7 @@ pub(super) fn preflight_xlsx(
         scan_xml(BufReader::new(zip.by_name(&path)?), limits, |event| {
             scanner.scan(event, limits)
         })?;
-        budget.add(
-            scanner.cells,
-            scanner.actual.area().max(scanner.declared_area),
-            limits,
-        )?;
+        budget.add(scanner.cells, scanner.actual.area(), limits)?;
         let cells = scanner.finish(limits, &mut formula_bytes)?;
         if let Some(name) = names.into_iter().next() {
             raw.insert(name, cells);
@@ -299,7 +295,6 @@ struct WorksheetScan {
     numeric_value: String,
     cells: u64,
     actual: SheetBounds,
-    declared_area: u64,
     shared_formula_cells: u64,
     row_count: u64,
     numbers: RawNumbers,
@@ -350,7 +345,12 @@ impl WorksheetScan {
 
     fn start(&mut self, start: &BytesStart<'_>, limits: &IngestLimits) -> Result<()> {
         match start.local_name().as_ref() {
-            "dimension" | "mergeCell" => {
+            "dimension" => {
+                let reference = raw_attribute(start, "ref")?
+                    .ok_or_else(|| IngestError::invalid("missing worksheet range"))?;
+                parse_sheet_range(&reference)?;
+            }
+            "mergeCell" => {
                 let reference = raw_attribute(start, "ref")?
                     .ok_or_else(|| IngestError::invalid("missing worksheet range"))?;
                 let (first, last) = sheet_range(&reference, limits)?;
@@ -360,9 +360,6 @@ impl WorksheetScan {
                     limits.max_cells_per_workbook,
                     "max_cells_per_workbook",
                 )?;
-                if start.local_name().as_ref() == "dimension" {
-                    self.declared_area = self.declared_area.max(area);
-                }
             }
             "row" => {
                 if let Some(row) = raw_attribute(start, "r")? {
@@ -566,13 +563,18 @@ fn range_area(first: Coord, last: Coord) -> u64 {
     (u64::from(last.0 - first.0) + 1).saturating_mul(u64::from(last.1 - first.1) + 1)
 }
 
-fn sheet_range(reference: &str, limits: &IngestLimits) -> Result<(Coord, Coord)> {
+fn parse_sheet_range(reference: &str) -> Result<(Coord, Coord)> {
     let (first, last) = reference.split_once(':').unwrap_or((reference, reference));
     let first = cell_coord(first)?;
     let last = cell_coord(last)?;
     if last.0 < first.0 || last.1 < first.1 {
         return Err(IngestError::invalid("reversed worksheet range"));
     }
+    Ok((first, last))
+}
+
+fn sheet_range(reference: &str, limits: &IngestLimits) -> Result<(Coord, Coord)> {
+    let (first, last) = parse_sheet_range(reference)?;
     coordinate(last, limits)?;
     Ok((first, last))
 }

@@ -619,6 +619,7 @@ fn compile_for_target_requires_both_provider_and_target_raw_pdf_vision() -> Test
         pricing: None,
         quota_group: "pool".into(),
         billing_mode: "subscription".into(),
+        billing_tier: None,
         availability: "ready".into(),
         cooldown_until: None,
         quota_summary: None,

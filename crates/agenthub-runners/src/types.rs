@@ -186,6 +186,7 @@ pub(crate) fn usage(
 ) -> WireResult<TokenUsage> {
     let number = |key: &str| {
         v.get(key)
+            .filter(|val| !val.is_null())
             .map(|n| {
                 n.as_u64()
                     .and_then(|n| u32::try_from(n).ok())
@@ -233,7 +234,7 @@ pub(crate) fn reported_tool_calls(usage: &Value) -> Option<i64> {
 }
 
 #[test]
-fn unavailable_or_invalid_usage_is_not_a_zero_tool_count() {
+fn unavailable_or_invalid_usage_is_not_a_zero_tool_count() -> WireResult<()> {
     use serde_json::json;
     assert_eq!(reported_tool_calls(&json!({})), None);
     assert_eq!(reported_tool_calls(&json!({"tool_calls_count": -1})), None);
@@ -246,4 +247,21 @@ fn unavailable_or_invalid_usage_is_not_a_zero_tool_count() {
         reported_tool_calls(&json!({"tool_calls_count": 2})),
         Some(2)
     );
+    let optional_null = usage(
+        &json!({
+            "input_tokens": 12,
+            "output_tokens": 4,
+            "cache_read_tokens": null,
+            "reasoning_tokens": null
+        }),
+        "input_tokens",
+        "output_tokens",
+        "cache_read_tokens",
+        "reasoning_tokens",
+    )?;
+    assert_eq!(optional_null.prompt_tokens, 12);
+    assert_eq!(optional_null.completion_tokens, 4);
+    assert_eq!(optional_null.cached_read_tokens, None);
+    assert_eq!(optional_null.reasoning_tokens, None);
+    Ok(())
 }

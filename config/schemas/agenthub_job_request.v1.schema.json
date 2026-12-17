@@ -81,6 +81,7 @@
       }
     },
     "execution_mode": { "type": "string", "enum": ["async", "sync", "sse"], "default": "async" },
+    "priority": { "type": ["integer", "null"], "minimum": -100, "maximum": 100, "default": 0 },
     "preset": { "type": ["string", "null"], "minLength": 1, "maxLength": 128 },
     "max_repair_turns": { "type": "integer", "minimum": 0, "maximum": 2, "default": 0 },
     "allow_paid_fallback": { "type": "boolean", "default": false },

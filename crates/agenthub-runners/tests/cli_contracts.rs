@@ -1,12 +1,23 @@
 mod support;
-use agenthub_core::{errors::TimeoutStage, models::ProviderKind::*, validation::ResponseValidator};
+use agenthub_core::{
+    errors::TimeoutStage,
+    models::ProviderKind::*,
+    preset_compiler::{PresetCompiler, TenantContext},
+    preset_loader::PresetLoader,
+    validation::ResponseValidator,
+};
 use agenthub_runners::{
     agy, claude, codex, grok, invoke_cold, prober, types::CliInvokeError as E,
     warm_registry::WarmWorkerRegistry,
 };
 use serde_json::{Value, json};
-use std::{fs, time::Duration};
+use std::{
+    fs,
+    os::unix::fs::{PermissionsExt, symlink},
+    time::Duration,
+};
 use support::{Harness, StubResponseValidator, TestResult};
+use uuid::Uuid;
 macro_rules! fixture {
     ($name:literal) => {
         include_str!(concat!("../../../plan/examples/fixtures/", $name))
@@ -619,10 +630,117 @@ async fn reported_source_discrepancy_completes_without_a_repair_turn() -> TestRe
     Ok(())
 }
 
+fn codex_extractor() -> TestResult<Harness> {
+    let mut h = Harness::new(Codex, "success")?;
+    let preset = PresetLoader::parse_toml(include_str!(
+        "../../../config/seed_presets/structured-document-extractor.toml"
+    ))?;
+    h.req.compiled_preset = PresetCompiler::compile(
+        &h.req.account,
+        &preset,
+        &TenantContext {
+            routing_policy: h.req.job_ctx.routing_policy.clone(),
+            project_instructions: String::new(),
+        },
+        &json!({}),
+        30,
+    )?;
+    Ok(h)
+}
+
+#[tokio::test]
+async fn codex_doc_read_uses_the_mounted_workspace_without_shell() -> TestResult {
+    let mut h = codex_extractor()?;
+    invoke_cold(&h.req, &h.sandbox).await?;
+    let args = fs::read_to_string(h.root.path().join("argv"))?;
+    assert!(args.contains("features.shell_tool=false"));
+    assert!(args.contains("--sandbox\nread-only\n"));
+    let config = args
+        .lines()
+        .find(|line| line.starts_with("mcp_servers="))
+        .ok_or("missing read-only MCP server")?;
+    assert!(config.contains("/workspace"));
+    assert!(!config.contains(h.root.path().to_str().ok_or("temp path")?));
+    h.req.compiled_preset.allowed_tools.clear();
+    invoke_cold(&h.req, &h.sandbox).await?;
+    let args = fs::read_to_string(h.root.path().join("argv"))?;
+    assert!(!args.contains("mcp_servers="));
+    Ok(())
+}
+
+#[test]
+fn codex_reader_does_not_reuse_a_different_snapshot_with_identical_files() -> TestResult {
+    use agenthub_runners::warm_registry::WarmWorkerKey;
+    let mut h = codex_extractor()?;
+    let other = codex_extractor()?;
+    std::sync::Arc::make_mut(&mut h.req.job_ctx).session_affinity = Some("session".into());
+    let first = WarmWorkerKey::from(&h.req);
+    std::sync::Arc::make_mut(&mut h.req.job_ctx).snapshot_dir =
+        other.req.job_ctx.snapshot_dir.clone();
+    let second = WarmWorkerKey::from(&h.req);
+    assert_eq!(first.workspace_identity, second.workspace_identity);
+    assert_ne!(first, second);
+    Ok(())
+}
+
+#[tokio::test]
+async fn codex_doc_read_tracks_only_real_mcp_reads_cold_and_warm() -> TestResult {
+    let mut h = codex_extractor()?;
+    let root = h.root.path();
+    let cli = root.join("codex");
+    fs::write(&cli, include_str!("support/codex_document_client.py"))?;
+    fs::set_permissions(&cli, fs::Permissions::from_mode(0o700))?;
+    h.sandbox.host_binary = Some(cli);
+
+    let snapshot = &h.req.job_ctx.snapshot_dir;
+    fs::create_dir(snapshot.join("raw"))?;
+    let raw = Uuid::new_v4();
+    let normalized = Uuid::new_v4();
+    fs::write(snapshot.join("raw/doc.txt"), raw.to_string())?;
+    fs::write(snapshot.join("raw/other.bin"), "unused")?;
+    fs::write(
+        snapshot.join("normalized/large.txt"),
+        format!("{}я", "x".repeat(16383)),
+    )?;
+    fs::write(
+        snapshot.join("normalized/cells.json"),
+        format!("строка {normalized}"),
+    )?;
+    fs::write(snapshot.join("manifest.json"), json!({
+        "job_id": h.req.job_ctx.job_id.0,
+        "files":[
+            {"file_id":raw,"raw_path":"/workspace/raw/doc.txt","size_bytes":36,"sha256":"a"},
+            {"file_id":normalized,"raw_path":"/workspace/raw/other.bin","size_bytes":6,"sha256":"b"}
+        ],
+        "normalized_artifacts":[{"source_file_id":normalized,"path":"/workspace/normalized/cells.json","sha256":"c"}]
+    }).to_string())?;
+    fs::write(root.join("private"), "outside")?;
+    symlink(root.join("private"), snapshot.join("raw/link"))?;
+    symlink(root, snapshot.join("raw/dir"))?;
+    fs::hard_link(root.join("private"), snapshot.join("raw/hard"))?;
+
+    let registry = WarmWorkerRegistry::new(Duration::from_secs(30));
+    let mut expected = vec![raw, normalized];
+    expected.sort();
+    for output in [
+        invoke_cold(&h.req, &h.sandbox).await?,
+        registry.invoke(&h.req, &h.sandbox).await?,
+    ] {
+        assert_eq!(output.read_attachment_ids.as_ref(), Some(&expected));
+        assert_eq!(output.tool_calls_count, Some(2));
+        assert!(output.content.contains(&raw.to_string()));
+        assert!(output.content.contains(&normalized.to_string()));
+    }
+    let idle = registry.invoke(&h.req, &h.sandbox).await?;
+    assert_eq!(idle.read_attachment_ids, Some(vec![]));
+    registry.shutdown_all().await?;
+    Ok(())
+}
+
 #[tokio::test]
 #[ignore = "requires the 0.172.0 Codex bundle, bubblewrap and a local Ollama model"]
 async fn codex_doc_read_from_real_bundle_returns_both_file_canaries() -> TestResult {
-    let mut h = Harness::new(Codex, "success")?;
+    let mut h = codex_extractor()?;
     h.sandbox.bwrap_bin = "/usr/bin/bwrap".into();
     h.sandbox.bundle.host_bundle_dir = std::env::var("TEST_CODEX_BUNDLE")?.into();
     h.sandbox.bundle.entrypoint_rel = std::env::var("TEST_CODEX_ENTRYPOINT")
@@ -652,6 +770,12 @@ async fn codex_doc_read_from_real_bundle_returns_both_file_canaries() -> TestRes
     fs::create_dir(snapshot.join("raw"))?;
     fs::write(snapshot.join("raw/value.txt"), &raw)?;
     fs::write(snapshot.join("normalized/value.txt"), &normalized)?;
+    let id = Uuid::new_v4();
+    fs::write(snapshot.join("manifest.json"), json!({
+        "job_id": h.req.job_ctx.job_id.0,
+        "files":[{"file_id":id, "raw_path":"/workspace/raw/value.txt","size_bytes":36,"sha256":"a"}],
+        "normalized_artifacts":[{"source_file_id":id,"path":"/workspace/normalized/value.txt","sha256":"b"}]
+    }).to_string())?;
     fs::write(
         snapshot.join("task_instructions.md"),
         "Read /workspace/raw/value.txt and /workspace/normalized/value.txt and return their exact contents as JSON string properties raw and normalized.",
@@ -664,6 +788,7 @@ async fn codex_doc_read_from_real_bundle_returns_both_file_canaries() -> TestRes
         serde_json::from_str::<Value>(&output.content)?,
         json!({"raw":raw,"normalized":normalized})
     );
+    assert_eq!(output.read_attachment_ids, Some(vec![id]));
     assert_eq!(output.reported_model, None);
     Ok(())
 }

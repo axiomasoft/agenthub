@@ -3,7 +3,7 @@ use rustix::fs::{self as at, AtFlags, Dir, FileType, Mode, OFlags, RenameFlags};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     ffi::OsStr,
     fs::{self, File, Permissions},
     io::{self, Read, Write},
@@ -12,6 +12,7 @@ use std::{
         fs::{DirBuilderExt, MetadataExt, PermissionsExt},
     },
     path::{Component, Path, PathBuf},
+    sync::Mutex,
 };
 use unicode_normalization::UnicodeNormalization;
 use uuid::Uuid;
@@ -363,22 +364,118 @@ fn thaw(path: &Path) {
     }
 }
 
-/// Observe only immutable attachment files during a single CLI turn. A missing
-/// watcher or lost event stream means "unknown", never "no files read".
-pub struct AttachmentReads {
+struct TurnState {
+    reads: BTreeSet<Uuid>,
+    tainted: bool,
+    watches: BTreeMap<i32, Uuid>,
+}
+
+struct SharedInotify {
     fd: rustix::fd::OwnedFd,
-    ids: BTreeMap<i32, Uuid>,
+    next_turn_id: u64,
+    turns: HashMap<u64, TurnState>,
+    wd_turns: HashMap<i32, Vec<(u64, Uuid)>>,
+}
+
+static SHARED_INOTIFY: Mutex<Option<SharedInotify>> = Mutex::new(None);
+
+impl SharedInotify {
+    fn new() -> io::Result<Self> {
+        use rustix::fs::inotify::{self, CreateFlags};
+        let fd = inotify::init(CreateFlags::CLOEXEC | CreateFlags::NONBLOCK).map_err(io::Error::from)?;
+        Ok(Self {
+            fd,
+            next_turn_id: 1,
+            turns: HashMap::new(),
+            wd_turns: HashMap::new(),
+        })
+    }
+
+    fn drain_events(&mut self) {
+        use rustix::fs::inotify::{ReadFlags, Reader};
+        use std::os::fd::AsFd;
+        let mut buffer = [std::mem::MaybeUninit::uninit(); 8192];
+        let mut reader = Reader::new(self.fd.as_fd(), &mut buffer);
+        loop {
+            match reader.next() {
+                Ok(event) => {
+                    let flags = event.events();
+                    if flags.contains(ReadFlags::QUEUE_OVERFLOW) {
+                        for turn in self.turns.values_mut() {
+                            turn.tainted = true;
+                        }
+                        continue;
+                    }
+                    let wd = event.wd();
+                    let Some(listeners) = self.wd_turns.get(&wd) else {
+                        continue;
+                    };
+                    let is_pure_access = flags == ReadFlags::ACCESS;
+                    for &(turn_id, file_id) in listeners {
+                        if let Some(turn) = self.turns.get_mut(&turn_id) {
+                            if is_pure_access {
+                                turn.reads.insert(file_id);
+                            } else {
+                                turn.tainted = true;
+                            }
+                        }
+                    }
+                    if flags.contains(ReadFlags::IGNORED) {
+                        self.wd_turns.remove(&wd);
+                        for turn in self.turns.values_mut() {
+                            turn.watches.remove(&wd);
+                        }
+                    }
+                }
+                Err(rustix::io::Errno::WOULDBLOCK) => break,
+                Err(err) => {
+                    tracing::warn!(error = %err, "shared inotify drain failed; tainting active turns");
+                    for turn in self.turns.values_mut() {
+                        turn.tainted = true;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    fn remove_turn(&mut self, turn_id: u64) -> Option<TurnState> {
+        let turn = self.turns.remove(&turn_id)?;
+        for wd in turn.watches.keys().copied() {
+            if let Some(listeners) = self.wd_turns.get_mut(&wd) {
+                listeners.retain(|(tid, _)| *tid != turn_id);
+                if listeners.is_empty() {
+                    self.wd_turns.remove(&wd);
+                    let _ = rustix::fs::inotify::remove_watch(&self.fd, wd);
+                }
+            }
+        }
+        Some(turn)
+    }
+}
+
+/// Observe only immutable attachment files during a single CLI turn using a
+/// process-wide shared inotify fd so concurrent turns never exhaust
+/// `fs.inotify.max_user_instances`. A missing watcher or lost event stream
+/// means "unknown", never "no files read".
+pub struct AttachmentReads {
+    turn_id: u64,
+    finished: bool,
 }
 
 impl AttachmentReads {
     pub fn start(snapshot: &Path) -> Option<Self> {
-        use rustix::fs::inotify::{self, CreateFlags, WatchFlags};
-        let manifest: Manifest = serde_json::from_slice(
-            &read_artifact(snapshot, Path::new("manifest.json"), 4 << 20).ok()?,
-        )
-        .ok()?;
-        let fd = inotify::init(CreateFlags::CLOEXEC | CreateFlags::NONBLOCK).ok()?;
-        let mut ids = BTreeMap::new();
+        use rustix::fs::inotify::{self, WatchFlags};
+        let manifest: Manifest = match read_artifact(snapshot, Path::new("manifest.json"), 4 << 20)
+            .and_then(|bytes| serde_json::from_slice(&bytes).map_err(io::Error::from))
+        {
+            Ok(manifest) => manifest,
+            Err(err) => {
+                tracing::warn!(snapshot = %snapshot.display(), error = %err, "attachment read tracking disabled: failed to load manifest.json");
+                return None;
+            }
+        };
+        let mut watch_targets = Vec::with_capacity(manifest.files.len() + manifest.normalized_artifacts.len());
         let paths = manifest
             .files
             .into_iter()
@@ -390,35 +487,106 @@ impl AttachmentReads {
                     .map(|a| (a.source_file_id, a.path)),
             );
         for (id, path) in paths {
-            let rel = relative(path.strip_prefix("/workspace").ok()?).ok()?;
-            let wd = inotify::add_watch(
-                &fd,
-                snapshot.join(rel),
+            let Ok(stripped) = path.strip_prefix("/workspace") else {
+                tracing::warn!(snapshot = %snapshot.display(), path = %path.display(), "attachment read tracking disabled: path outside /workspace");
+                return None;
+            };
+            let Ok(rel) = relative(stripped) else {
+                tracing::warn!(snapshot = %snapshot.display(), path = %path.display(), "attachment read tracking disabled: invalid relative path");
+                return None;
+            };
+            watch_targets.push((id, snapshot.join(rel)));
+        }
+
+        let mut guard = SHARED_INOTIFY.lock().unwrap_or_else(|e| e.into_inner());
+        let shared = match guard.as_mut() {
+            Some(existing) => existing,
+            None => match SharedInotify::new() {
+                Ok(created) => guard.insert(created),
+                Err(err) => {
+                    tracing::warn!(error = %err, "attachment read tracking disabled: shared inotify init failed");
+                    return None;
+                }
+            },
+        };
+
+        // Drain events queued before this turn starts so prior reads never bleed in.
+        shared.drain_events();
+
+        let turn_id = shared.next_turn_id;
+        shared.next_turn_id = shared.next_turn_id.wrapping_add(1).max(1);
+        shared.turns.insert(
+            turn_id,
+            TurnState {
+                reads: BTreeSet::new(),
+                tainted: false,
+                watches: BTreeMap::new(),
+            },
+        );
+
+        for (id, target) in watch_targets {
+            let wd = match inotify::add_watch(
+                &shared.fd,
+                &target,
                 WatchFlags::ACCESS
                     | WatchFlags::DONT_FOLLOW
                     | WatchFlags::DELETE_SELF
                     | WatchFlags::MOVE_SELF,
-            )
-            .ok()?;
-            if ids.insert(wd, id).is_some() {
-                return None;
+            ) {
+                Ok(wd) => wd,
+                Err(err) => {
+                    tracing::warn!(target = %target.display(), error = %err, "attachment read tracking disabled: add_watch failed");
+                    shared.remove_turn(turn_id);
+                    return None;
+                }
+            };
+            let existing = shared
+                .turns
+                .get(&turn_id)
+                .and_then(|t| t.watches.get(&wd).copied());
+            match existing {
+                Some(prev_id) if prev_id == id => continue,
+                Some(_) => {
+                    tracing::warn!(target = %target.display(), "attachment read tracking disabled: ambiguous inode alias");
+                    shared.remove_turn(turn_id);
+                    return None;
+                }
+                None => {
+                    if let Some(turn) = shared.turns.get_mut(&turn_id) {
+                        turn.watches.insert(wd, id);
+                    }
+                    shared.wd_turns.entry(wd).or_default().push((turn_id, id));
+                }
             }
         }
-        Some(Self { fd, ids })
+
+        Some(Self {
+            turn_id,
+            finished: false,
+        })
     }
 
-    pub fn finish(self) -> Option<Vec<Uuid>> {
-        use rustix::fs::inotify::{ReadFlags, Reader};
-        let mut buffer = [std::mem::MaybeUninit::uninit(); 4096];
-        let mut reader = Reader::new(self.fd, &mut buffer);
-        let mut reads = std::collections::BTreeSet::new();
-        loop {
-            match reader.next() {
-                Ok(event) if event.events() == ReadFlags::ACCESS => {
-                    reads.insert(*self.ids.get(&event.wd())?);
-                }
-                Err(rustix::io::Errno::WOULDBLOCK) => return Some(reads.into_iter().collect()),
-                _ => return None,
+    pub fn finish(mut self) -> Option<Vec<Uuid>> {
+        self.finished = true;
+        let mut guard = SHARED_INOTIFY.lock().unwrap_or_else(|e| e.into_inner());
+        let shared = guard.as_mut()?;
+        shared.drain_events();
+        let turn = shared.remove_turn(self.turn_id)?;
+        if turn.tainted {
+            None
+        } else {
+            Some(turn.reads.into_iter().collect())
+        }
+    }
+}
+
+impl Drop for AttachmentReads {
+    fn drop(&mut self) {
+        if !self.finished {
+            let mut guard = SHARED_INOTIFY.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(shared) = guard.as_mut() {
+                shared.drain_events();
+                shared.remove_turn(self.turn_id);
             }
         }
     }
@@ -500,6 +668,46 @@ mod attachment_tests {
         let watch = observe()?;
         fs::remove_file(root.join("original"))?;
         assert_eq!(watch.finish(), None);
+        Ok(())
+    }
+
+    #[test]
+    fn shared_inotify_scales_past_user_instance_limit_and_isolates_concurrent_turns() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let mut watches = Vec::new();
+        let mut ids = Vec::new();
+        for idx in 0..160 {
+            let snap = root.join(format!("job-{idx}"));
+            fs::create_dir_all(snap.join("raw"))?;
+            fs::create_dir_all(snap.join("normalized"))?;
+            let id = Uuid::new_v4();
+            let raw_file = snap.join("raw/doc.txt");
+            let norm_file = snap.join("normalized/doc.json");
+            fs::write(&raw_file, b"raw")?;
+            fs::write(&norm_file, b"{}")?;
+            let manifest = serde_json::json!({
+                "job_id": Uuid::new_v4(),
+                "files": [{"file_id": id, "raw_path": "/workspace/raw/doc.txt", "size_bytes": 3, "sha256": "x"}],
+                "normalized_artifacts": [{"source_file_id": id, "path": "/workspace/normalized/doc.json", "sha256": "y"}]
+            });
+            fs::write(snap.join("manifest.json"), manifest.to_string())?;
+            let watch = AttachmentReads::start(&snap)
+                .ok_or_else(|| invalid("shared inotify watch should succeed beyond max_user_instances=128"))?;
+            if idx % 2 == 0 {
+                fs::read(&norm_file)?;
+            }
+            watches.push(watch);
+            ids.push(id);
+        }
+        for (idx, watch) in watches.into_iter().enumerate() {
+            let observed = watch.finish().ok_or_else(|| invalid("watch finish returned None"))?;
+            if idx % 2 == 0 {
+                assert_eq!(observed, vec![ids[idx]]);
+            } else {
+                assert_eq!(observed, Vec::<Uuid>::new());
+            }
+        }
         Ok(())
     }
 }

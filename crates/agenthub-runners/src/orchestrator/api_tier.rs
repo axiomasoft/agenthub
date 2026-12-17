@@ -676,6 +676,7 @@ mod tests {
             pricing: None,
             quota_group: "test".into(),
             billing_mode: "metered_api".into(),
+            billing_tier: None,
             availability: "ready".into(),
             cooldown_until: None,
             quota_summary: None,

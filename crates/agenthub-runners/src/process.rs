@@ -41,7 +41,7 @@ impl IsolatedCredentialsGuard {
         Self { path, armed: true }
     }
 
-    fn path(&self) -> &std::path::Path {
+    pub(crate) fn path(&self) -> &std::path::Path {
         &self.path
     }
 
@@ -67,7 +67,7 @@ impl CliSandbox {
     pub(crate) async fn spawn(
         &self,
         req: &CliInvokeRequest,
-        args: Vec<String>,
+        mut args: Vec<String>,
         stdin_mode: StdinMode,
     ) -> WireResult<(ManagedChild, Option<IsolatedCredentialsGuard>)> {
         let preset = &req.compiled_preset;
@@ -92,10 +92,11 @@ impl CliSandbox {
             .map_err(|e| fault(format!("failed to prepare host workspace: {e}")))?;
             let ws_str = guard.path().to_string_lossy().into_owned();
             let out_str = self.out_dir.to_string_lossy().into_owned();
-            let rewritten_args: Vec<String> = args
+            let mut rewritten_args: Vec<String> = args
                 .into_iter()
                 .map(|arg| rewrite_host_paths(&arg, &ws_str, &out_str))
                 .collect();
+            codex::configure_document_reader(req, &mut rewritten_args, Some(&ws_str))?;
             let mut host_env: Vec<(String, String)> = preset
                 .cli_env
                 .iter()
@@ -119,6 +120,7 @@ impl CliSandbox {
             .map_err(fault)?;
             return Ok((child, Some(guard)));
         }
+        codex::configure_document_reader(req, &mut args, None)?;
         let target = match preset.provider {
             ProviderKind::Codex => "/home/runner/.codex",
             ProviderKind::Claude => "/home/runner/.claude",
@@ -221,7 +223,7 @@ impl CliSandbox {
 
 pub(crate) const AGY_XDG_CONFIG_HOME: &str = "/home/runner/.gemini/xdg-config";
 
-fn rewrite_host_paths(input: &str, host_workspace: &str, host_out: &str) -> String {
+pub(crate) fn rewrite_host_paths(input: &str, host_workspace: &str, host_out: &str) -> String {
     input
         .replace("/workspace", host_workspace)
         .replace("/out", host_out)
@@ -294,7 +296,10 @@ fn copy_dir_rewriting_paths(
             copy_dir_rewriting_paths(&src_path, &dst_path, host_workspace, host_out)?;
         } else if meta.file_type().is_file() {
             if let Ok(text) = std::fs::read_to_string(&src_path) {
-                std::fs::write(&dst_path, rewrite_host_paths(&text, host_workspace, host_out))?;
+                std::fs::write(
+                    &dst_path,
+                    rewrite_host_paths(&text, host_workspace, host_out),
+                )?;
             } else {
                 std::fs::copy(&src_path, &dst_path)?;
             }

@@ -234,6 +234,20 @@ pub async fn submit_with_trace(
     chat: Option<&ChatRequest>,
     trace: Option<&TraceContext>,
 ) -> crate::error::Result<Submission> {
+    submit_with_trace_with_priority(app, manifest, request_sha, key, max_jobs, chat, trace, 0).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn submit_with_trace_with_priority(
+    app: &App,
+    manifest: &RequestManifest,
+    request_sha: &str,
+    key: Option<String>,
+    max_jobs: i32,
+    chat: Option<&ChatRequest>,
+    trace: Option<&TraceContext>,
+    priority: i16,
+) -> crate::error::Result<Submission> {
     use crate::error::ApiError;
     let id = manifest.job_id;
     let dir = app.cfg.storage.uploads_dir.join(id.to_string());
@@ -273,13 +287,14 @@ pub async fn submit_with_trace(
     let mut context = manifest.context();
     context.idempotency_key = key;
     let updates = wants_stream.then(|| subscribe(app, id));
-    let outcome = jobs::create_job_idempotent(
+    let outcome = jobs::create_job_idempotent_with_priority(
         &app.db,
         &context,
         request_sha,
         &app.cfg.server.node_id,
         storage::path_str(&path)?,
         i64::from(max_jobs),
+        priority,
     )
     .await;
     match outcome {
@@ -856,16 +871,7 @@ async fn process(
                 DomainError::PoolBusy { retry_after_secs } => Some(*retry_after_secs),
                 _ => None,
             });
-        let code = error.downcast_ref::<DomainError>().map_or_else(
-            || {
-                if error.is::<agenthub_ingest::IngestError>() {
-                    "ingest_invalid_input"
-                } else {
-                    "internal"
-                }
-            },
-            DomainError::error_code,
-        );
+        let code = classify_terminal_error_code(&*error);
         let finalized = lease::finalize_job_terminal_no_attempt(
             &app.db,
             TerminalNoAttempt::IngestFailure {
@@ -965,6 +971,20 @@ async fn process(
         tracing::warn!(job_id=%id, error=%cleanup_err, "post-job artifact cleanup deferred");
     }
     Ok(WorkerOutcome::Completed(job.id))
+}
+
+fn classify_terminal_error_code(
+    error: &(dyn std::error::Error + Send + Sync + 'static),
+) -> &'static str {
+    if let Some(domain) = error.downcast_ref::<DomainError>() {
+        return domain.error_code();
+    }
+    match error.downcast_ref::<agenthub_ingest::IngestError>() {
+        Some(agenthub_ingest::IngestError::Limit(_)) => "ingest_limit_exceeded",
+        Some(agenthub_ingest::IngestError::ProfileUnavailable(_)) => "ingest_profile_unavailable",
+        Some(_) => "ingest_invalid_input",
+        None => "internal",
+    }
 }
 
 async fn execute(
@@ -2374,6 +2394,30 @@ mod tests {
                 &enabled
             ),
             vec!["document-analysis".to_owned()]
+        );
+    }
+
+    #[test]
+    fn terminal_error_classification_preserves_ingest_limit_exceeded() {
+        let limit_err: Box<dyn std::error::Error + Send + Sync> =
+            Box::new(agenthub_ingest::IngestError::Limit("max_cols_per_sheet"));
+        assert_eq!(
+            classify_terminal_error_code(&*limit_err),
+            "ingest_limit_exceeded"
+        );
+
+        let profile_err: Box<dyn std::error::Error + Send + Sync> =
+            Box::new(agenthub_ingest::IngestError::profile_unavailable("missing"));
+        assert_eq!(
+            classify_terminal_error_code(&*profile_err),
+            "ingest_profile_unavailable"
+        );
+
+        let invalid_err: Box<dyn std::error::Error + Send + Sync> =
+            Box::new(agenthub_ingest::IngestError::invalid("bad xml"));
+        assert_eq!(
+            classify_terminal_error_code(&*invalid_err),
+            "ingest_invalid_input"
         );
     }
 }

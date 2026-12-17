@@ -282,8 +282,10 @@ impl Harness {
             provider,
             CliBundleConfig {
                 enabled: true,
+                execution_mode: agenthub_core::config::CliExecutionMode::Isolated,
                 bundle_dir: bundle,
                 entrypoint_rel: "cli".into(),
+                binary_path: None,
             },
         );
         Ok(())

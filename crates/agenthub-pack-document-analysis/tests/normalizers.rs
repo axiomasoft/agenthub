@@ -261,6 +261,155 @@ async fn worker_uses_pack_normalizers_for_xlsx_and_xml() -> TestResult {
 }
 
 #[test]
+fn workbook_allows_excel_x15ac_abs_path_while_rejecting_real_external_refs() -> TestResult {
+    let workbook_with_x15ac = br#"<workbook xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:x15ac="http://schemas.microsoft.com/office/spreadsheetml/2010/11/ac"><mc:AlternateContent><mc:Choice Requires="x15"><x15ac:absPath url="C:\Users\estimator\Documents\"/></mc:Choice></mc:AlternateContent><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>"#;
+    let bytes = archive(
+        &[
+            ("xl/workbook.xml", workbook_with_x15ac),
+            (
+                "xl/_rels/workbook.xml.rels",
+                br#"<Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#,
+            ),
+            (
+                "_rels/.rels",
+                br#"<Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#,
+            ),
+            ("xl/worksheets/sheet1.xml", WORKSHEET_WITH_FORMULA_AND_OVERRIDE.as_bytes()),
+        ],
+        CompressionMethod::Stored,
+    )?;
+    let artifacts = normalize_workbook(&bytes, &IngestLimits::default())?;
+    assert_eq!(artifacts.sheets.len(), 1);
+
+    let prefixed_abs_path = br#"<workbook xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><ac:absPath url="https://sharepoint.example/docs" xmlns:ac="http://schemas.microsoft.com/office/spreadsheetml/2010/11/ac"/><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>"#;
+    let prefixed_bytes = archive(
+        &[
+            ("xl/workbook.xml", prefixed_abs_path),
+            (
+                "xl/_rels/workbook.xml.rels",
+                br#"<Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#,
+            ),
+            (
+                "_rels/.rels",
+                br#"<Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#,
+            ),
+            ("xl/worksheets/sheet1.xml", WORKSHEET_WITH_FORMULA_AND_OVERRIDE.as_bytes()),
+        ],
+        CompressionMethod::Stored,
+    )?;
+    assert_eq!(
+        normalize_workbook(&prefixed_bytes, &IngestLimits::default())?
+            .sheets
+            .len(),
+        1
+    );
+
+    for bad_xml in [
+        br#"<workbook><x15ac:absPath href="https://evil.example/x"/></workbook>"#.as_slice(),
+        br#"<workbook><other url="C:\evil"/></workbook>"#.as_slice(),
+        br#"<workbook><externalLink url="https://evil.example/book.xlsx"/></workbook>"#.as_slice(),
+    ] {
+        let bad = archive(
+            &[
+                ("xl/workbook.xml", bad_xml),
+                (
+                    "xl/_rels/workbook.xml.rels",
+                    br#"<Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#,
+                ),
+                (
+                    "_rels/.rels",
+                    br#"<Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#,
+                ),
+                ("xl/worksheets/sheet1.xml", WORKSHEET_WITH_FORMULA_AND_OVERRIDE.as_bytes()),
+            ],
+            CompressionMethod::Stored,
+        )?;
+        assert!(normalize_workbook(&bad, &IngestLimits::default()).is_err());
+    }
+
+    let external_rel = archive(
+        &[
+            (
+                "xl/workbook.xml",
+                br#"<workbook xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>"#,
+            ),
+            (
+                "xl/_rels/workbook.xml.rels",
+                br#"<Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/externalLinkPath" Target="https://evil.example/ext.xlsx" TargetMode="External"/></Relationships>"#,
+            ),
+            (
+                "_rels/.rels",
+                br#"<Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#,
+            ),
+            ("xl/worksheets/sheet1.xml", WORKSHEET_WITH_FORMULA_AND_OVERRIDE.as_bytes()),
+        ],
+        CompressionMethod::Stored,
+    )?;
+    assert!(normalize_workbook(&external_rel, &IngestLimits::default()).is_err());
+    Ok(())
+}
+
+#[test]
+fn workbook_validates_actual_rows_and_cells_instead_of_empty_dimension_tail() -> TestResult {
+    let mut rows_xml = String::from(r#"<worksheet><dimension ref="A1:L1048576"/><sheetData>"#);
+    for row in 1..=82 {
+        rows_xml.push_str(&format!(
+            r#"<row r="{row}"><c r="A{row}" t="inlineStr"><is><t>Row {row}</t></is></c><c r="L{row}"><v>{row}</v></c></row>"#
+        ));
+    }
+    rows_xml.push_str("</sheetData></worksheet>");
+
+    let bytes = xlsx_with_parts(&rows_xml, &[])?;
+    let artifacts = normalize_workbook(&bytes, &IngestLimits::default())?;
+    assert_eq!(artifacts.sheets[0].rows.len(), 82);
+
+    let wide_sheet = r#"<worksheet><dimension ref="A1:JR2"/><sheetData>
+<row r="1"><c r="A1" t="inlineStr"><is><t>Col1</t></is></c><c r="JR1" t="inlineStr"><is><t>Col278</t></is></c></row>
+<row r="2"><c r="A2"><v>1</v></c><c r="JR2"><v>278</v></c></row>
+</sheetData></worksheet>"#;
+    let wide_bytes = xlsx_with_parts(wide_sheet, &[])?;
+    assert!(matches!(
+        normalize_workbook(&wide_bytes, &IngestLimits::default()),
+        Err(agenthub_pack_document_analysis::IngestError::Limit(
+            "max_cols_per_sheet"
+        ))
+    ));
+    let wide_limits = IngestLimits {
+        max_cols_per_sheet: 1024,
+        ..IngestLimits::default()
+    };
+    assert_eq!(
+        normalize_workbook(&wide_bytes, &wide_limits)?.sheets[0]
+            .rows
+            .len(),
+        2
+    );
+
+    let strict_rows = IngestLimits {
+        max_rows_per_sheet: 10,
+        ..IngestLimits::default()
+    };
+    assert!(matches!(
+        normalize_workbook(&bytes, &strict_rows),
+        Err(agenthub_pack_document_analysis::IngestError::Limit(
+            "max_rows_per_sheet"
+        ))
+    ));
+
+    let strict_cells = IngestLimits {
+        max_cells_per_workbook: 100,
+        ..IngestLimits::default()
+    };
+    assert!(matches!(
+        normalize_workbook(&bytes, &strict_cells),
+        Err(agenthub_pack_document_analysis::IngestError::Limit(
+            "max_cells_per_workbook"
+        ))
+    ));
+    Ok(())
+}
+
+#[test]
 fn pdf_sidecar_url_validation_rejects_unsafe_urls() {
     let invalid = [
         "ftp://docling:8080",

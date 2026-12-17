@@ -72,6 +72,18 @@ impl Job {
                 "Input could not be processed",
                 None,
             ),
+            Some("ingest_limit_exceeded") => (
+                StatusCode::BAD_REQUEST,
+                "ingest_limit_exceeded",
+                "Input exceeded ingest limits",
+                None,
+            ),
+            Some("ingest_profile_unavailable") => (
+                StatusCode::BAD_REQUEST,
+                "ingest_profile_unavailable",
+                "Ingest container profile unavailable",
+                None,
+            ),
             Some("policy_denied") => (
                 StatusCode::FORBIDDEN,
                 "policy_denied",
@@ -468,6 +480,8 @@ struct DialogueRequest {
     response_format: Option<Value>,
     target: RequestedTarget,
     execution_mode: Option<ExecutionMode>,
+    #[serde(default)]
+    priority: Option<i16>,
     preset: Option<String>,
     max_repair_turns: Option<u8>,
     #[serde(default)]
@@ -930,7 +944,7 @@ pub(super) async fn enqueue_dialogue_inputs(
     // cleans up deterministic failures and preserves the directory after
     // ambiguous SQL commit errors for startup reconciliation.
     upload_guard.disarm();
-    let submitted = execution::submit_with_trace(
+    let submitted = execution::submit_with_trace_with_priority(
         app,
         &manifest,
         &digest,
@@ -938,6 +952,7 @@ pub(super) async fn enqueue_dialogue_inputs(
         client.0.max_concurrent_jobs,
         Some(&chat),
         execution::extract_traceparent(headers).as_ref(),
+        req.priority.unwrap_or(0),
     )
     .await?;
     Ok((submitted, mode))
@@ -1263,6 +1278,7 @@ mod tests {
             pricing: None,
             quota_group: "gemini".into(),
             billing_mode: "metered_api".into(),
+            billing_tier: None,
             availability: "ready".into(),
             cooldown_until: None,
             quota_summary: None,

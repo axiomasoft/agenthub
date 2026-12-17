@@ -511,8 +511,10 @@ impl LlmProvider for PoolTierProvider {
                 lease.fence(),
                 self.lease_ttl_secs,
             ));
-            // Only evict competing warm workers AFTER acquiring the exclusive DB account lease.
-            if let Some(registry) = &self.warm_workers {
+            // Only evict competing warm workers for single-concurrency accounts AFTER acquiring the lease.
+            if let Some(registry) = &self.warm_workers
+                && route.account.max_concurrency <= 1
+            {
                 let except_owner = (route.warm && self.repair.job.session_affinity.is_some())
                     .then(|| WarmOwner::from_job(&self.repair.job));
                 let evict_result = registry
@@ -1376,6 +1378,244 @@ for line in sys.stdin:
             !Path::new(&format!("/proc/{}", pids[0])).exists(),
             "session-1 idle warm worker must be confirmed terminated before session-2 runs"
         );
+        assert!(!leases.is_leased(account.account_id));
+        registry.shutdown_all().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn max_concurrency_greater_than_one_runs_concurrently_without_evicting_peers()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        use agenthub_core::{
+            TenantId,
+            config::CgroupMode,
+            models::{AgentPreset, ProviderKind},
+            pamws::QuotaWindowState,
+        };
+        use agenthub_sandbox::{CgroupManager, CliBundleMount};
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir_handle = tempfile::tempdir()?;
+        let dir = dir_handle.path();
+        for d in [
+            "bundle",
+            "profile",
+            "snapshot1",
+            "snapshot2",
+            "attempt1/home",
+            "attempt2/home",
+            "out",
+            "cg",
+        ] {
+            fs::create_dir_all(dir.join(d))?;
+        }
+        let turn1_started = dir.join("turn1_started");
+        let turn2_started = dir.join("turn2_started");
+        let turn1_gate = dir.join("turn1_gate");
+        let script = format!(
+            r#"
+python3 -c '
+import json, os, pathlib, sys, time
+tag = pathlib.Path(os.environ["WORKSPACE_MOUNT"], "task_instructions.md").read_text().strip()
+t1_started = pathlib.Path("{t1_started}")
+t2_started = pathlib.Path("{t2_started}")
+t1_gate = pathlib.Path("{t1_gate}")
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    if tag == "JOB_1":
+        t1_started.write_text("1")
+        while not t1_gate.exists():
+            time.sleep(0.01)
+    elif tag == "JOB_2":
+        t2_started.write_text("1")
+    print(json.dumps({{"event":"result","status":"SUCCESS","response":tag,"usage":{{"input_tokens":10,"output_tokens":5}}}}), flush=True)
+'
+"#,
+            t1_started = turn1_started.display(),
+            t2_started = turn2_started.display(),
+            t1_gate = turn1_gate.display(),
+        );
+        fs::write(dir.join("bundle/cli"), script)?;
+        fs::set_permissions(dir.join("bundle/cli"), fs::Permissions::from_mode(0o700))?;
+        let bwrap = dir.join("bwrap");
+        fs::write(
+            &bwrap,
+            r#"#!/bin/bash
+set -eu
+dir="$(dirname "$0")"
+workspace_src=""
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "--" ]; then
+    shift 2
+    break
+  elif [ "$1" = "--ro-bind" ] && [ "${3:-}" = "/workspace" ]; then
+    workspace_src="$2"
+    shift 3
+  else
+    shift
+  fi
+done
+export WORKSPACE_MOUNT="$workspace_src"
+exec bash "$dir/bundle/cli" "$@"
+"#,
+        )?;
+        fs::set_permissions(&bwrap, fs::Permissions::from_mode(0o700))?;
+
+        let tenant = TenantId::new_v4();
+        let mut account = crate::test_fixtures::account(ProviderKind::Agy, dir.join("profile"));
+        account.node_id = "node".into();
+        account.owner_tenant_id = Some(tenant);
+        account.allow_shared_tenants = false;
+        account.max_concurrency = 2;
+        account.contract_tier = agenthub_core::models::ContractTier::PersonalSubscription;
+        let mut routing_policy = crate::test_fixtures::routing_policy(vec![ProviderKind::Agy]);
+        routing_policy.requested_account_id = Some(account.account_id);
+        routing_policy.failover_policy = agenthub_core::models::FailoverPolicy::None;
+        let preset_model: AgentPreset = serde_json::from_value(serde_json::json!({
+            "slug": "test",
+            "version": 1,
+            "title": "Test",
+            "system_prompt": "sys",
+            "preferred_models": {"agy": "gemini-4-hydrogen"},
+            "reasoning_effort": "medium",
+            "max_reasoning_effort": "high",
+            "sandbox_policy": "doc_read",
+            "allowed_tools": [],
+        }))?;
+        let compiled = agenthub_core::preset_compiler::PresetCompiler::compile(
+            &account,
+            &preset_model,
+            &agenthub_core::preset_compiler::TenantContext {
+                routing_policy: routing_policy.clone(),
+                project_instructions: String::new(),
+            },
+            &serde_json::json!({}),
+            60,
+        )?;
+        let sandbox = CliSandbox {
+            bwrap_bin: bwrap,
+            bundle: CliBundleMount {
+                host_bundle_dir: dir.join("bundle"),
+                entrypoint_rel: "cli".into(),
+            },
+            host_binary: None,
+            packs: Vec::new(),
+            ephemeral_home: dir.join("home"),
+            out_dir: dir.join("out"),
+            uid: 1000,
+            scratch_size_bytes: 1 << 20,
+            cgroups: CgroupManager::with_mode(dir.join("cg"), CgroupMode::FallbackPgroup)?,
+            leaf: None,
+            termination_grace: Duration::from_millis(50),
+            max_result_artifact_bytes: 1 << 20,
+        };
+
+        fs::write(dir.join("snapshot1/task_instructions.md"), "JOB_1")?;
+        fs::write(dir.join("snapshot2/task_instructions.md"), "JOB_2")?;
+
+        let leases = Arc::new(crate::journal::TestLeaseTable::with_limit(2));
+        let registry = Arc::new(WarmWorkerRegistry::new(Duration::from_secs(30)));
+        let make_provider = |snapshot: std::path::PathBuf, eph_home: std::path::PathBuf, tag: &str| {
+            let job = Arc::new(crate::test_fixtures::job_context(
+                tenant,
+                snapshot,
+                routing_policy.clone(),
+            ));
+            let pool = sqlx::postgres::PgPoolOptions::new()
+                .connect_lazy("postgres://localhost/nonexistent")?;
+            let db = Arc::new(
+                crate::journal::JobDatabase::new(
+                    pool,
+                    job.clone(),
+                    "node".into(),
+                    format!("owner-{tag}"),
+                    0,
+                    1,
+                    dir.join("out"),
+                )
+                .with_test_leases(leases.clone()),
+            );
+            let repair = Arc::new(
+                ValidationRepairExecutor::new(job, None, Default::default()).with_database(db)?,
+            );
+            let mut route_sandbox = sandbox.clone();
+            route_sandbox.ephemeral_home = eph_home;
+            let route = Arc::new(CliRoute {
+                name: "agy",
+                account: account.clone(),
+                candidate: AccountCandidate {
+                    account_id: account.account_id,
+                    is_active: true,
+                    is_allowed: true,
+                    cooldown_until: None,
+                    has_free_slot: true,
+                    owns_warm_lease_for_job: false,
+                    window_5h: QuotaWindowState::Unknown,
+                    window_7d: QuotaWindowState::Unknown,
+                    last_dispatched_at: None,
+                },
+                model_group: "gemini".into(),
+                quota_scope_id: "scope".into(),
+                preset: compiled.clone(),
+                sandbox: route_sandbox,
+                warm: true,
+            });
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(
+                PoolTierProvider::new(
+                    repair,
+                    vec![route],
+                    Default::default(),
+                    30,
+                    CancellationToken::new(),
+                )?
+                .with_warm_registry(registry.clone()),
+            )
+        };
+
+        let p1 = make_provider(dir.join("snapshot1"), dir.join("attempt1/home"), "1")?;
+        let p2 = make_provider(dir.join("snapshot2"), dir.join("attempt2/home"), "2")?;
+
+        let t1 = tokio::spawn(async move {
+            p1.complete(&ChatRequest::new(vec![ChatMessage::user(BOOTSTRAP_PROMPT)]))
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !turn1_started.exists() {
+                assert!(!t1.is_finished(), "t1 exited before starting turn 1");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .map_err(|_| "timeout waiting for turn1_started")?;
+
+        // Job 2 must spawn, run concurrently, and finish while Job 1 is still mid-turn!
+        let t2 = tokio::spawn(async move {
+            p2.complete(&ChatRequest::new(vec![ChatMessage::user(BOOTSTRAP_PROMPT)]))
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !turn2_started.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .map_err(|_| {
+            let t1_fin = t1.is_finished();
+            let t2_fin = t2.is_finished();
+            format!("timeout waiting for turn2_started (t1_fin={t1_fin}, t2_fin={t2_fin})")
+        })?;
+        let resp2 = tokio::time::timeout(Duration::from_secs(2), t2)
+            .await
+            .map_err(|_| "timeout waiting for t2")???;
+        assert_eq!(resp2.content, "JOB_2");
+        assert!(!t1.is_finished(), "job 1 must remain active while job 2 runs concurrently");
+
+        fs::write(&turn1_gate, "go")?;
+        let resp1 = tokio::time::timeout(Duration::from_secs(2), t1)
+            .await
+            .map_err(|_| "timeout waiting for t1")???;
+        assert_eq!(resp1.content, "JOB_1");
         assert!(!leases.is_leased(account.account_id));
         registry.shutdown_all().await?;
         Ok(())

@@ -290,6 +290,8 @@ pub struct CatalogTarget {
     pub pricing: Option<serde_json::Value>,
     pub quota_group: String,
     pub billing_mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub billing_tier: Option<String>,
     pub availability: String,
     pub cooldown_until: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

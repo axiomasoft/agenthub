@@ -17,12 +17,30 @@ use uuid::Uuid;
 // Explicit projection shared by admission and dispatch. The view's tenant ACL is private.
 const TARGET: &str = "SELECT e.account_id, 'cli' AS kind, e.provider, e.label, e.model_id,
     e.display_name, e.allowed_efforts, e.default_effort, e.capabilities, e.pricing,
-    e.sort_order, e.quota_group, 'subscription_quota' AS billing_mode, e.availability, e.cooldown_until
-    FROM effective_account_models e";
+    e.sort_order, e.quota_group, 'subscription_quota' AS billing_mode,
+    CASE a.contract_tier
+        WHEN 'personal_subscription' THEN 'subscription_pro'
+        WHEN 'workspace_enterprise' THEN 'subscription_team'
+        WHEN 'api_key_paid' THEN 'paid_standard'
+        WHEN 'local_self_hosted' THEN 'subscription_enterprise'
+        ELSE NULL
+    END AS billing_tier,
+    e.availability, e.cooldown_until
+    FROM effective_account_models e
+    JOIN accounts a ON a.id = e.account_id";
 const API_TARGET: &str = "SELECT e.account_id, 'api' AS kind, e.provider, e.label, e.model_id,
     e.display_name, e.allowed_efforts, e.default_effort, e.capabilities, e.pricing,
-    e.sort_order, e.quota_group, 'metered_api' AS billing_mode, e.availability, e.cooldown_until
-    FROM effective_api_models e";
+    e.sort_order, e.quota_group, 'metered_api' AS billing_mode,
+    CASE a.contract_tier
+        WHEN 'personal_subscription' THEN 'subscription_pro'
+        WHEN 'workspace_enterprise' THEN 'subscription_team'
+        WHEN 'api_key_paid' THEN 'paid_standard'
+        WHEN 'local_self_hosted' THEN 'paid_standard'
+        ELSE NULL
+    END AS billing_tier,
+    e.availability, e.cooldown_until
+    FROM effective_api_models e
+    JOIN accounts a ON a.id = e.account_id";
 
 #[derive(FromRow)]
 struct QuotaWindowRow {

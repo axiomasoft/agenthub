@@ -85,6 +85,7 @@
           },
           "quota_group": { "type": "string", "minLength": 1 },
           "billing_mode": { "type": "string", "enum": ["subscription_quota", "metered_api"] },
+          "billing_tier": { "type": ["string", "null"] },
           "availability": { "type": "string", "enum": ["ready", "cooldown", "auth_expired", "disabled", "busy"] },
           "cooldown_until": { "type": ["string", "null"], "format": "date-time" },
           "quota_summary": {

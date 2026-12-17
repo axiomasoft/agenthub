@@ -1,7 +1,53 @@
 //! agy 1.5.x print and stream-json result envelopes.
+use std::collections::BTreeSet;
+
 use crate::{output_parse::extract_last_json_object, types::*};
 use agenthub_core::errors::TimeoutStage;
 use serde_json::Value;
+
+/// Counts distinct tool steps observed in agy stream-json `step_update` events for a single turn.
+#[derive(Debug, Default)]
+pub(crate) struct AgyStreamToolTracker {
+    saw_stream_lifecycle: bool,
+    indexed_tool_steps: BTreeSet<i64>,
+    unindexed_completed_tools: i64,
+}
+
+impl AgyStreamToolTracker {
+    pub(crate) fn observe_event(&mut self, event: &Value) {
+        let Some(kind) = event["event"].as_str() else {
+            return;
+        };
+        if matches!(kind, "init" | "session_started" | "step_update") {
+            self.saw_stream_lifecycle = true;
+        }
+        if kind != "step_update" {
+            return;
+        }
+        let step = if event["step_update"].is_object() {
+            &event["step_update"]
+        } else {
+            event
+        };
+        if step["step_type"].as_str() != Some("tool") {
+            return;
+        }
+        if let Some(index) = step["step_index"].as_i64() {
+            self.indexed_tool_steps.insert(index);
+        } else if !matches!(step["state"].as_str(), Some("ACTIVE" | "RUNNING")) {
+            self.unindexed_completed_tools += 1;
+        }
+    }
+
+    pub(crate) fn resolved_count(&self) -> Option<i64> {
+        if !self.saw_stream_lifecycle {
+            return None;
+        }
+        i64::try_from(self.indexed_tool_steps.len())
+            .ok()
+            .and_then(|n| n.checked_add(self.unindexed_completed_tools))
+    }
+}
 
 pub fn parse(req: &CliInvokeRequest, value: &Value) -> WireResult<CliInvokeOutput> {
     let value = if value["event"] == "result" && value["result"].is_object() {
@@ -132,5 +178,29 @@ mod tests {
         assert_eq!(out.usage.prompt_tokens, 100);
         assert_eq!(out.usage.completion_tokens, 20);
         Ok(())
+    }
+
+    #[test]
+    fn stream_tool_tracker_counts_distinct_tool_steps_and_zero_when_only_planner_runs() {
+        let mut tracker = AgyStreamToolTracker::default();
+        assert_eq!(tracker.resolved_count(), None);
+
+        for ev in [
+            json!({"event": "init", "init": {"conversation_id": "c1"}}),
+            json!({"event": "step_update", "step_update": {"step_index": 0, "state": "DONE", "step_type": "user_input"}}),
+            json!({"event": "step_update", "step_update": {"step_index": 1, "state": "DONE", "step_type": "planner_response"}}),
+        ] {
+            tracker.observe_event(&ev);
+        }
+        assert_eq!(tracker.resolved_count(), Some(0));
+
+        for ev in [
+            json!({"event": "step_update", "step_update": {"step_index": 2, "state": "ACTIVE", "step_type": "tool", "tool_name": "read_file"}}),
+            json!({"event": "step_update", "step_update": {"step_index": 2, "state": "DONE", "step_type": "tool", "tool_name": "read_file"}}),
+            json!({"event": "step_update", "step_update": {"step_index": 4, "state": "DONE", "step_type": "tool", "tool_name": "read_file"}}),
+        ] {
+            tracker.observe_event(&ev);
+        }
+        assert_eq!(tracker.resolved_count(), Some(2));
     }
 }

@@ -1,6 +1,6 @@
 use crate::{
     CliSandbox, agy, codex,
-    process::{IsolatedCredentialsGuard, record_identity, remaining},
+    process::{IsolatedCredentialsGuard, record_identity, remaining, rewrite_host_paths},
     rpc::Wire,
     types::*,
 };
@@ -186,6 +186,9 @@ pub struct WarmWorkerKey {
     pub schema_hash: Option<String>,
     pub tool_policy_hash: String,
     pub workspace_identity: WorkspaceIdentity,
+    // The document MCP pins a directory fd for its lifetime. Equal contents
+    // at a different path cannot produce read evidence for this snapshot.
+    pub document_snapshot: Option<PathBuf>,
 }
 
 impl WarmWorkerKey {
@@ -206,6 +209,8 @@ impl From<&CliInvokeRequest> for WarmWorkerKey {
             schema_hash: r.job_ctx.schema_sha256.clone(),
             tool_policy_hash: r.compiled_preset.tool_policy_hash.clone(),
             workspace_identity: WorkspaceIdentity::from_job(&r.job_ctx),
+            document_snapshot: codex::uses_document_reader(r)
+                .then(|| r.job_ctx.snapshot_dir.clone()),
         }
     }
 }
@@ -346,6 +351,8 @@ fn resolve_turn_prompt(req: &CliInvokeRequest) -> String {
     req.prompt_turn_text.clone()
 }
 
+type HandoffLocks<K> = Arc<DashMap<K, Arc<Mutex<()>>>>;
+
 #[derive(Clone)]
 pub struct WarmWorkerRegistry {
     entries: Arc<DashMap<WarmWorkerKey, Arc<Slot>>>,
@@ -353,7 +360,8 @@ pub struct WarmWorkerRegistry {
     db: Option<(PgPool, i32)>,
     runtime_dir: Option<PathBuf>,
     shared_heartbeat: Option<Arc<LeaseHeartbeatHandle>>,
-    account_handoffs: Arc<DashMap<AccountId, Arc<Mutex<()>>>>,
+    account_handoffs: HandoffLocks<AccountId>,
+    owner_handoffs: HandoffLocks<(AccountId, WarmOwner)>,
 }
 impl WarmWorkerRegistry {
     pub fn new(idle_ttl: Duration) -> Self {
@@ -364,6 +372,7 @@ impl WarmWorkerRegistry {
             runtime_dir: None,
             shared_heartbeat: None,
             account_handoffs: Arc::default(),
+            owner_handoffs: Arc::default(),
         }
     }
     pub fn with_leases(idle_ttl: Duration, db: PgPool, ttl_secs: i32) -> Self {
@@ -390,14 +399,34 @@ impl WarmWorkerRegistry {
         mutex.lock_owned().await
     }
 
+    async fn lock_owner_handoff(
+        &self,
+        account_id: AccountId,
+        owner: WarmOwner,
+    ) -> OwnedMutexGuard<()> {
+        let mutex = self
+            .owner_handoffs
+            .entry((account_id, owner))
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone();
+        mutex.lock_owned().await
+    }
+
     async fn get_or_spawn(
         &self,
         req: &CliInvokeRequest,
         sandbox: &CliSandbox,
         key: &WarmWorkerKey,
     ) -> WireResult<Arc<Slot>> {
-        // Serialize per-account handoffs so policy/workspace changes retire the old idle process before spawning.
-        let handoff = self.lock_account_handoff(key.account_id).await;
+        // Serialize per-account handoffs for single-concurrency accounts so policy/workspace
+        // changes retire the old idle process before spawning; multi-concurrency accounts
+        // serialize only within the same WarmOwner so concurrent slots do not stall each other.
+        let handoff = if req.account.max_concurrency > 1 {
+            self.lock_owner_handoff(key.account_id, key.owner.clone())
+                .await
+        } else {
+            self.lock_account_handoff(key.account_id).await
+        };
         let caller_fence = req.lease.fence();
         let stale: Vec<_> = self
             .entries
@@ -479,8 +508,13 @@ impl WarmWorkerRegistry {
                     record_identity(db, &req.lease.fence(), &child).await?;
                 }
                 let mut wire = Wire::attach(&mut child, worker_sandbox.max_result_artifact_bytes)?;
+                let host_cwd = worker_sandbox
+                    .host_binary
+                    .is_some()
+                    .then(|| isolated_creds.as_ref().map(|g| g.path()))
+                    .flatten();
                 let thread = if req.account.provider == ProviderKind::Codex {
-                    Some(codex::start_thread(&mut wire, req).await?)
+                    Some(codex::start_thread(&mut wire, req, host_cwd).await?)
                 } else {
                     None
                 };
@@ -620,7 +654,20 @@ impl WarmWorkerRegistry {
             if worker.session_scoped {
                 worker.deadline = started + remaining(req);
             }
-            let turn_prompt = resolve_turn_prompt(req);
+            let turn_prompt = {
+                let prompt = resolve_turn_prompt(req);
+                if worker.sandbox.host_binary.is_some()
+                    && let Some(host_ws) = worker.isolated_creds.as_ref()
+                {
+                    rewrite_host_paths(
+                        &prompt,
+                        &host_ws.path().to_string_lossy(),
+                        &worker.sandbox.out_dir.to_string_lossy(),
+                    )
+                } else {
+                    prompt
+                }
+            };
             let _active_turn = ActiveTurnGuard::enter(&slot);
             // The workspace identity calculation reads every attachment. Start
             // only after it, and never attribute another job's mount to this one.
@@ -652,11 +699,17 @@ impl WarmWorkerRegistry {
                         }
                         return Err(err);
                     }
+                    let mut agy_tools = agy::AgyStreamToolTracker::default();
                     loop {
                         match worker.wire.read_or_agy_error().await {
                             Ok(Ok(event)) => {
+                                agy_tools.observe_event(&event);
                                 if event["event"] == "result" {
-                                    return agy::parse(req, &event);
+                                    let mut parsed = agy::parse(req, &event)?;
+                                    if parsed.tool_calls_count.is_none() {
+                                        parsed.tool_calls_count = agy_tools.resolved_count();
+                                    }
+                                    return Ok(parsed);
                                 }
                                 if event["event"] == "error"
                                     || event["type"] == "error"
@@ -936,7 +989,9 @@ impl WarmWorkerRegistry {
             .collect();
         let mut result = Ok(());
         for (key, slot) in slots {
-            let _handoff = self.lock_account_handoff(key.account_id).await;
+            let _handoff = self
+                .lock_owner_handoff(key.account_id, key.owner.clone())
+                .await;
             if let Err(e) = self.retire_idle(&key, &slot).await {
                 result = Err(e);
             }
@@ -960,7 +1015,9 @@ impl WarmWorkerRegistry {
             .collect();
         let mut result = Ok(());
         for (key, slot) in slots {
-            let _handoff = self.lock_account_handoff(key.account_id).await;
+            let _handoff = self
+                .lock_owner_handoff(key.account_id, key.owner.clone())
+                .await;
             if let Err(e) = self.retire_idle(&key, &slot).await {
                 result = Err(e);
             }
@@ -1142,6 +1199,52 @@ done
         let first = registry.invoke(&req, &sandbox).await?;
         assert_eq!(first.tool_calls_count, Some(1));
         assert_eq!(first.read_attachment_ids, Some(vec![id]));
+        let second = registry.invoke(&req, &sandbox).await?;
+        assert_eq!(second.tool_calls_count, Some(0));
+        assert_eq!(second.read_attachment_ids, Some(vec![]));
+        registry.shutdown_all().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn warm_agy_counts_stream_step_update_tools_when_usage_omits_tool_calls_count()
+    -> TestResult {
+        let script = r#"
+while IFS= read -r line; do
+  [ -z "$line" ] && continue
+  printf '{"event":"init","init":{"conversation_id":"c1"}}\n'
+  printf '{"event":"step_update","step_update":{"conversation_id":"c1","step_index":0,"state":"DONE","step_type":"user_input"}}\n'
+  if [ -z "${seen:-}" ]; then
+    cat "$WORKSPACE_MOUNT/raw/doc.txt" >/dev/null
+    seen=1
+    printf '{"event":"step_update","step_update":{"conversation_id":"c1","step_index":1,"state":"ACTIVE","step_type":"tool","tool_name":"read_file"}}\n'
+    printf '{"event":"step_update","step_update":{"conversation_id":"c1","step_index":1,"state":"DONE","step_type":"tool","tool_name":"read_file"}}\n'
+    printf '{"event":"step_update","step_update":{"conversation_id":"c1","step_index":2,"state":"DONE","step_type":"tool","tool_name":"grep_search"}}\n'
+  else
+    printf '{"event":"step_update","step_update":{"conversation_id":"c1","step_index":1,"state":"DONE","step_type":"planner_response"}}\n'
+  fi
+  printf '{"event":"result","result":{"conversation_id":"c1","status":"SUCCESS","response":"ok","usage":{"input_tokens":10,"output_tokens":5}}}\n'
+done
+"#;
+        let (_root, sandbox, req) = test_harness(script, None)?;
+        let dir = &req.job_ctx.snapshot_dir;
+        fs::create_dir(dir.join("raw"))?;
+        fs::write(dir.join("raw/doc.txt"), "test")?;
+        let id = uuid::Uuid::new_v4();
+        fs::write(
+            dir.join("manifest.json"),
+            serde_json::json!({
+                "job_id": req.job_ctx.job_id.0,
+                "files": [{"file_id": id, "raw_path": "/workspace/raw/doc.txt", "size_bytes": 4, "sha256": "abc"}],
+                "normalized_artifacts": []
+            })
+            .to_string(),
+        )?;
+        let registry = WarmWorkerRegistry::new(Duration::from_secs(30));
+        let first = registry.invoke(&req, &sandbox).await?;
+        assert_eq!(first.tool_calls_count, Some(2));
+        assert_eq!(first.read_attachment_ids, Some(vec![id]));
+
         let second = registry.invoke(&req, &sandbox).await?;
         assert_eq!(second.tool_calls_count, Some(0));
         assert_eq!(second.read_attachment_ids, Some(vec![]));

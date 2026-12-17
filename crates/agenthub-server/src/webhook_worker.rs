@@ -1,4 +1,10 @@
-use std::{fmt, io, net::SocketAddr, path::Path, sync::Arc, time::Duration};
+use std::{
+    fmt, io,
+    net::{IpAddr, SocketAddr},
+    path::Path,
+    sync::Arc,
+    time::Duration,
+};
 
 use agenthub_auth::secrets::{RedactedString, resolve_secret_ref};
 use agenthub_core::config::WebhookConfig;
@@ -199,11 +205,19 @@ fn is_host_allowed(host: &str, config: &WebhookConfig) -> bool {
         || matches_suffix(host, &config.allowed_host_suffixes)
 }
 
+fn is_internal_ip(ip: IpAddr, allowed_internal_hosts: &[String]) -> bool {
+    let raw = ip.to_string();
+    match ip {
+        IpAddr::V4(_) => is_internal_host(&raw, allowed_internal_hosts),
+        IpAddr::V6(_) => {
+            is_internal_host(&raw, allowed_internal_hosts)
+                || is_internal_host(&format!("[{raw}]"), allowed_internal_hosts)
+        }
+    }
+}
+
 pub fn validate_url(value: &str, config: &WebhookConfig) -> Result<Url, DeliveryError> {
     let url = Url::parse(value).map_err(|_| DeliveryError::Blocked)?;
-    let Some(Host::Domain(host)) = url.host() else {
-        return Err(DeliveryError::Blocked);
-    };
     let scheme_allowed = match url.scheme() {
         "https" => true,
         "http" => config.allow_private_destinations && config.allow_http_for_private,
@@ -214,10 +228,33 @@ pub fn validate_url(value: &str, config: &WebhookConfig) -> Result<Url, Delivery
         || !url.username().is_empty()
         || url.password().is_some()
         || url.fragment().is_some()
-        || host.ends_with('.')
-        || !is_host_allowed(host, config)
     {
         return Err(DeliveryError::Blocked);
+    }
+    let require_private = url.scheme() == "http";
+    match url.host() {
+        Some(Host::Domain(host)) => {
+            if host.ends_with('.') || !is_host_allowed(host, config) {
+                return Err(DeliveryError::Blocked);
+            }
+        }
+        Some(Host::Ipv4(ip)) => {
+            let ip = IpAddr::V4(ip);
+            if !is_internal_ip(ip, &config.allowed_internal_hosts)
+                || !ip_allowed(ip, config.allow_private_destinations, require_private)
+            {
+                return Err(DeliveryError::Blocked);
+            }
+        }
+        Some(Host::Ipv6(ip)) => {
+            let ip = IpAddr::V6(ip);
+            if !is_internal_ip(ip, &config.allowed_internal_hosts)
+                || !ip_allowed(ip, config.allow_private_destinations, require_private)
+            {
+                return Err(DeliveryError::Blocked);
+            }
+        }
+        None => return Err(DeliveryError::Blocked),
     }
     Ok(url)
 }
@@ -247,12 +284,16 @@ fn validate_resolved_addrs(
 }
 
 async fn resolve(url: &Url, config: &WebhookConfig) -> Result<Vec<SocketAddr>, DeliveryError> {
-    let host = url.host_str().ok_or(DeliveryError::Blocked)?;
     let port = url.port_or_known_default().ok_or(DeliveryError::Blocked)?;
-    let addrs: Vec<_> = tokio::net::lookup_host((host, port))
-        .await
-        .map_err(|_| DeliveryError::Network)?
-        .collect();
+    let addrs: Vec<_> = match url.host() {
+        Some(Host::Domain(host)) => tokio::net::lookup_host((host, port))
+            .await
+            .map_err(|_| DeliveryError::Network)?
+            .collect(),
+        Some(Host::Ipv4(ip)) => vec![SocketAddr::new(IpAddr::V4(ip), port)],
+        Some(Host::Ipv6(ip)) => vec![SocketAddr::new(IpAddr::V6(ip), port)],
+        None => return Err(DeliveryError::Blocked),
+    };
     validate_resolved_addrs(url, &addrs, config)?;
     Ok(addrs)
 }
@@ -887,6 +928,60 @@ mod tests {
             assert_eq!(status, StatusCode::NO_CONTENT);
         }
         assert_eq!(hits.load(Ordering::SeqCst), 2);
+        server.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn allows_allowlisted_loopback_ipv4_literal_and_rejects_disallowed_ips() -> TestResult {
+        let mut cfg = WebhookConfig {
+            allowed_internal_hosts: vec!["127.0.0.1".into()],
+            allow_private_destinations: true,
+            allow_http_for_private: true,
+            request_timeout_secs: 5,
+            ..WebhookConfig::default()
+        };
+        assert!(validate_url("http://127.0.0.1:8080/api/agenthub/v1/webhook", &cfg).is_ok());
+        assert_eq!(
+            validate_url("http://169.254.169.254/latest/meta-data", &cfg),
+            Err(DeliveryError::Blocked)
+        );
+        cfg.allowed_internal_hosts.push("169.254.169.254".into());
+        cfg.allowed_internal_hosts.push("8.8.8.8".into());
+        assert_eq!(
+            validate_url("http://169.254.169.254/latest/meta-data", &cfg),
+            Err(DeliveryError::Blocked)
+        );
+        assert_eq!(
+            validate_url("http://8.8.8.8/webhook", &cfg),
+            Err(DeliveryError::Blocked)
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = hits.clone();
+        let router = axum::Router::new().route(
+            "/api/agenthub/v1/webhook",
+            axum::routing::post(move || {
+                let hits = hits_clone.clone();
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    axum::http::StatusCode::NO_CONTENT
+                }
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, router).await });
+
+        let ip_url = format!("http://127.0.0.1:{port}/api/agenthub/v1/webhook");
+        assert!(validate_registration(&ip_url, &cfg).await.is_ok());
+        let transport = HttpsTransport::new(cfg)?;
+        let status = transport
+            .send(&ip_url, "t=1,v1=00", br#"{"status":"COMPLETED"}"#.to_vec())
+            .await
+            .map_err(|err| format!("ip delivery failed: {err:?}"))?;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
         server.abort();
         Ok(())
     }

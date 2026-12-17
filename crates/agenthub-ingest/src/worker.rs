@@ -654,14 +654,28 @@ async fn run_worker_process(
     let (status, stderr_bytes) = result?;
     if !status.success() {
         let stderr_text = String::from_utf8_lossy(&stderr_bytes);
-        let snippet = stderr_text.trim();
-        return Err(IngestError::invalid(if snippet.is_empty() {
+        return Err(classify_worker_exit(status, &stderr_text));
+    }
+    Ok(())
+}
+
+fn classify_worker_exit(status: std::process::ExitStatus, stderr_text: &str) -> IngestError {
+    let snippet = stderr_text.trim();
+    if snippet.contains("ingest_limit_exceeded") {
+        return IngestError::Limit("ingest_limit_exceeded");
+    }
+    if snippet.contains("ingest_profile_unavailable") {
+        return IngestError::profile_unavailable(if snippet.is_empty() {
             format!("ingest worker failed ({status})")
         } else {
             format!("ingest worker failed ({status}): {snippet}")
-        }));
+        });
     }
-    Ok(())
+    IngestError::invalid(if snippet.is_empty() {
+        format!("ingest worker failed ({status})")
+    } else {
+        format!("ingest worker failed ({status}): {snippet}")
+    })
 }
 
 async fn read_log_tail(input: impl tokio::io::AsyncRead + Unpin) -> io::Result<Vec<u8>> {
@@ -753,5 +767,41 @@ mod tests {
         manifest.normalized_artifacts[0].kind = ArtifactKind::PdfTablesHtml;
         assert!(verify_worker_manifest(&manifest, &spec, &registry, &normalizers).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn classify_worker_exit_preserves_limit_and_profile_errors() {
+        #[cfg(unix)]
+        let status = {
+            use std::os::unix::process::ExitStatusExt;
+            std::process::ExitStatus::from_raw(1 << 8)
+        };
+        #[cfg(windows)]
+        let status = {
+            use std::os::windows::process::ExitStatusExt;
+            std::process::ExitStatus::from_raw(1)
+        };
+
+        assert!(matches!(
+            classify_worker_exit(
+                status,
+                "Error: Custom { kind: Other, error: \"ingest_limit_exceeded\" }"
+            ),
+            IngestError::Limit("ingest_limit_exceeded")
+        ));
+        assert!(matches!(
+            classify_worker_exit(
+                status,
+                "Error: Custom { kind: Other, error: \"ingest_profile_unavailable\" }"
+            ),
+            IngestError::ProfileUnavailable(_)
+        ));
+        assert!(matches!(
+            classify_worker_exit(
+                status,
+                "Error: Custom { kind: Other, error: \"ingest_invalid_input\" }"
+            ),
+            IngestError::Invalid(_)
+        ));
     }
 }
