@@ -382,7 +382,8 @@ static SHARED_INOTIFY: Mutex<Option<SharedInotify>> = Mutex::new(None);
 impl SharedInotify {
     fn new() -> io::Result<Self> {
         use rustix::fs::inotify::{self, CreateFlags};
-        let fd = inotify::init(CreateFlags::CLOEXEC | CreateFlags::NONBLOCK).map_err(io::Error::from)?;
+        let fd =
+            inotify::init(CreateFlags::CLOEXEC | CreateFlags::NONBLOCK).map_err(io::Error::from)?;
         Ok(Self {
             fd,
             next_turn_id: 1,
@@ -475,7 +476,8 @@ impl AttachmentReads {
                 return None;
             }
         };
-        let mut watch_targets = Vec::with_capacity(manifest.files.len() + manifest.normalized_artifacts.len());
+        let mut watch_targets =
+            Vec::with_capacity(manifest.files.len() + manifest.normalized_artifacts.len());
         let paths = manifest
             .files
             .into_iter()
@@ -672,7 +674,8 @@ mod attachment_tests {
     }
 
     #[test]
-    fn shared_inotify_scales_past_user_instance_limit_and_isolates_concurrent_turns() -> io::Result<()> {
+    fn shared_inotify_scales_past_user_instance_limit_and_isolates_concurrent_turns()
+    -> io::Result<()> {
         let dir = tempfile::tempdir()?;
         let root = dir.path();
         let mut watches = Vec::new();
@@ -692,8 +695,9 @@ mod attachment_tests {
                 "normalized_artifacts": [{"source_file_id": id, "path": "/workspace/normalized/doc.json", "sha256": "y"}]
             });
             fs::write(snap.join("manifest.json"), manifest.to_string())?;
-            let watch = AttachmentReads::start(&snap)
-                .ok_or_else(|| invalid("shared inotify watch should succeed beyond max_user_instances=128"))?;
+            let watch = AttachmentReads::start(&snap).ok_or_else(|| {
+                invalid("shared inotify watch should succeed beyond max_user_instances=128")
+            })?;
             if idx % 2 == 0 {
                 fs::read(&norm_file)?;
             }
@@ -701,7 +705,9 @@ mod attachment_tests {
             ids.push(id);
         }
         for (idx, watch) in watches.into_iter().enumerate() {
-            let observed = watch.finish().ok_or_else(|| invalid("watch finish returned None"))?;
+            let observed = watch
+                .finish()
+                .ok_or_else(|| invalid("watch finish returned None"))?;
             if idx % 2 == 0 {
                 assert_eq!(observed, vec![ids[idx]]);
             } else {

@@ -48,6 +48,7 @@ jobs:
         with:
           filters: |
             rust:
+              - ".cargo/**"
               - "crates/**"
               - "Cargo.toml"
               - "Cargo.lock"
@@ -64,6 +65,7 @@ jobs:
               - "plan/examples/**"
               - ".github/**"
             docker:
+              - ".cargo/**"
               - "crates/**"
               - "Cargo.toml"
               - "Cargo.lock"
@@ -146,18 +148,20 @@ jobs:
         with:
           tool: cargo-deny@0.22.3,cargo-machete@0.10.1
       # Advisories, yanked crates, licenses, bans and sources from deny.toml.
-      - run: cargo deny check
+      - run: cargo deny --locked check
       - run: cargo machete
       # The pack and core builds must not pull optional parsers or runtime crates.
       - name: Dependency graph isolation
         run: |
           set -euo pipefail
           dep_absent() {
-            local package=$1 flags=$2 pattern=$3
+            local package=$1 flags=$2 pattern=$3 dependencies
             local -a args=()
             read -ra args <<< "$flags"
-            if cargo tree --locked -p "$package" "${args[@]}" -e normal --prefix none --format '{p}' \
-              | awk '{print $1}' | grep -qxE "$pattern"; then
+            # Keep cargo failures outside the conditional and consume the full tree.
+            dependencies=$(cargo tree --locked -p "$package" "${args[@]}" -e normal --prefix none --format '{p}' \
+              | awk '{print $1}')
+            if grep -qxE "$pattern" <<< "$dependencies"; then
               echo "::error::$package $flags depends on $pattern"
               return 1
             fi
@@ -206,10 +210,10 @@ jobs:
           packages: bubblewrap poppler-utils
           check-bwrap: "true"
           cache-key: test
+      - name: Unit tests and embedded SQLx migration checks (no database)
+        run: cargo test --locked -p agenthub-db --lib
       - run: cargo test --locked -p agenthub-server --no-default-features
       - run: cargo test --locked --workspace --all-features --exclude agenthub-db
-      - run: cargo test --locked -p agenthub-db --lib
-      - run: cargo test --locked -p agenthub-server --test schema_examples
 
   integration-tests:
     name: test (PostgreSQL 17 and E2E)
@@ -221,15 +225,15 @@ jobs:
       contents: read
     services:
       postgres:
-        image: postgres:17-alpine
+        image: postgres:17.12@sha256:97fb53376be3e4fb1a8a61421daa69dcc3bf2fa39bda3259f5245f9a455af1a9
         env:
           POSTGRES_DB: agenthub_test
           POSTGRES_USER: agenthub
           POSTGRES_PASSWORD: agenthub_test_password
         ports:
-          - 5432:5432
+          - 127.0.0.1:5432:5432
         options: >-
-          --health-cmd pg_isready
+          --health-cmd "pg_isready -U agenthub -d agenthub_test"
           --health-interval 5s
           --health-timeout 5s
           --health-retries 10

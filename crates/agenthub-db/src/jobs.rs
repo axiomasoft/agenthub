@@ -29,7 +29,16 @@ pub async fn create_job_idempotent(
     manifest: &str,
     max_concurrent_jobs: i64,
 ) -> Result<CreateOutcome, DbError> {
-    create_job_idempotent_with_priority(pool, job, request_sha256, node_id, manifest, max_concurrent_jobs, 0).await
+    create_job_idempotent_with_priority(
+        pool,
+        job,
+        request_sha256,
+        node_id,
+        manifest,
+        max_concurrent_jobs,
+        0,
+    )
+    .await
 }
 
 pub async fn create_job_idempotent_with_priority(

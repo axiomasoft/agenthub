@@ -372,6 +372,54 @@ mod tests {
     }
 
     #[test]
+    fn doc_read_mcp_binds_the_snapshot_and_only_the_enabled_tools() -> TestResult {
+        use crate::warm_registry::WarmWorkerKey;
+        let snapshot = tempfile::tempdir()?;
+        let mut req = codex_request(snapshot.path().to_path_buf(), None)?;
+        let mut args = Vec::new();
+        configure_document_reader(&req, &mut args, None)?;
+        assert!(args.is_empty());
+
+        req.compiled_preset.allowed_tools = vec!["view_file".into()];
+        for (alias, root) in [
+            (None, "/workspace"),
+            (
+                Some("/view with spaces"),
+                snapshot.path().to_str().ok_or("snapshot path")?,
+            ),
+        ] {
+            args.clear();
+            configure_document_reader(&req, &mut args, alias)?;
+            assert_eq!(args.len(), 2);
+            assert_eq!(args[0], "-c");
+            let encoded = args[1]
+                .strip_prefix(r#"mcp_servers={agenthub={command="/usr/bin/python3",args="#)
+                .and_then(|value| value.strip_suffix(",required=true}}"))
+                .ok_or("missing required document reader")?;
+            let argv: Vec<String> = serde_json::from_str(encoded)?;
+            assert_eq!(argv[..5], ["-I", "-S", "-B", "-u", "-c"]);
+            assert_eq!(argv[5], include_str!("codex_documents.py"));
+            assert_eq!(
+                argv[6..],
+                [root, alias.unwrap_or("/workspace"), "view_file"]
+            );
+        }
+
+        for (provider, policy) in [
+            (ProviderKind::Codex, SandboxPolicy::WorkspaceCompute),
+            (ProviderKind::Claude, SandboxPolicy::DocRead),
+        ] {
+            req.compiled_preset.provider = provider;
+            req.compiled_preset.sandbox_policy = policy;
+            args.clear();
+            configure_document_reader(&req, &mut args, None)?;
+            assert!(args.is_empty());
+            assert!(WarmWorkerKey::from(&req).document_snapshot.is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn counts_only_cli_items_not_model_output() -> TestResult {
         let dir = tempfile::tempdir()?;
         let req = codex_request(dir.path().to_path_buf(), None)?;

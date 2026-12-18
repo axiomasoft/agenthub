@@ -207,6 +207,28 @@ fn core_and_pack_images_ship_matching_configuration() -> Result<(), Box<dyn std:
 }
 
 #[test]
+fn cli_account_slot_limit_is_optional_and_bounded() -> Result<(), toml::de::Error> {
+    use agenthub_core::config::DeclarativeAccountConfig;
+    let account = "email_label = 'fixture'\nprovider = 'codex'\n";
+    let parse =
+        |extra: &str| toml::from_str::<DeclarativeAccountConfig>(&format!("{account}{extra}"));
+    assert_eq!(parse("")?.max_concurrency, None);
+    for limit in 1..=8 {
+        assert_eq!(
+            parse(&format!("max_concurrency = {limit}"))?.max_concurrency,
+            Some(limit)
+        );
+    }
+    for invalid in ["-1", "0", "9", "1.5", "'2'"] {
+        assert!(
+            parse(&format!("max_concurrency = {invalid}")).is_err(),
+            "{invalid}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn server_config_validates_positive_max_concurrent_workers() -> Result<(), toml::de::Error> {
     let with_custom = EXAMPLE_CONFIG.replace(
         "max_request_body_bytes = 115343360",

@@ -347,17 +347,26 @@ pub async fn preflight(
                     } else {
                         (
                             false,
-                            Some(format!("host binary is not executable: {}", host_bin.display())),
+                            Some(format!(
+                                "host binary is not executable: {}",
+                                host_bin.display()
+                            )),
                         )
                     }
                 }
                 Ok(_) => (
                     false,
-                    Some(format!("host binary is not a regular file: {}", host_bin.display())),
+                    Some(format!(
+                        "host binary is not a regular file: {}",
+                        host_bin.display()
+                    )),
                 ),
                 Err(e) => (
                     false,
-                    Some(format!("host binary unavailable ({}): {e}", host_bin.display())),
+                    Some(format!(
+                        "host binary unavailable ({}): {e}",
+                        host_bin.display()
+                    )),
                 ),
             };
             for policy in [SandboxPolicy::DocRead, SandboxPolicy::WorkspaceCompute] {

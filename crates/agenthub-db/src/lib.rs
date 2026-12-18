@@ -105,6 +105,39 @@ mod tests {
     type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
     #[tokio::test]
+    async fn embedded_migrations_match_the_ordered_sql_files() -> TestResult {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../migrations");
+        let disk = Migrator::new(dir.as_path()).await?;
+        let files = std::fs::read_dir(dir)?
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "sql"))
+            .count();
+        assert_eq!(files, disk.iter().len(), "SQL file ignored by sqlx");
+        assert_eq!(files, MIGRATOR.iter().len(), "stale embedded migrations");
+        assert!(
+            MIGRATOR
+                .iter()
+                .any(|m| m.version == 8 && m.description == "cli account concurrency")
+        );
+        for (index, (embedded, source)) in MIGRATOR.iter().zip(disk.iter()).enumerate() {
+            assert_eq!(
+                embedded.version,
+                index as i64 + 1,
+                "duplicate or missing migration"
+            );
+            assert_eq!(embedded.version, source.version);
+            assert_eq!(embedded.description, source.description);
+            assert_eq!(
+                embedded.checksum, source.checksum,
+                "migration {}",
+                source.version
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn dedicated_listener_uses_separate_options_without_borrowing_from_app_pool() -> TestResult
     {
         let app_pool = PgPoolOptions::new().max_connections(2).connect_lazy(

@@ -126,7 +126,7 @@ curl -s http://127.0.0.1:8080/readyz | jq
 
 Для локального запуска с хостовыми CLI (`agy` и др.) используется `config/agenthub.host.toml`:
 
-- `bind_addr = "0.0.0.0:8095"` (из Docker-контейнеров `agelto` доступен как `AGENTHUB_BASE_URL=http://172.20.0.1:8095`).
+- При `bind_addr = "0.0.0.0:8095"` укажите в контейнере клиента адрес хоста в его Docker-сети, например `AGENTHUB_BASE_URL=http://172.20.0.1:8095`.
 - В секции провайдера задаётся `execution_mode = "host"` и `binary_path` до локального CLI (например, `/home/vostrikov/.local/bin/agy`).
 - Запуск: `AGENTHUB_CONFIG_FILE=config/agenthub.host.toml cargo run -p agenthub-server` (или собранный бинарник `agenthub-server`).
 
@@ -333,12 +333,12 @@ CI описан в [`.github/workflows/ci.yml`](.github/workflows/ci.yml) как
 cargo fmt --all --check
 cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 cargo clippy --locked -p agenthub-server --no-default-features --all-targets -- -D warnings
-cargo deny check && cargo machete
+cargo deny --locked check && cargo machete
 
+# Сверка встроенных миграций SQLx с файлами без подключения к БД
+cargo test --locked -p agenthub-db --lib
 cargo test --locked -p agenthub-server --no-default-features
 cargo test --locked --workspace --all-features --exclude agenthub-db
-cargo test --locked -p agenthub-db --lib
-cargo test --locked -p agenthub-server --test schema_examples
 
 # Интеграционные тесты с PostgreSQL 17:
 export TEST_DATABASE_URL=postgres://agenthub:password@127.0.0.1:5432/agenthub_test

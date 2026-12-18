@@ -1516,7 +1516,9 @@ exec bash "$dir/bundle/cli" "$@"
 
         let leases = Arc::new(crate::journal::TestLeaseTable::with_limit(2));
         let registry = Arc::new(WarmWorkerRegistry::new(Duration::from_secs(30)));
-        let make_provider = |snapshot: std::path::PathBuf, eph_home: std::path::PathBuf, tag: &str| {
+        let make_provider = |snapshot: std::path::PathBuf,
+                             eph_home: std::path::PathBuf,
+                             tag: &str| {
             let job = Arc::new(crate::test_fixtures::job_context(
                 tenant,
                 snapshot,
@@ -1609,7 +1611,10 @@ exec bash "$dir/bundle/cli" "$@"
             .await
             .map_err(|_| "timeout waiting for t2")???;
         assert_eq!(resp2.content, "JOB_2");
-        assert!(!t1.is_finished(), "job 1 must remain active while job 2 runs concurrently");
+        assert!(
+            !t1.is_finished(),
+            "job 1 must remain active while job 2 runs concurrently"
+        );
 
         fs::write(&turn1_gate, "go")?;
         let resp1 = tokio::time::timeout(Duration::from_secs(2), t1)

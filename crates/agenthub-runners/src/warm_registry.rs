@@ -310,6 +310,7 @@ impl Drop for Worker {
         }
     }
 }
+#[derive(Default)]
 struct Slot {
     worker: Mutex<Option<Worker>>,
     retired: CancellationToken,
@@ -451,18 +452,7 @@ impl WarmWorkerRegistry {
             self.retire_idle_with_fence(key, &old_slot, Some(&caller_fence))
                 .await?;
         }
-        let slot = self
-            .entries
-            .entry(key.clone())
-            .or_insert_with(|| {
-                Arc::new(Slot {
-                    worker: Mutex::new(None),
-                    retired: CancellationToken::new(),
-                    active_turn: AtomicBool::new(false),
-                    turn_idle: Notify::new(),
-                })
-            })
-            .clone();
+        let slot = self.entries.entry(key.clone()).or_default().clone();
         drop(handoff);
         let mut guard = slot.worker.lock().await;
         if slot.retired.is_cancelled() {
@@ -1141,6 +1131,34 @@ exec bash "$dir/bundle/cli" "$@"
             quota_scope_id: "scope-gemini".into(),
         };
         Ok((root, sandbox, req))
+    }
+
+    #[tokio::test]
+    async fn retiring_an_active_slot_cannot_evict_its_replacement() -> TestResult {
+        let (_root, sandbox, req) = test_harness("exit 0", None)?;
+        let key = WarmWorkerKey::for_request(&req, &sandbox);
+        let registry = WarmWorkerRegistry::new(Duration::from_secs(30));
+        let old = Arc::new(Slot::default());
+        registry.entries.insert(key.clone(), old.clone());
+        let turn = ActiveTurnGuard::enter(&old);
+        let retirement = registry.retire_idle(&key, &old);
+        tokio::pin!(retirement);
+        assert!(futures::poll!(&mut retirement).is_pending());
+        assert!(!old.retired.is_cancelled());
+
+        let replacement = Arc::new(Slot::default());
+        registry.entries.insert(key.clone(), replacement.clone());
+        drop(turn);
+        timeout(Duration::from_secs(1), retirement).await??;
+        assert!(old.retired.is_cancelled());
+        assert!(!replacement.retired.is_cancelled());
+        assert!(
+            registry
+                .entries
+                .get(&key)
+                .is_some_and(|s| Arc::ptr_eq(&s, &replacement))
+        );
+        Ok(())
     }
 
     #[test]

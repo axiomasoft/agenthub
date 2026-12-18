@@ -745,6 +745,31 @@ mod tests {
     }
 
     #[test]
+    fn loopback_http_requires_both_flags_and_an_exact_host() {
+        for private in [false, true] {
+            for http in [false, true] {
+                for host in ["127.0.0.1", "::1", "[::1]"] {
+                    let cfg = WebhookConfig {
+                        allowed_internal_hosts: vec![host.into()],
+                        allow_private_destinations: private,
+                        allow_http_for_private: http,
+                        ..WebhookConfig::default()
+                    };
+                    let literal = if host == "::1" { "[::1]" } else { host };
+                    for (scheme, allowed) in [("http", private && http), ("https", private)] {
+                        let url = format!("{scheme}://{literal}:8080/events");
+                        assert_eq!(validate_url(&url, &cfg).is_ok(), allowed, "{url}");
+                    }
+                    assert_eq!(
+                        validate_url("http://127.0.0.2/events", &cfg),
+                        Err(DeliveryError::Blocked)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn validate_url_allows_internal_docker_http_and_rejects_public_or_disallowed() {
         let docker_cfg = docker_webhook_config();
         assert!(validate_url("http://app/api/agenthub/v1/webhook", &docker_cfg).is_ok());
