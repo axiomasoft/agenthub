@@ -357,6 +357,7 @@ struct Payload<'a> {
     event_id: Uuid,
     job_id: Uuid,
     status: &'a str,
+    connection_id: &'a str,
 }
 
 pub struct WebhookOutboxWorker {
@@ -686,6 +687,7 @@ impl WebhookOutboxWorker {
         let body = serde_json::to_vec(&Payload {
             event_id: d.event_id,
             job_id: d.job_id,
+            connection_id: &d.connection_id,
             status,
         })
         .map_err(|_| DeliveryError::Blocked)?;
@@ -701,16 +703,19 @@ impl WebhookOutboxWorker {
         } else {
             resolve_secret_ref(&d.signing_secret_ref).map_err(|_| DeliveryError::Blocked)?
         };
-        let mut mac = Hmac::<Sha256>::new_from_slice(secret.expose().as_bytes())
-            .map_err(|_| DeliveryError::Blocked)?;
-        mac.update(format!("{timestamp}.").as_bytes());
-        mac.update(&body);
-        let signature = format!(
-            "t={timestamp},v1={}",
-            hex::encode(mac.finalize().into_bytes())
-        );
+        let signature = signature(timestamp, &body, secret.expose().as_bytes())?;
         self.transport.send(&d.url, &signature, body).await
     }
+}
+
+fn signature(timestamp: i64, body: &[u8], secret: &[u8]) -> Result<String, DeliveryError> {
+    let mut mac = Hmac::<Sha256>::new_from_slice(secret).map_err(|_| DeliveryError::Blocked)?;
+    mac.update(format!("{timestamp}.").as_bytes());
+    mac.update(body);
+    Ok(format!(
+        "t={timestamp},v1={}",
+        hex::encode(mac.finalize().into_bytes())
+    ))
 }
 
 pub async fn validate_registration(
@@ -733,6 +738,27 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+    #[test]
+    fn shared_connection_vector() -> TestResult {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/agenthub-webhook.json"))?;
+        let body = serde_json::to_vec(&Payload {
+            event_id: Uuid::parse_str("11111111-1111-4111-8111-111111111111")?,
+            job_id: Uuid::parse_str("22222222-2222-4222-8222-222222222222")?,
+            status: "COMPLETED",
+            connection_id: "alpha",
+        })?;
+        assert_eq!(std::str::from_utf8(&body)?, fixture["body"]);
+        let sign = |bytes| {
+            signature(1800000000, bytes, b"shared-synthetic-webhook-secret")
+                .map_err(|_| "signature failed")
+        };
+        assert_eq!(sign(&body)?, fixture["signature"]);
+        let changed = std::str::from_utf8(&body)?.replace("alpha", "beta");
+        assert_ne!(sign(changed.as_bytes())?, fixture["signature"]);
+        Ok(())
+    }
 
     fn docker_webhook_config() -> WebhookConfig {
         WebhookConfig {

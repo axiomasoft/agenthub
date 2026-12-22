@@ -45,6 +45,7 @@ pub struct Delivery {
     pub claimed_by: String,
     pub claim_expires_at: DateTime<Utc>,
     pub url: String,
+    pub connection_id: String,
     pub signing_secret_ref: String,
 }
 
@@ -58,14 +59,14 @@ pub async fn claim_pending_batch(
         return Err(DbError::Invalid("claim TTL or batch size"));
     }
     let mut tx = begin(pool).await?;
-    let sql = "WITH batch AS (SELECT o.event_id,e.url,e.signing_secret_ref FROM webhook_outbox o
+    let sql = "WITH batch AS (SELECT o.event_id,e.url,e.connection_id,e.signing_secret_ref FROM webhook_outbox o
         JOIN webhook_endpoints e ON e.id=o.endpoint_id WHERE
         ((o.status='PENDING' AND o.next_attempt_at<=clock_timestamp()) OR
         (o.status='DELIVERING' AND o.claim_expires_at<=clock_timestamp())) ORDER BY o.next_attempt_at,o.event_id
         LIMIT $1 FOR UPDATE OF o SKIP LOCKED)
         UPDATE webhook_outbox o SET status='DELIVERING',attempts=o.attempts+1,claimed_by=$2,
         claim_expires_at=clock_timestamp()+make_interval(secs=>$3::int) FROM batch WHERE o.event_id=batch.event_id
-        RETURNING o.*,batch.url,batch.signing_secret_ref";
+        RETURNING o.*,batch.url,batch.connection_id,batch.signing_secret_ref";
     let batch = sqlx::query_as(sql)
         .bind(limit)
         .bind(worker)
@@ -167,16 +168,27 @@ pub async fn register_managed_endpoint(
     url: &str,
     secret: &str,
 ) -> Result<Uuid, DbError> {
+    register_bound_endpoint(pool, tenant, url, secret, "default").await
+}
+
+pub async fn register_bound_endpoint(
+    pool: &PgPool,
+    tenant: agenthub_core::TenantId,
+    url: &str,
+    secret: &str,
+    connection_id: &str,
+) -> Result<Uuid, DbError> {
     let id = Uuid::new_v4();
     let reference = format!("db:{id}");
     let mut tx = begin(pool).await?;
     sqlx::query(
-        "INSERT INTO webhook_endpoints(id,tenant_id,url,signing_secret_ref) VALUES($1,$2,$3,$4)",
+        "INSERT INTO webhook_endpoints(id,tenant_id,url,signing_secret_ref,connection_id) VALUES($1,$2,$3,$4,$5)",
     )
     .bind(id)
     .bind(tenant.0)
     .bind(url)
     .bind(reference)
+    .bind(connection_id)
     .execute(&mut *tx)
     .await?;
     sqlx::query("INSERT INTO webhook_signing_secrets(endpoint_id,secret) VALUES($1,$2)")

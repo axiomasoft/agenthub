@@ -21,6 +21,24 @@ use crate::{
 #[serde(deny_unknown_fields)]
 pub struct Endpoint {
     url: String,
+    #[serde(default = "default_connection", deserialize_with = "connection")]
+    connection_id: String,
+}
+
+fn default_connection() -> String {
+    "default".into()
+}
+
+fn connection<'de, D: serde::Deserializer<'de>>(input: D) -> std::result::Result<String, D::Error> {
+    let value = String::deserialize(input)?;
+    if !(1..=64).contains(&value.len())
+        || !value.bytes().enumerate().all(|(i, b)| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || (i > 0 && matches!(b, b'_' | b'-'))
+        })
+    {
+        return Err(serde::de::Error::custom("invalid connection_id"));
+    }
+    Ok(value)
 }
 
 pub async fn create(
@@ -42,17 +60,20 @@ pub async fn create(
         .try_fill_bytes(&mut bytes)
         .map_err(|_| ApiError::internal())?;
     let secret = hex::encode(bytes);
-    let id = agenthub_db::outbox::register_managed_endpoint(
+    let id = agenthub_db::outbox::register_bound_endpoint(
         &app.db,
         client.0.tenant_id.into(),
         url.as_str(),
         &secret,
+        &body.connection_id,
     )
     .await?;
     Ok((
         StatusCode::CREATED,
         [(header::CACHE_CONTROL, "no-store")],
-        Json(json!({"id":id,"url":url.as_str(),"enabled":true,"signing_secret":secret})),
+        Json(
+            json!({"id":id,"url":url.as_str(),"enabled":true,"connection_id":body.connection_id,"signing_secret":secret}),
+        ),
     ))
 }
 
@@ -62,7 +83,7 @@ pub async fn list(
 ) -> Result<Json<Value>> {
     client.require(&["webhooks:manage"])?;
     let items: Vec<Value> = sqlx::query_scalar(
-        "SELECT jsonb_build_object('id',id,'url',url,'enabled',enabled,'created_at',created_at)
+        "SELECT jsonb_build_object('id',id,'url',url,'connection_id',connection_id,'enabled',enabled,'created_at',created_at)
         FROM webhook_endpoints WHERE tenant_id=$1 AND enabled ORDER BY created_at,id",
     )
     .bind(client.0.tenant_id)
@@ -92,4 +113,36 @@ pub async fn delete(
         .bind(id).execute(&mut *tx).await?;
     tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn webhook_worker_registration() -> std::result::Result<(), serde_json::Error> {
+        let endpoint = |id: Value| {
+            serde_json::from_value::<Endpoint>(
+                json!({"url":"https://example.test","connection_id":id}),
+            )
+        };
+        assert_eq!(
+            serde_json::from_value::<Endpoint>(json!({"url":"x"}))?.connection_id,
+            "default"
+        );
+        for valid in ["default", "alpha", "9_a-b", &"a".repeat(64)] {
+            assert_eq!(endpoint(json!(valid))?.connection_id, valid);
+        }
+        for invalid in [
+            json!(""),
+            json!(null),
+            json!(["a"]),
+            json!("A"),
+            json!("-a"),
+            json!("a.b"),
+            json!("a".repeat(65)),
+        ] {
+            assert!(endpoint(invalid).is_err());
+        }
+        Ok(())
+    }
 }

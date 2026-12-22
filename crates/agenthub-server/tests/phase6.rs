@@ -946,7 +946,7 @@ impl WebhookTransport for WebhookSink {
 
 #[tokio::test]
 #[ignore = "requires a PostgreSQL 17 integration fixture"]
-async fn s12_fenced_outbox_delivers_signed_three_field_events_to_two_endpoints() -> TestResult {
+async fn s12_fenced_outbox_delivers_signed_connection_events_to_two_endpoints() -> TestResult {
     let mut h = Harness::setup().await?;
     h.start().await?;
     for url in [
@@ -1027,7 +1027,8 @@ async fn s12_fenced_outbox_delivers_signed_three_field_events_to_two_endpoints()
     for (url, signature, body) in deliveries {
         assert!(!url.contains("outside"));
         let value: Value = serde_json::from_slice(&body)?;
-        assert_eq!(value.as_object().ok_or("invalid webhook payload")?.len(), 3);
+        assert_eq!(value.as_object().ok_or("invalid webhook payload")?.len(), 4);
+        assert_eq!(value["connection_id"], "default");
         assert_eq!(value["status"], "CANCELLED");
         assert_eq!(value["job_id"], job.job_id.to_string());
         let (timestamp, sig) = signature
@@ -2642,5 +2643,46 @@ async fn s11_idempotency_lookup_recovers_job_and_propagates_w3c_traceparent() ->
         None
     );
 
+    h.close().await
+}
+
+#[tokio::test]
+#[ignore = "requires a PostgreSQL 17 integration fixture"]
+async fn webhook_worker_bound_registration_roundtrip() -> TestResult {
+    let mut h = Harness::setup().await?;
+    h.config.webhooks.allow_private_destinations = true;
+    h.config.webhooks.allow_http_for_private = true;
+    h.config.webhooks.allowed_internal_hosts = vec!["127.0.0.1".into()];
+    h.start().await?;
+    for (body, expected) in [
+        (json!({"url":"http://127.0.0.1/hook"}), "default"),
+        (
+            json!({"url":"http://127.0.0.1/hook?connection=alpha","connection_id":"alpha"}),
+            "alpha",
+        ),
+    ] {
+        let response = h
+            .request(Method::POST, "/v1/webhooks")
+            .json(&body)
+            .send()
+            .await?;
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let created: Value = response.json().await?;
+        assert_eq!(created["connection_id"], expected);
+        let all: Value = h
+            .request(Method::GET, "/v1/webhooks")
+            .send()
+            .await?
+            .json()
+            .await?;
+        let row = all["data"]
+            .as_array()
+            .ok_or("missing data")?
+            .iter()
+            .find(|r| r["id"] == created["id"])
+            .ok_or("missing endpoint")?;
+        assert_eq!(row["connection_id"], expected);
+        assert!(row.get("signing_secret").is_none());
+    }
     h.close().await
 }
