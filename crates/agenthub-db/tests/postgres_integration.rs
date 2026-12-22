@@ -16,6 +16,7 @@ use chrono::{TimeDelta, Utc};
 use rust_decimal::Decimal;
 use sqlx::{
     PgPool,
+    migrate::Migrator,
     postgres::{PgConnectOptions, PgPoolOptions},
 };
 use tokio::sync::Barrier;
@@ -31,6 +32,10 @@ struct Database {
 
 impl Database {
     async fn open() -> TestResult<Self> {
+        Self::open_with(&MIGRATOR).await
+    }
+
+    async fn open_with(migrator: &Migrator) -> TestResult<Self> {
         let url = std::env::var("TEST_DATABASE_URL")
             .map_err(|_| "set TEST_DATABASE_URL to run the PostgreSQL 17 integration suite")?;
         let options = PgConnectOptions::from_str(&url)?;
@@ -53,7 +58,7 @@ impl Database {
             .max_connections(14)
             .connect_with(options)
             .await?;
-        MIGRATOR.run(&pool).await?;
+        migrator.run(&pool).await?;
         Ok(Self {
             pool,
             admin,
@@ -2088,5 +2093,54 @@ async fn round2_mixed_windows_20m_slot_hold_banned_models_and_six_api_seed() -> 
         "expected ~1200s (20 min) slot hold, got {hold_secs}"
     );
 
+    db.close().await
+}
+
+#[tokio::test]
+async fn webhook_worker_upgrade_binds_queued_events_to_their_original_endpoints() -> TestResult {
+    let previous = Migrator {
+        migrations: MIGRATOR
+            .iter()
+            .filter(|m| m.version < 12)
+            .cloned()
+            .collect::<Vec<_>>()
+            .into(),
+        ..Migrator::DEFAULT
+    };
+    let db = Database::open_with(&previous).await?;
+    let tenant = TenantId::new_v4();
+    let job = new_job(&db.pool, tenant).await?;
+    let mut pending = std::collections::HashMap::new();
+    for (query, expected) in [
+        ("", "default"),
+        ("?connection=alpha-1", "alpha-1"),
+        ("?connection=Beta", "default"),
+        ("?connection=a&connection=b", "default"),
+        ("?connection=alpha&flag=x", "default"),
+    ] {
+        let url = format!("https://example.test/events{query}");
+        let endpoint =
+            outbox::register_endpoint(&db.pool, tenant, &url, "fixture:synthetic").await?;
+        let event: Uuid = sqlx::query_scalar(
+            "INSERT INTO webhook_outbox(endpoint_id,tenant_id,job_id,event_type,payload,attempts)
+             VALUES ($1,$2,$3,'job.completed',jsonb_build_object('status','COMPLETED'),1) RETURNING event_id",
+        )
+        .bind(endpoint)
+        .bind(tenant.0)
+        .bind(job.job_id.0)
+        .fetch_one(&db.pool).await?;
+        pending.insert(event, (endpoint, expected));
+    }
+    MIGRATOR.run(&db.pool).await?;
+    let deliveries = outbox::claim_pending_batch(&db.pool, 10, "after-upgrade", 30).await?;
+    for delivery in deliveries {
+        let (endpoint, expected) = pending
+            .remove(&delivery.event_id)
+            .ok_or("unexpected event")?;
+        assert_eq!(delivery.endpoint_id, endpoint);
+        assert_eq!(delivery.connection_id, expected);
+        assert_eq!(delivery.attempts, 2);
+    }
+    assert!(pending.is_empty());
     db.close().await
 }
