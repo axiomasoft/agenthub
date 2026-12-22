@@ -16,7 +16,8 @@ pub fn build_reference_bundle(
     exclude_sheets: &[String],
     max_rows: usize,
 ) -> Result<String> {
-    let mut report = inspect::inspect_range(path, exclude_sheets, pages)?;
+    let budget = pdf::PdfBudget::default();
+    let mut report = inspect::inspect_with_budget(path, exclude_sheets, pages, &budget)?;
     // Temporary upload names are not part of the content identity.
     report.filename = format!("document.{}", report.format);
     if let Some(pdf) = &mut report.pdf {
@@ -69,7 +70,7 @@ pub fn build_reference_bundle(
         }
         out.push_str(&rows);
     } else {
-        let dump = pdf::extract_pdf(path, pages, OutputFormat::Tsv)?;
+        let dump = pdf::extract_with_budget(path, pages, OutputFormat::Tsv, &budget)?;
         // A sparse page may still contain useful text. Keep it alongside the OCR hint.
         let mut sparse = Vec::new();
         let mut current = None;

@@ -36,6 +36,15 @@ pub(crate) fn inspect_range(
     exclude_sheets: &[String],
     pages: Option<(usize, usize)>,
 ) -> Result<InspectReport> {
+    inspect_with_budget(path, exclude_sheets, pages, &pdf::PdfBudget::default())
+}
+
+pub(crate) fn inspect_with_budget(
+    path: &Path,
+    exclude_sheets: &[String],
+    pages: Option<(usize, usize)>,
+    budget: &pdf::PdfBudget<'_>,
+) -> Result<InspectReport> {
     let meta = std::fs::metadata(path)
         .map_err(|e| DocKitError::Internal(format!("failed to stat {}: {e}", path.display())))?;
     let sha256 = sha256_file(path)?;
@@ -75,7 +84,7 @@ pub(crate) fn inspect_range(
             sample_lines = sample;
         }
         "pdf" => {
-            let summary = pdf::summarize_range(path, pages)?;
+            let summary = pdf::summarize_range(path, pages, budget)?;
             sample_lines = summary.sample_lines.clone();
             pdf_info = Some(summary);
         }

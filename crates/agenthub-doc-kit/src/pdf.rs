@@ -1,5 +1,6 @@
-use std::{io::ErrorKind, path::Path, process::Command};
+use std::{path::Path, process::Command};
 
+pub use crate::poppler::PdfBudget;
 use serde::Serialize;
 
 use crate::{DocKitError, OutputFormat, Result};
@@ -54,17 +55,21 @@ pub fn parse_page_range(raw: Option<&str>) -> Result<Option<(usize, usize)>> {
 }
 
 pub fn summarize_pdf(path: &Path) -> Result<PdfSummary> {
-    summarize_range(path, None)
+    summarize_range(path, None, &PdfBudget::default())
 }
 
-pub(crate) fn summarize_range(path: &Path, range: Option<(usize, usize)>) -> Result<PdfSummary> {
-    let page_count = detect_pdf_page_count(path).unwrap_or(0);
+pub fn summarize_range(
+    path: &Path,
+    range: Option<(usize, usize)>,
+    budget: &PdfBudget<'_>,
+) -> Result<PdfSummary> {
+    let page_count = detect_pdf_page_count(path, budget)?;
     if let Some((start, end)) = range
         && (start == 0 || start > end || (page_count > 0 && end > page_count))
     {
         return Err(DocKitError::Usage("page range outside document".into()));
     }
-    let raw_text = run_pdftotext(path, range.or(Some((1, page_count.clamp(1, 10)))))?;
+    let raw_text = run_pdftotext(path, range.or(Some((1, page_count.clamp(1, 10)))), budget)?;
     let pages: Vec<&str> = raw_text.split_terminator('\u{000c}').collect();
     let inspected_pages = pages.len().max(1);
     let mut total_chars = 0usize;
@@ -102,7 +107,16 @@ pub fn extract_pdf(
     range: Option<(usize, usize)>,
     format: OutputFormat,
 ) -> Result<String> {
-    let raw = run_pdftotext(path, range)?;
+    extract_with_budget(path, range, format, &PdfBudget::default())
+}
+
+pub fn extract_with_budget(
+    path: &Path,
+    range: Option<(usize, usize)>,
+    format: OutputFormat,
+    budget: &PdfBudget<'_>,
+) -> Result<String> {
+    let raw = run_pdftotext(path, range, budget)?;
     let start_page = range.map(|(s, _)| s).unwrap_or(1);
     let mut tsv_out = String::new();
     let mut pages_json = Vec::new();
@@ -153,18 +167,9 @@ pub fn extract_pdf(
     }
 }
 
-fn detect_pdf_page_count(path: &Path) -> Result<usize> {
-    let output = Command::new("pdfinfo").arg(path).output().map_err(|e| {
-        if e.kind() == ErrorKind::NotFound {
-            DocKitError::UnsupportedOrMissingTool("poppler-utils not installed".into())
-        } else {
-            DocKitError::Internal(format!("failed to execute pdfinfo: {e}"))
-        }
-    })?;
-    if !output.status.success() {
-        return Err(DocKitError::Internal("pdfinfo failed".into()));
-    }
-    let stdout = String::from_utf8_lossy(&output.stdout);
+fn detect_pdf_page_count(path: &Path, budget: &PdfBudget<'_>) -> Result<usize> {
+    let output = budget.run(Command::new("pdfinfo").arg(path), 1024 * 1024)?;
+    let stdout = String::from_utf8_lossy(&output);
     for line in stdout.lines() {
         if let Some(rest) = line.strip_prefix("Pages:")
             && let Ok(count) = rest.trim().parse::<usize>()
@@ -177,7 +182,11 @@ fn detect_pdf_page_count(path: &Path) -> Result<usize> {
     ))
 }
 
-fn run_pdftotext(path: &Path, range: Option<(usize, usize)>) -> Result<String> {
+fn run_pdftotext(
+    path: &Path,
+    range: Option<(usize, usize)>,
+    budget: &PdfBudget<'_>,
+) -> Result<String> {
     let mut cmd = Command::new("pdftotext");
     cmd.arg("-layout").arg("-enc").arg("UTF-8");
     if let Some((start, end)) = range {
@@ -187,19 +196,6 @@ fn run_pdftotext(path: &Path, range: Option<(usize, usize)>) -> Result<String> {
             .arg(end.to_string());
     }
     cmd.arg(path).arg("-");
-    let output = cmd.output().map_err(|e| {
-        if e.kind() == ErrorKind::NotFound {
-            DocKitError::UnsupportedOrMissingTool("poppler-utils not installed".into())
-        } else {
-            DocKitError::Internal(format!("failed to execute pdftotext: {e}"))
-        }
-    })?;
-    if !output.status.success() {
-        let err = String::from_utf8_lossy(&output.stderr);
-        return Err(DocKitError::Internal(format!(
-            "pdftotext failed: {}",
-            err.trim()
-        )));
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    let output = budget.run(&mut cmd, 32 * 1024 * 1024)?;
+    Ok(String::from_utf8_lossy(&output).into_owned())
 }
