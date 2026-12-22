@@ -971,15 +971,22 @@ async fn s12_fenced_outbox_delivers_signed_connection_events_to_two_endpoints() 
     // interval. Only the two competing workers below should claim these deliveries.
     assert!(h.stop(Signal::SIGTERM).await?.success());
     let secret = h.root.path().join("webhook-secret");
-    std::fs::write(&secret, "fixture-signing-secret")?;
+    let key = "a".repeat(64);
+    std::fs::write(&secret, &key)?;
     let reference = format!("file:{}", secret.display());
-    for url in [
-        "https://a.example.test/receiver",
-        "https://b.example.test/receiver",
-        "https://c.example.test/redirect",
+    for (url, connection) in [
+        ("https://a.example.test/receiver", "alpha"),
+        ("https://b.example.test/receiver", "beta"),
     ] {
-        outbox::register_endpoint(&h.db.db, h.tenant, url, &reference).await?;
+        outbox::register_bound_endpoint(&h.db.db, h.tenant, url, &key, connection).await?;
     }
+    outbox::register_endpoint(
+        &h.db.db,
+        h.tenant,
+        "https://c.example.test/redirect",
+        &reference,
+    )
+    .await?;
     let outside = TenantId::new_v4();
     outbox::register_endpoint(
         &h.db.db,
@@ -1009,6 +1016,23 @@ async fn s12_fenced_outbox_delivers_signed_connection_events_to_two_endpoints() 
     .fetch_one(&h.db.db)
     .await?;
     assert_eq!(pending, 3);
+    // Exercise redelivery after a transient failure, including a legacy registration.
+    let first = outbox::claim_pending_batch(&h.db.db, 3, "first", 30).await?;
+    assert_eq!(first.len(), 3);
+    for delivery in &first {
+        assert!(
+            outbox::finish_delivery(
+                &h.db.db,
+                delivery,
+                outbox::DeliveryResult::Retry {
+                    delay_secs: 0,
+                    http_status: Some(503),
+                    error: "fixture_unavailable",
+                }
+            )
+            .await?
+        );
+    }
     let transport = Arc::new(WebhookSink::default());
     let worker = WebhookOutboxWorker {
         db: h.db.db.clone(),
@@ -1028,14 +1052,26 @@ async fn s12_fenced_outbox_delivers_signed_connection_events_to_two_endpoints() 
         assert!(!url.contains("outside"));
         let value: Value = serde_json::from_slice(&body)?;
         assert_eq!(value.as_object().ok_or("invalid webhook payload")?.len(), 4);
-        assert_eq!(value["connection_id"], "default");
+        let expected = match url.as_str() {
+            "https://a.example.test/receiver" => "alpha",
+            "https://b.example.test/receiver" => "beta",
+            "https://c.example.test/redirect" => "default",
+            _ => return Err("unregistered endpoint".into()),
+        };
+        let original = first
+            .iter()
+            .find(|row| row.url == url)
+            .ok_or("lost endpoint")?;
+        assert_eq!(value["event_id"], original.event_id.to_string());
+        assert_eq!(original.connection_id, expected);
+        assert_eq!(value["connection_id"], expected);
         assert_eq!(value["status"], "CANCELLED");
         assert_eq!(value["job_id"], job.job_id.to_string());
         let (timestamp, sig) = signature
             .strip_prefix("t=")
             .and_then(|value| value.split_once(",v1="))
             .ok_or("bad webhook signature")?;
-        let mut mac = Hmac::<Sha256>::new_from_slice(b"fixture-signing-secret")?;
+        let mut mac = Hmac::<Sha256>::new_from_slice(key.as_bytes())?;
         mac.update(format!("{timestamp}.").as_bytes());
         mac.update(&body);
         mac.verify_slice(&hex::decode(sig)?)?;
